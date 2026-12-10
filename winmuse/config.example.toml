@@ -21,6 +21,17 @@ profile = "guided"
 # generate one for you.
 # auth_token = "<random hex>"
 
+# Presence gate (GUI action tools only; read tools and the non-GUI
+# exec/shell/file tools are never gated). While the gate is active,
+# GUI actions refuse with "GATED: ..." so the agent falls back to
+# non-GUI tools instead of retrying:
+#   auto  refuse while the session is locked, or while the user was
+#         active within gui_gate_idle_seconds (default 600)
+#   on    always refuse GUI actions
+#   off   never refuse for presence reasons
+gui_gate = "auto"
+gui_gate_idle_seconds = 600
+
 [guided]
 # Process names, with the .exe extension (as shown by Task
 # Manager; note PowerShell's Get-Process shows the name WITHOUT

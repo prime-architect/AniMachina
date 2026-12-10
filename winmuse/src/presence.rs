@@ -81,6 +81,34 @@ pub fn session_locked() -> bool {
     }
 }
 
+/// Presence-gate decision (fork spec section 5). Returns `Some`
+/// with a human-readable reason when GUI action tools must refuse
+/// with `GATED:`; `None` when they may proceed. Read tools are
+/// never gated (the caller applies this only to action tools).
+/// Unknown idle state fails closed in `auto` mode.
+pub fn gate_reason(
+    mode: crate::config::GuiGate,
+    idle_threshold_seconds: u64,
+) -> Option<String> {
+    use crate::config::GuiGate;
+    match mode {
+        GuiGate::Off => None,
+        GuiGate::On => Some("gui_gate is on".to_string()),
+        GuiGate::Auto => {
+            if session_locked() {
+                return Some("session is locked".to_string());
+            }
+            match idle_seconds() {
+                Some(idle) if idle < idle_threshold_seconds as f64 => Some(format!(
+                    "user active {idle:.0}s ago (idle threshold {idle_threshold_seconds}s)"
+                )),
+                Some(_) => None,
+                None => Some("last-input state unavailable".to_string()),
+            }
+        }
+    }
+}
+
 pub fn sample() -> Presence {
     let fg = unsafe { GetForegroundWindow() };
     let (title, process, hwnd) = if fg == HWND::default() || fg.0.is_null() {

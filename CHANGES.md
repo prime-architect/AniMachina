@@ -90,3 +90,16 @@ that implements it.
     builds and are only a last-resort fallback.
   - Presence: `presence` (idle seconds, session-lock state by
     desktop name, foreground window/process).
+- (Phase 4) Presence gate: `gui_gate = auto|on|off` (default
+  `auto`) with `gui_gate_idle_seconds` (default 600), hot-reloaded
+  like the rest of the config. In `auto` the gate refuses GUI
+  action tools (`mouse_move`, `click`, `drag`, `scroll`,
+  `key_press`, `type_text`, `focus_window`, `invoke_element`,
+  `set_element_value`, `clipboard_set`, `window_op`,
+  `desktop_switch`, `desktop_move_window`) while the session is
+  locked or the user was active within the idle threshold;
+  `on` always refuses them; `off` never does. Refusals return a
+  distinct `GATED:` error (audit decision `gated`), parallel to
+  `REFUSED:`/`CANCELLED:`, so the agent falls back to non-GUI
+  tools (exec, shells, files). Read tools are never gated, and
+  profile refusals still take precedence in `observe`.

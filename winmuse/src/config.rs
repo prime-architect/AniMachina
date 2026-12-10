@@ -32,6 +32,30 @@ impl Profile {
     }
 }
 
+/// Presence gate (fork spec section 5): a dimension alongside the
+/// profiles. While the gate is active, GUI action tools refuse
+/// with `GATED:` so the agent falls back to non-GUI tools.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GuiGate {
+    /// Refuse while the session is locked, or while the user has
+    /// been active within `gate_idle_seconds`.
+    Auto,
+    /// Always refuse GUI actions.
+    On,
+    /// Never refuse for presence reasons.
+    Off,
+}
+
+impl GuiGate {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GuiGate::Auto => "auto",
+            GuiGate::On => "on",
+            GuiGate::Off => "off",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub profile: Profile,
@@ -61,6 +85,11 @@ pub struct Config {
     /// [files] jail roots for read_file/write_file/list_dir, in
     /// addition to the default root (the user profile).
     pub file_roots: Vec<PathBuf>,
+    /// Presence gate mode (`gui_gate`); default `auto`.
+    pub gui_gate: GuiGate,
+    /// Idle threshold in seconds for `gui_gate = "auto"`;
+    /// default 600.
+    pub gate_idle_seconds: u64,
     /// Human-readable note about the config source, for status.
     pub source_note: String,
 }
@@ -86,6 +115,8 @@ impl Default for Config {
             overlay_title: String::new(),
             overlay_sub: String::new(),
             file_roots: Vec::new(),
+            gui_gate: GuiGate::Auto,
+            gate_idle_seconds: 600,
             source_note: "no config file; running in observe".to_string(),
         }
     }
@@ -102,6 +133,8 @@ impl Config {
 struct RawConfig {
     profile: Option<String>,
     auth_token: Option<String>,
+    gui_gate: Option<String>,
+    gui_gate_idle_seconds: Option<u64>,
     guided: Option<RawGuided>,
     consent: Option<RawConsent>,
     audit: Option<RawAudit>,
@@ -277,6 +310,21 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
                 .collect();
         }
     }
+    match raw.gui_gate.as_deref() {
+        None => {}
+        Some("auto") => cfg.gui_gate = GuiGate::Auto,
+        Some("on") => cfg.gui_gate = GuiGate::On,
+        Some("off") => cfg.gui_gate = GuiGate::Off,
+        Some(other) => {
+            return Err(format!(
+                "unknown gui_gate '{other}' in {} (expected auto|on|off)",
+                path.display()
+            ));
+        }
+    }
+    if let Some(n) = raw.gui_gate_idle_seconds {
+        cfg.gate_idle_seconds = n;
+    }
     Ok(cfg)
 }
 
@@ -310,6 +358,11 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     if let Some(t) = &cfg.auth_token {
         out.push_str(&format!("auth_token = \"{}\"\n", esc(t)));
     }
+    out.push_str(&format!(
+        "\ngui_gate = \"{}\"\ngui_gate_idle_seconds = {}\n",
+        cfg.gui_gate.as_str(),
+        cfg.gate_idle_seconds
+    ));
     out.push_str("\n[guided]\nallow_processes = [");
     out.push_str(
         &cfg.allow_processes

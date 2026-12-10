@@ -391,6 +391,24 @@ impl CuServer {
                 "REFUSED: {reason}"
             ))]);
         }
+        // Presence gate (fork spec section 5): GUI actions only.
+        // Non-GUI tools (exec, shells, files) stay available as the
+        // fallback the spec intends; read tools never reach here.
+        const GATED_TOOLS: [&str; 13] = [
+            "mouse_move", "click", "drag", "scroll", "key_press", "type_text",
+            "focus_window", "invoke_element", "set_element_value",
+            "clipboard_set", "window_op", "desktop_switch", "desktop_move_window",
+        ];
+        if GATED_TOOLS.contains(&name) {
+            if let Some(reason) =
+                crate::presence::gate_reason(cfg.gui_gate, cfg.gate_idle_seconds)
+            {
+                log("gated");
+                return CallToolResult::success(vec![ContentBlock::text(format!(
+                    "GATED: {reason} \u{2014} GUI actions are paused while the user may be present; non-GUI tools (exec, shell, files) still work"
+                ))]);
+            }
+        }
         let result = self.dispatch_body(name, args);
         log("ok");
         if result.is_error != Some(true) {
