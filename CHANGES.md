@@ -59,4 +59,34 @@ that implements it.
 
 ## Added
 
-- (Phase 3 onward) New tool groups, presence gate, security hardening.
+- (Phase 3) Tool groups, all through the same profile/permission
+  checks and audit logging (text-bearing arguments redacted):
+  - Exec: `exec` (cmd or PowerShell, timeout, stdout/stderr/exit
+    code), persistent named sessions `shell_open` / `shell_send` /
+    `shell_list` / `shell_close` in the interactive session.
+  - Files: `read_file` / `write_file` (base64, chunked by
+    offset+length) and `list_dir`, jailed to the user profile plus
+    `[files] roots` from config; refusals are hard errors.
+  - Clipboard: `clipboard_get` / `clipboard_set` (text);
+    `type_text` now restores the prior clipboard contents.
+  - OCR: `find_text` (Windows.Media.Ocr) over a screenshot target
+    or a real-pixel region, returning real-pixel coordinates.
+  - Windows: `window_list` (alias of `list_windows`, kept) and
+    `window_op` (minimize/maximize/restore/close/move/resize/focus
+    by HWND or title substring).
+  - Virtual desktops: `desktop_list` / `desktop_switch` /
+    `desktop_move_window` via the undocumented internal
+    `IVirtualDesktopManagerInternal` (per-build IID table,
+    ImmersiveShell `QueryService` activation), falling back to
+    the public `IVirtualDesktopManager` subset. The public API
+    cannot enumerate empty desktops, switch by index, or move
+    windows owned by other processes (verified live:
+    `MoveWindowToDesktop` returns `ACCESS_DENIED`), so listing,
+    switching (right at the end creates a desktop) and moving
+    (via `MoveViewToDesktop` on the window's `IApplicationView`)
+    go through the internal manager; `desktop_list` reports
+    which path answered in its `source` field. Injected
+    Ctrl+Win+arrow chords do not switch desktops on current
+    builds and are only a last-resort fallback.
+  - Presence: `presence` (idle seconds, session-lock state by
+    desktop name, foreground window/process).

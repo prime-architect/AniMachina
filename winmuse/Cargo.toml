@@ -18,6 +18,7 @@ base64 = "0.22"
 arboard = "3"
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
 rand = "0.8"
+windows-future = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
@@ -43,6 +44,12 @@ windows = { version = "0.62", features = [
     "Win32_Storage_Xps",
     "Win32_NetworkManagement_Ndis",
     "Win32_Security",
+    "Media_Ocr",
+    "Graphics_Imaging",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
 ] }
 
 [profile.release]

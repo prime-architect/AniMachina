@@ -58,6 +58,9 @@ pub struct Config {
     /// Custom operating-toast texts ("" = language preset).
     pub overlay_title: String,
     pub overlay_sub: String,
+    /// [files] jail roots for read_file/write_file/list_dir, in
+    /// addition to the default root (the user profile).
+    pub file_roots: Vec<PathBuf>,
     /// Human-readable note about the config source, for status.
     pub source_note: String,
 }
@@ -82,6 +85,7 @@ impl Default for Config {
             overlay_lang: String::new(),
             overlay_title: String::new(),
             overlay_sub: String::new(),
+            file_roots: Vec::new(),
             source_note: "no config file; running in observe".to_string(),
         }
     }
@@ -104,6 +108,12 @@ struct RawConfig {
     server: Option<RawServer>,
     overlay: Option<RawOverlay>,
     preview: Option<RawPreview>,
+    files: Option<RawFiles>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawFiles {
+    roots: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -257,6 +267,16 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
             cfg.preview_enabled = b;
         }
     }
+    if let Some(f) = raw.files {
+        if let Some(roots) = f.roots {
+            cfg.file_roots = roots
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
+        }
+    }
     Ok(cfg)
 }
 
@@ -324,6 +344,17 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     }
     out.push_str("\n[preview]\n");
     out.push_str(&format!("enabled = {}\n", cfg.preview_enabled));
+    if !cfg.file_roots.is_empty() {
+        out.push_str("\n[files]\nroots = [");
+        out.push_str(
+            &cfg.file_roots
+                .iter()
+                .map(|p| format!("\"{}\"", esc(&p.to_string_lossy())))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        out.push_str("]\n");
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

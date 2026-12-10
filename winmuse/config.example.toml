@@ -71,3 +71,9 @@ lang = ""
 # did, with Bring to front / Close buttons; never steals focus).
 # Default OFF in the fork.
 enabled = false
+
+[files]
+# Additional jail roots for read_file / write_file / list_dir,
+# beyond the default root (the user's profile directory).
+# Paths outside every root are refused. %USERPROFILE% etc. expand.
+# roots = ["E:\\Projects"]

@@ -157,6 +157,133 @@ impl CuServer {
                     "value": {"type": "string"}},
                     "required": ["ref", "value"]})),
             ),
+            Tool::new(
+                "exec",
+                "Run a one-shot command in cmd or PowerShell (no window). Returns exit_code, stdout, stderr (each capped, tail kept) and timed_out. `shell` is 'cmd' (default) or 'powershell'. observe refuses; guided refuses.",
+                schema(json!({"type": "object", "properties": {
+                    "command": {"type": "string"},
+                    "shell": {"type": "string", "default": "cmd"},
+                    "timeout_s": {"type": "number", "default": 60}},
+                    "required": ["command"]})),
+            ),
+            Tool::new(
+                "shell_open",
+                "Open a persistent named shell session ('cmd' default or 'powershell') in the interactive session. State persists across shell_send calls.",
+                schema(json!({"type": "object", "properties": {
+                    "name": {"type": "string"},
+                    "shell": {"type": "string", "default": "cmd"}},
+                    "required": ["name"]})),
+            ),
+            Tool::new(
+                "shell_send",
+                "Send input (one or more lines) to a persistent shell session and collect output until it goes quiet (quiet window ~400 ms) or timeout_s elapses.",
+                schema(json!({"type": "object", "properties": {
+                    "name": {"type": "string"},
+                    "input": {"type": "string"},
+                    "timeout_s": {"type": "number", "default": 15}},
+                    "required": ["name", "input"]})),
+            ),
+            Tool::new(
+                "shell_list",
+                "List persistent shell sessions (name, shell, pid, uptime, alive).",
+                empty(),
+            ),
+            Tool::new(
+                "shell_close",
+                "Close a persistent shell session and terminate its process.",
+                schema(json!({"type": "object", "properties": {
+                    "name": {"type": "string"}}, "required": ["name"]})),
+            ),
+            Tool::new(
+                "read_file",
+                "Read a file inside the jail (user profile + [files] roots in config) as base64, chunked by offset+length (default chunk 4 MiB, max 16 MiB). Returns path, offset, data_b64, bytes_read, total_size, eof. Paths outside the jail are hard errors. Relative paths resolve under the user profile.",
+                schema(json!({"type": "object", "properties": {
+                    "path": {"type": "string"},
+                    "offset": {"type": "integer", "default": 0},
+                    "length": {"type": "integer"}},
+                    "required": ["path"]})),
+            ),
+            Tool::new(
+                "write_file",
+                "Write base64 data to a file inside the jail at byte offset (default 0), creating parent directories. Chunked writes at successive offsets transfer multi-MB files byte-exact. Paths outside the jail are hard errors.",
+                schema(json!({"type": "object", "properties": {
+                    "path": {"type": "string"},
+                    "data": {"type": "string"},
+                    "offset": {"type": "integer", "default": 0}},
+                    "required": ["path", "data"]})),
+            ),
+            Tool::new(
+                "list_dir",
+                "List a directory inside the file jail (default: user profile). Entries carry name, type and size.",
+                schema(json!({"type": "object", "properties": {
+                    "path": {"type": "string"}}})),
+            ),
+            Tool::new(
+                "clipboard_get",
+                "Read the clipboard as text.",
+                empty(),
+            ),
+            Tool::new(
+                "clipboard_set",
+                "Set the clipboard text.",
+                schema(json!({"type": "object", "properties": {
+                    "text": {"type": "string"}}, "required": ["text"]})),
+            ),
+            Tool::new(
+                "find_text",
+                "OCR search (Windows.Media.Ocr) for `text` over a screenshot or region. Targets as in screenshot (monitor/hwnd/virtual_desktop), plus optional `region` {x,y,width,height} in real virtual-desktop pixels. Returns matches with text and real-pixel rect/center coordinates.",
+                schema(json!({"type": "object", "properties": {
+                    "text": {"type": "string"},
+                    "monitor": {"type": "integer"},
+                    "hwnd": {"type": "integer"},
+                    "virtual_desktop": {"type": "boolean", "default": false},
+                    "region": {"type": "object", "properties": {
+                        "x": {"type": "integer"}, "y": {"type": "integer"},
+                        "width": {"type": "integer"}, "height": {"type": "integer"}}}},
+                    "required": ["text"]})),
+            ),
+            Tool::new(
+                "window_list",
+                "Alias of list_windows: visible windows with hwnd and title.",
+                empty(),
+            ),
+            Tool::new(
+                "window_op",
+                "Operate on a window addressed by `hwnd` or `title` substring: op is minimize|maximize|restore|close|move|resize|move_resize|focus. move/resize take real-pixel x/y/width/height (omitted values keep current geometry).",
+                schema(json!({"type": "object", "properties": {
+                    "op": {"type": "string"},
+                    "hwnd": {"type": "integer"},
+                    "title": {"type": "string"},
+                    "x": {"type": "integer"}, "y": {"type": "integer"},
+                    "width": {"type": "integer"}, "height": {"type": "integer"}},
+                    "required": ["op"]})),
+            ),
+            Tool::new(
+                "desktop_list",
+                "All virtual desktops with GUID ids, names, is_current and window counts; `source` says whether the internal manager or the public-API fallback answered.",
+                empty(),
+            ),
+            Tool::new(
+                "desktop_switch",
+                "Switch virtual desktop: by `index` (position in desktop_list) or by adjacent `direction` (left|right; right at the end creates a new desktop, like the OS shortcut).",
+                schema(json!({"type": "object", "properties": {
+                    "direction": {"type": "string"},
+                    "index": {"type": "integer"}}})),
+            ),
+            Tool::new(
+                "desktop_move_window",
+                "Move a window (by hwnd or title) to a virtual desktop given by `desktop_id` (from desktop_list) or `desktop_index` (position in the desktop_list snapshot).",
+                schema(json!({"type": "object", "properties": {
+                    "hwnd": {"type": "integer"},
+                    "title": {"type": "string"},
+                    "desktop_id": {"type": "string"},
+                    "desktop_index": {"type": "integer"}}})),
+            ),
+            Tool::new(
+                "presence",
+                "Generic presence signals: seconds since last input, session lock state, foreground window/process, cursor position. Never gated.",
+                empty(),
+            ),
         ]
     }
 
@@ -219,7 +346,11 @@ impl CuServer {
                 );
             }
         };
-        const READ_ONLY: [&str; 5] = ["screenshot", "screen_info", "list_windows", "list_elements", "get_element_text"];
+        const READ_ONLY: [&str; 13] = [
+            "screenshot", "screen_info", "list_windows", "window_list", "list_elements",
+            "get_element_text", "read_file", "list_dir", "clipboard_get", "find_text",
+            "presence", "desktop_list", "shell_list",
+        ];
         if matches!(name, "operation_begin" | "operation_end" | "operation_status") {
             let (result, decision) = self.dispatch_op(name, args, &cfg);
             log(decision);
@@ -443,6 +574,301 @@ impl CuServer {
                 Ok(s) => text(s),
                 Err(e) => err(e),
             },
+            "exec" => match crate::exec::exec_oneshot(
+                &gs("command", ""),
+                &gs("shell", "cmd"),
+                gf("timeout_s", 60.0),
+            ) {
+                Ok((code, stdout, stderr, timed_out)) => text(json!({
+                    "exit_code": code,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "timed_out": timed_out,
+                })
+                .to_string()),
+                Err(e) => err(e),
+            },
+            "shell_open" => match crate::exec::shell_open(
+                &self.shared.shells,
+                &gs("name", ""),
+                &gs("shell", "cmd"),
+            ) {
+                Ok(s) => text(s),
+                Err(e) => err(e),
+            },
+            "shell_send" => match crate::exec::shell_send(
+                &self.shared.shells,
+                &gs("name", ""),
+                &gs("input", ""),
+                gf("timeout_s", 15.0),
+                400,
+            ) {
+                Ok(s) => text(json!({"output": s}).to_string()),
+                Err(e) => err(e),
+            },
+            "shell_list" => {
+                let list: Vec<Value> = crate::exec::shell_list(&self.shared.shells)
+                    .into_iter()
+                    .map(|(name, shell, pid, uptime_s, alive)| {
+                        json!({"name": name, "shell": shell, "pid": pid,
+                               "uptime_s": (uptime_s * 10.0).round() / 10.0, "alive": alive})
+                    })
+                    .collect();
+                text(Value::Array(list).to_string())
+            }
+            "shell_close" => match crate::exec::shell_close(&self.shared.shells, &gs("name", "")) {
+                Ok(s) => text(s),
+                Err(e) => err(e),
+            },
+            "read_file" => {
+                let cfg = self.shared.config.read().unwrap().clone();
+                let length = a
+                    .get("length")
+                    .and_then(|v| v.as_i64())
+                    .map(|l| l.max(0) as u64);
+                match crate::files::read_file(&cfg, &gs("path", ""), gi("offset", 0).max(0) as u64, length) {
+                    Ok(r) => text(json!({
+                        "path": r.path.display().to_string(),
+                        "offset": r.offset,
+                        "data_b64": base64::engine::general_purpose::STANDARD.encode(&r.data),
+                        "bytes_read": r.data.len(),
+                        "total_size": r.total_size,
+                        "eof": r.eof,
+                    })
+                    .to_string()),
+                    Err(e) => err(e),
+                }
+            }
+            "write_file" => {
+                let cfg = self.shared.config.read().unwrap().clone();
+                match crate::files::write_file(
+                    &cfg,
+                    &gs("path", ""),
+                    &gs("data", ""),
+                    gi("offset", 0).max(0) as u64,
+                ) {
+                    Ok((path, wrote, total)) => text(json!({
+                        "path": path.display().to_string(),
+                        "wrote": wrote,
+                        "offset": gi("offset", 0).max(0),
+                        "total_size": total,
+                    })
+                    .to_string()),
+                    Err(e) => err(e),
+                }
+            }
+            "list_dir" => {
+                let cfg = self.shared.config.read().unwrap().clone();
+                let p = a.get("path").and_then(|v| v.as_str());
+                match crate::files::list_dir(&cfg, p) {
+                    Ok((path, entries)) => {
+                        let list: Vec<Value> = entries
+                            .into_iter()
+                            .map(|(name, is_dir, size)| {
+                                json!({"name": name, "type": if is_dir { "dir" } else { "file" }, "size": size})
+                            })
+                            .collect();
+                        text(json!({"path": path.display().to_string(), "entries": list}).to_string())
+                    }
+                    Err(e) => err(e),
+                }
+            }
+            "clipboard_get" => match input::clipboard_get_text() {
+                Ok(t) => text(json!({"text": t}).to_string()),
+                Err(e) => err(e),
+            },
+            "clipboard_set" => {
+                let t = gs("text", "");
+                match input::clipboard_set_text(&t) {
+                    Ok(()) => text(format!("clipboard set ({} chars)", t.chars().count())),
+                    Err(e) => err(e),
+                }
+            }
+            "find_text" => {
+                let query = gs("text", "");
+                if query.trim().is_empty() {
+                    err("find_text requires non-empty text".to_string())
+                } else {
+                    let target = Self::capture_target(a);
+                    match capture::grab_fullres(&target) {
+                        Ok((img, ox, oy)) => {
+                            let (mut work, mut crop_ox, mut crop_oy) = (img, 0i32, 0i32);
+                            if let Some(r) = a.get("region").and_then(|v| v.as_object()) {
+                                let ri = |obj: &Map<String, Value>, k: &str, d: i64| {
+                                    obj.get(k).and_then(|v| v.as_i64()).unwrap_or(d)
+                                };
+                                let rx = ri(r, "x", ox as i64 + 0);
+                                let ry = ri(r, "y", oy as i64 + 0);
+                                let rw = ri(r, "width", 0).max(0);
+                                let rh = ri(r, "height", 0).max(0);
+                                let ix = (rx - ox as i64).clamp(0, work.width() as i64);
+                                let iy = (ry - oy as i64).clamp(0, work.height() as i64);
+                                let iw = rw.min(work.width() as i64 - ix).max(0);
+                                let ih = rh.min(work.height() as i64 - iy).max(0);
+                                if iw <= 0 || ih <= 0 {
+                                    return err("find_text region is empty or outside the capture".to_string());
+                                }
+                                work = image::imageops::crop_imm(
+                                    &work, ix as u32, iy as u32, iw as u32, ih as u32,
+                                )
+                                .to_image();
+                                crop_ox = ix as i32;
+                                crop_oy = iy as i32;
+                            }
+                            match crate::ocr::find_text(&work, &query) {
+                                Ok(matches) => {
+                                    let list: Vec<Value> = matches
+                                        .iter()
+                                        .map(|m| {
+                                            let x = ox as f64 + crop_ox as f64 + m.x;
+                                            let y = oy as f64 + crop_oy as f64 + m.y;
+                                            let r1 = |v: f64| (v * 10.0).round() / 10.0;
+                                            json!({
+                                                "text": m.text,
+                                                "x": r1(x), "y": r1(y),
+                                                "width": r1(m.width), "height": r1(m.height),
+                                                "center_x": r1(m.center_x() + ox as f64 + crop_ox as f64),
+                                                "center_y": r1(m.center_y() + oy as f64 + crop_oy as f64),
+                                            })
+                                        })
+                                        .collect();
+                                    text(json!({
+                                        "query": query,
+                                        "target": target.describe(),
+                                        "origin_x": ox, "origin_y": oy,
+                                        "matches": list,
+                                    })
+                                    .to_string())
+                                }
+                                Err(e) => err(e),
+                            }
+                        }
+                        Err(e) => err(format!("find_text capture failed: {e}")),
+                    }
+                }
+            }
+            "window_list" => {
+                let list: Vec<Value> = win::list_windows()
+                    .into_iter()
+                    .map(|(hwnd, title)| json!({"hwnd": hwnd, "title": title}))
+                    .collect();
+                text(Value::Array(list).to_string())
+            }
+            "window_op" => {
+                let hwnd_opt = a.get("hwnd").and_then(|v| v.as_i64());
+                let title_opt = a.get("title").and_then(|v| v.as_str());
+                let oi = |k: &str| a.get(k).and_then(|v| v.as_i64()).map(|v| v as i32);
+                match win::resolve_window(hwnd_opt, title_opt) {
+                    Ok((raw, _)) => match win::apply_window_op(
+                        raw,
+                        &gs("op", ""),
+                        oi("x"),
+                        oi("y"),
+                        oi("width"),
+                        oi("height"),
+                    ) {
+                        Ok(s) => text(s),
+                        Err(e) => err(e),
+                    },
+                    Err(e) => err(e),
+                }
+            }
+            "desktop_list" => match crate::desktops::list_desktops() {
+                Ok((list, source)) => {
+                    let items: Vec<Value> = list
+                        .iter()
+                        .enumerate()
+                        .map(|(i, d)| {
+                            json!({"index": i, "id": d.id, "name": d.name, "is_current": d.is_current,
+                                   "window_count": d.window_count})
+                        })
+                        .collect();
+                    text(json!({"desktops": items, "source": source}).to_string())
+                }
+                Err(e) => err(e),
+            },
+            "desktop_switch" => match crate::desktops::switch(
+                &gs("direction", ""),
+                a.get("index").and_then(|v| v.as_i64()),
+            ) {
+                Ok(via) => {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                    let current = crate::desktops::current_desktop_id().ok();
+                    text(json!({"switched_via": via, "current_desktop_id": current}).to_string())
+                }
+                Err(e) => err(e),
+            },
+            "desktop_move_window" => {
+                let hwnd_opt = a.get("hwnd").and_then(|v| v.as_i64());
+                let title_opt = a.get("title").and_then(|v| v.as_str());
+                let resolved = win::resolve_window(hwnd_opt, title_opt);
+                match resolved {
+                    Ok((raw, _)) => {
+                        let guid = if let Some(g) = a.get("desktop_id").and_then(|v| v.as_str()) {
+                            if g.trim().is_empty() {
+                                None
+                            } else {
+                                Some(g.to_string())
+                            }
+                        } else {
+                            None
+                        };
+                        let guid = match guid {
+                            Some(g) => Ok(g),
+                            None => match a.get("desktop_index").and_then(|v| v.as_i64()) {
+                                Some(idx) => match crate::desktops::list_desktops() {
+                                    Ok((list, _source)) => list
+                                        .get(idx.max(0) as usize)
+                                        .map(|d| d.id.clone())
+                                        .ok_or_else(|| {
+                                            format!(
+                                                "desktop_index {idx} out of range ({} desktops listed)",
+                                                list.len()
+                                            )
+                                        }),
+                                    Err(e) => Err(e),
+                                },
+                                None => Err(
+                                    "desktop_move_window requires desktop_id or desktop_index"
+                                        .to_string(),
+                                ),
+                            },
+                        };
+                        match guid {
+                            Ok(g) => match crate::desktops::move_window_to_desktop(raw, &g) {
+                                Ok(()) => text(json!({
+                                    "hwnd": raw,
+                                    "desktop_id": g,
+                                    "on_current_desktop": crate::desktops::is_on_current_desktop(raw).ok(),
+                                })
+                                .to_string()),
+                                Err(e) => err(e),
+                            },
+                            Err(e) => err(e),
+                        }
+                    }
+                    Err(e) => err(e),
+                }
+            }
+            "presence" => {
+                let p = crate::presence::sample();
+                let (cx, cy) = win::cursor_pos();
+                text(json!({
+                    "idle_seconds": if p.idle_seconds >= 0.0 {
+                        Value::from((p.idle_seconds * 10.0).round() / 10.0)
+                    } else {
+                        Value::Null
+                    },
+                    "session_locked": p.session_locked,
+                    "foreground": {
+                        "hwnd": p.foreground_hwnd,
+                        "title": p.foreground_title,
+                        "process": p.foreground_process,
+                    },
+                    "cursor_real": [cx, cy],
+                })
+                .to_string())
+            }
             _ => err(format!("unknown tool '{name}'")),
         }
     }
@@ -615,7 +1041,34 @@ impl CuServer {
                             self.check_foreground(cfg, "scroll")
                         }
                     }
-                    "key_press" | "type_text" => self.check_foreground(cfg, name),
+                    "key_press" | "type_text" | "clipboard_set" | "desktop_switch" => {
+                        self.check_foreground(cfg, name)
+                    }
+                    // Command execution is full-profile only: in
+                    // guided mode it would bypass the allowlist
+                    // entirely. shell_close merely ends a session
+                    // this server opened, so it stays allowed.
+                    "exec" | "shell_open" | "shell_send" => Some(
+                        "command execution is not available in guided mode; use the full profile"
+                            .to_string(),
+                    ),
+                    "shell_close" | "write_file" => None,
+                    "window_op" | "desktop_move_window" => {
+                        let hwnd_opt = a.get("hwnd").and_then(|v| v.as_i64());
+                        let title_opt = a.get("title").and_then(|v| v.as_str());
+                        let proc = match hwnd_opt {
+                            Some(h) => win::process_name_of_hwnd_value(h as isize),
+                            None => title_opt
+                                .and_then(|t| win::process_name_of_window_title(t)),
+                        };
+                        match proc {
+                            Some(p) if cfg.allows(&p) => None,
+                            Some(p) => Some(format!(
+                                "target window belongs to '{p}', which is not in the guided allowlist"
+                            )),
+                            None => None,
+                        }
+                    }
                     "focus_window" => {
                         let title = a
                             .get("title")

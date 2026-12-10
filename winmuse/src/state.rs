@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Instant;
 
 use crate::config::Config;
@@ -159,6 +159,8 @@ pub struct Shared {
     pub control: ServerControl,
     /// The address the server is currently bound to, for status.
     pub listen: RwLock<Option<String>>,
+    /// Persistent named shell sessions (fork spec section 4).
+    pub shells: crate::exec::ShellMap,
 }
 
 impl Shared {
@@ -172,6 +174,7 @@ impl Shared {
             audit_path,
             control: ServerControl::default(),
             listen: RwLock::new(None),
+            shells: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 

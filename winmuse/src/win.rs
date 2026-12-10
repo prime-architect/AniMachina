@@ -1,7 +1,7 @@
 //! Window enumeration and focusing (EnumWindows / SetForegroundWindow).
 
 use windows::core::{BOOL, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -9,7 +9,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetAncestor, GetCursorPos, GetForegroundWindow,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT, SW_RESTORE,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint,
+    GA_ROOT, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, WM_CLOSE,
 };
 
 pub fn cursor_pos() -> (i32, i32) {
@@ -210,4 +211,108 @@ pub fn running_apps() -> Vec<(String, String)> {
     }
     seen.sort();
     seen
+}
+
+/// Resolve a window by exact HWND or by title substring
+/// (case-insensitive, first match in enumeration order).
+pub fn resolve_window(hwnd: Option<i64>, title: Option<&str>) -> Result<(isize, String), String> {
+    if let Some(h) = hwnd {
+        if h == 0 {
+            return Err("hwnd 0 is not a window".to_string());
+        }
+        let raw = HWND(h as *mut core::ffi::c_void);
+        if !unsafe { IsWindow(Some(raw)).as_bool() } {
+            return Err(format!("window {h} does not exist"));
+        }
+        let t = list_windows()
+            .into_iter()
+            .find(|(w, _)| *w == h as isize)
+            .map(|(_, t)| t)
+            .unwrap_or_default();
+        return Ok((h as isize, t));
+    }
+    let t = title.ok_or_else(|| "window_op requires hwnd or title".to_string())?;
+    let needle = t.to_lowercase();
+    list_windows()
+        .into_iter()
+        .find(|(_, title)| title.to_lowercase().contains(&needle))
+        .ok_or_else(|| format!("no window matching title '{t}'"))
+}
+
+/// Window operations for the `window_op` tool (fork spec
+/// section 4). Coordinates are real virtual-desktop pixels.
+pub fn apply_window_op(
+    raw: isize,
+    op: &str,
+    x: Option<i32>,
+    y: Option<i32>,
+    width: Option<i32>,
+    height: Option<i32>,
+) -> Result<String, String> {
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return Err(format!("window {raw} does not exist"));
+        }
+        let title_now = list_windows()
+            .into_iter()
+            .find(|(w, _)| *w == raw)
+            .map(|(_, t)| t)
+            .unwrap_or_default();
+        match op {
+            "minimize" => {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            "maximize" => {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+            "restore" => {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            "close" => {
+                PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))
+                    .map_err(|e| format!("WM_CLOSE: {e}"))?;
+            }
+            "move" | "resize" | "move_resize" => {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+                let (cx, cy, cw, ch) = crate::capture::window_rect(raw)
+                    .ok_or_else(|| format!("window {raw} has no geometry"))?;
+                let nx = x.unwrap_or(cx);
+                let ny = y.unwrap_or(cy);
+                let nw = width.unwrap_or(cw).max(16);
+                let nh = height.unwrap_or(ch).max(16);
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    nx,
+                    ny,
+                    nw,
+                    nh,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+                .map_err(|e| format!("SetWindowPos: {e}"))?;
+                return Ok(format!(
+                    "{op} '{title_now}' (hwnd {raw}) to ({nx},{ny}) {nw}x{nh}"
+                ));
+            }
+            "focus" => {
+                return focus_window(&title_now).map_err(|e| {
+                    if title_now.is_empty() {
+                        format!("focus window {raw}: {e}")
+                    } else {
+                        e
+                    }
+                });
+            }
+            other => {
+                return Err(format!(
+                    "unknown window_op '{other}' (minimize|maximize|restore|close|move|resize|move_resize|focus)"
+                ))
+            }
+        }
+        Ok(format!("{op} '{title_now}' (hwnd {raw})"))
+    }
 }

@@ -212,14 +212,67 @@ pub fn key_press(spec: &str) -> Result<String, String> {
     Ok(parts.join("+"))
 }
 
+/// Press a chord as separate sequential key events with small
+/// delays (shell shortcuts such as Ctrl+Win+Arrow are missed
+/// when the whole chord arrives in a single SendInput batch).
+pub fn key_chord_sequential(spec: &str) -> Result<String, String> {
+    let parts: Vec<String> = spec
+        .split('+')
+        .map(|p| p.trim().to_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err("no keys given".into());
+    }
+    let mut vks = Vec::new();
+    for p in &parts {
+        vks.push(vk_for(p).ok_or_else(|| format!("unknown key '{p}'"))?);
+    }
+    for &vk in &vks {
+        send(&[key_input(vk, false)])?;
+        sleep(Duration::from_millis(80));
+    }
+    for &vk in vks.iter().rev() {
+        send(&[key_input(vk, true)])?;
+        sleep(Duration::from_millis(80));
+    }
+    Ok(parts.join("+"))
+}
+
 /// Paste text via the clipboard (Ctrl+V), like the Python server:
-/// Unicode-safe, and replaces the clipboard contents.
+/// Unicode-safe. Fork spec section 4: the prior clipboard text
+/// contents are restored afterwards (a non-text prior clipboard
+/// is left replaced; best-effort).
 pub fn type_text(text: &str) -> Result<usize, String> {
+    let prior: Option<String> = arboard::Clipboard::new()
+        .ok()
+        .and_then(|mut cb| cb.get_text().ok());
+    {
+        let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
+        cb.set_text(text.to_string())
+            .map_err(|e| format!("clipboard set: {e}"))?;
+    }
+    sleep(Duration::from_millis(40));
+    let pasted = key_press("ctrl+v");
+    sleep(Duration::from_millis(40));
+    if let Some(prior_text) = prior {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(prior_text);
+        }
+    }
+    pasted?;
+    Ok(text.chars().count())
+}
+
+/// Read the clipboard as text (empty string when it holds no text).
+pub fn clipboard_get_text() -> Result<String, String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
+    cb.get_text().map_err(|e| format!("clipboard get: {e}"))
+}
+
+/// Replace the clipboard contents with text.
+pub fn clipboard_set_text(text: &str) -> Result<(), String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
     cb.set_text(text.to_string())
-        .map_err(|e| format!("clipboard set: {e}"))?;
-    drop(cb);
-    sleep(Duration::from_millis(40));
-    key_press("ctrl+v")?;
-    Ok(text.chars().count())
+        .map_err(|e| format!("clipboard set: {e}"))
 }

@@ -40,23 +40,36 @@ pub fn now_iso8601() -> String {
 }
 
 /// The argument summary written to the log. Everything is logged as
-/// given (coordinates, key combos) except type_text and
-/// set_element_value, which are reduced to a character count and a
-/// SHA-256 prefix. Element text read back by get_element_text is a
-/// tool *result*, never an argument, so it never lands here.
+/// given (coordinates, key combos, paths) except text-bearing
+/// arguments — typed text, element values, exec/shell commands,
+/// clipboard text, file payloads, OCR queries — which are reduced
+/// to a character count and a SHA-256 prefix, never raw text.
+/// Element/clipboard text read back is a tool *result*, never an
+/// argument, so it never lands here.
 pub fn summarize_args(tool: &str, args: Option<&Map<String, Value>>) -> Value {
-    if tool == "type_text" || tool == "set_element_value" {
-        let key = if tool == "type_text" { "text" } else { "value" };
+    // (tool, argument key) pairs whose raw text must never be logged.
+    let redact: Option<(&str, &str)> = match tool {
+        "type_text" => Some(("text", "text")),
+        "set_element_value" => Some(("value", "value")),
+        "exec" => Some(("command", "command")),
+        "shell_send" => Some(("input", "input")),
+        "clipboard_set" => Some(("text", "text")),
+        "write_file" => Some(("data", "data")),
+        "find_text" => Some(("text", "text")),
+        _ => None,
+    };
+    if let Some((key, label)) = redact {
         let text = args
             .and_then(|a| a.get(key))
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let digest = Sha256::digest(text.as_bytes());
         let prefix: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
-        let mut summary = json!({"chars": text.chars().count(), "sha256_8": prefix});
-        if tool == "set_element_value" {
-            if let Some(r) = args.and_then(|a| a.get("ref")) {
-                summary["ref"] = r.clone();
+        let mut summary = json!({label: {"chars": text.chars().count(), "sha256_8": prefix}});
+        // Keep the non-secret context (which element/file/session).
+        for keep in ["ref", "path", "offset", "name", "shell", "timeout_s"] {
+            if let Some(v) = args.and_then(|a| a.get(keep)) {
+                summary[keep] = v.clone();
             }
         }
         return summary;

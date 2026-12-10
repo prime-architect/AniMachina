@@ -17,6 +17,11 @@
 
 mod audit;
 mod capture;
+mod desktops;
+mod exec;
+mod files;
+mod ocr;
+mod presence;
 mod config;
 mod gui;
 mod input;
