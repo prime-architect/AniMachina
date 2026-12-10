@@ -1,8 +1,18 @@
-//! Screen capture via GDI BitBlt (no CAPTUREBLT flag, so layered
-//! windows — including our own operation overlay — never appear in
-//! captures, same as the Python server's mss path).
+//! Screen capture (fork spec section 3).
+//!
+//! Primary engine: DXGI Desktop Duplication, one duplication per
+//! output, enumerated at runtime. Coordinates are real
+//! virtual-desktop pixels. A downscaled copy may be returned for
+//! token economy (on by default), but the returned metadata states
+//! the target, its real-pixel origin, and the scale explicitly, and
+//! mouse-coordinate mapping is per-target (see `state.rs`).
+//!
+//! Per-window capture keeps using PrintWindow (works on covered
+//! windows, unlike duplication). If DXGI fails for an output, an
+//! equivalent GDI BitBlt region capture is used as a fallback so a
+//! capture failure never hard-fails where the old engine worked.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -14,81 +24,592 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowRect, IsWindow, SM_CXSCREEN, SM_CYSCREEN,
 };
 
+use crate::monitors::{list_monitors, MonitorInfo};
 use crate::state::Shared;
 
 pub const MAX_WIDTH: u32 = 1280;
 
+/// Serializes DXGI work: one device/context pair at a time.
+static DXGI_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CaptureTarget {
+    Primary,
+    Monitor(usize),
+    Window(isize),
+    VirtualDesktop,
+}
+
+impl CaptureTarget {
+    pub fn describe(&self) -> String {
+        match self {
+            CaptureTarget::Primary => "primary".to_string(),
+            CaptureTarget::Monitor(i) => format!("monitor:{i}"),
+            CaptureTarget::Window(h) => format!("window:{h}"),
+            CaptureTarget::VirtualDesktop => "virtual_desktop".to_string(),
+        }
+    }
+}
+
+pub struct Screenshot {
+    pub png: Vec<u8>,
+    pub target: String,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub real_w: u32,
+    pub real_h: u32,
+    pub scaled_w: u32,
+    pub scaled_h: u32,
+    pub scale: f64,
+}
+
+/// Primary display size (kept for callers that only need the size).
 pub fn screen_size() -> (i32, i32) {
+    if let Some(m) = crate::monitors::primary_monitor() {
+        return (m.width, m.height);
+    }
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
 }
 
-/// Capture the primary display, scale to at most MAX_WIDTH px wide,
-/// update the shared scale state, and return PNG bytes.
-pub fn grab_scaled_png(shared: &Arc<Shared>) -> Result<Vec<u8>, String> {
-    let (w, h) = screen_size();
-    if w <= 0 || h <= 0 {
-        return Err(format!("no display (metrics {w}x{h})"));
+fn resolve_monitor(target: &CaptureTarget) -> Result<MonitorInfo, String> {
+    let monitors = list_monitors();
+    match target {
+        CaptureTarget::Primary => monitors
+            .into_iter()
+            .find(|m| m.primary)
+            .ok_or_else(|| "no primary monitor".to_string()),
+        CaptureTarget::Monitor(i) => {
+            let n = monitors.len();
+            monitors.into_iter().nth(*i).ok_or_else(|| {
+                format!("monitor index {i} out of range ({n} monitors)")
+            })
+        }
+        _ => Err("not a monitor target".to_string()),
     }
-    let mut bgra = capture_bgra(w, h)?;
-    // BGRA -> RGBA
-    for px in bgra.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
-    let img = image::RgbaImage::from_raw(w as u32, h as u32, bgra)
-        .ok_or_else(|| "frame buffer size mismatch".to_string())?;
+}
 
-    let (sw, sh, scale) = if (w as u32) > MAX_WIDTH {
+/// Full-resolution RGBA capture of a target plus its real-pixel
+/// origin (virtual-desktop coordinates of the image's top-left).
+/// No scaling, no shared-state updates.
+pub fn grab_fullres(target: &CaptureTarget) -> Result<(image::RgbaImage, i32, i32), String> {
+    match target {
+        CaptureTarget::Window(hwnd) => {
+            let img = capture_window_rgba(*hwnd)
+                .ok_or_else(|| format!("window {hwnd} capture failed (gone, degenerate, or blank)"))?;
+            let (l, t, _, _) = window_rect(*hwnd).ok_or_else(|| format!("window {hwnd} is gone"))?;
+            Ok((img, l, t))
+        }
+        CaptureTarget::VirtualDesktop => {
+            let monitors = list_monitors();
+            if monitors.is_empty() || monitors.iter().all(|m| m.width <= 0 || m.height <= 0) {
+                return Err("no displays".to_string());
+            }
+            let (vl, vt, vw, vh) = crate::monitors::virtual_desktop_rect(&monitors);
+            let mut canvas = image::RgbaImage::new(vw as u32, vh as u32);
+            for px in canvas.pixels_mut() {
+                px[3] = 255; // gaps between outputs stay opaque black
+            }
+            for m in &monitors {
+                if m.width <= 0 || m.height <= 0 {
+                    continue;
+                }
+                let img = grab_monitor(m)?;
+                let dx = (m.left - vl) as u32;
+                let dy = (m.top - vt) as u32;
+                let raw = img.as_raw();
+                let src_w = img.width() as usize;
+                let dst_w = vw as usize;
+                let rows = img.height().min((vh as u32).saturating_sub(dy));
+                let cols = img.width().min((vw as u32).saturating_sub(dx));
+                for y in 0..rows as usize {
+                    let src_off = y * src_w * 4;
+                    let dst_off = ((dy as usize + y) * dst_w + dx as usize) * 4;
+                    canvas.as_mut()[dst_off..dst_off + cols as usize * 4]
+                        .copy_from_slice(&raw[src_off..src_off + cols as usize * 4]);
+                }
+            }
+            Ok((canvas, vl, vt))
+        }
+        _ => {
+            let m = resolve_monitor(target)?;
+            let img = grab_monitor(&m)?;
+            Ok((img, m.left, m.top))
+        }
+    }
+}
+
+fn grab_monitor(m: &MonitorInfo) -> Result<image::RgbaImage, String> {
+    match dxgi_grab_monitor(m) {
+        Ok(img) => Ok(img),
+        Err(dxgi_err) => {
+            tracing::warn!(
+                "DXGI capture failed for monitor {} ({}): {dxgi_err}; falling back to GDI",
+                m.index,
+                m.device_name
+            );
+            capture_region_rgba(m.left, m.top, m.width, m.height).map_err(|gdi_err| {
+                format!("monitor {} capture failed (DXGI: {dxgi_err}; GDI: {gdi_err})", m.index)
+            })
+        }
+    }
+}
+
+/// Scaled PNG capture for the `screenshot` tool. Updates the shared
+/// per-target scale state so subsequent mouse coordinates (given in
+/// this image's pixel space) map back to real pixels exactly.
+pub fn grab(shared: &Arc<Shared>, target: &CaptureTarget, scale_down: bool) -> Result<Screenshot, String> {
+    let (img, ox, oy) = grab_fullres(target)?;
+    let (w, h) = (img.width(), img.height());
+    let (sw, sh, scale) = if scale_down && w > MAX_WIDTH {
         let s = MAX_WIDTH as f64 / w as f64;
         (MAX_WIDTH, ((h as f64) * s).round() as u32, s)
     } else {
-        (w as u32, h as u32, 1.0)
+        (w, h, 1.0)
     };
     let out = if scale != 1.0 {
         image::imageops::resize(&img, sw, sh, image::imageops::FilterType::Lanczos3)
     } else {
         img
     };
+    let desc = target.describe();
     {
         let mut st = shared.scale.lock().unwrap();
         st.scale = scale;
-        st.real_w = w as u32;
-        st.real_h = h as u32;
+        st.real_w = w;
+        st.real_h = h;
         st.scaled_w = sw;
         st.scaled_h = sh;
+        st.origin_x = ox;
+        st.origin_y = oy;
+        st.target = desc.clone();
     }
     let mut buf = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(out)
         .write_to(&mut buf, image::ImageFormat::Png)
         .map_err(|e| format!("png encode: {e}"))?;
-    Ok(buf.into_inner())
+    Ok(Screenshot {
+        png: buf.into_inner(),
+        target: desc,
+        origin_x: ox,
+        origin_y: oy,
+        real_w: w,
+        real_h: h,
+        scaled_w: sw,
+        scaled_h: sh,
+        scale,
+    })
 }
 
-/// Preview frames fit inside this box (the preview window's image
-/// area is 440 px wide; see preview.rs).
-pub const PREVIEW_W: u32 = 440;
-pub const PREVIEW_H: u32 = 300;
+/// Real-pixel window rect: (left, top, width, height).
+pub fn window_rect(raw: isize) -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        Some((rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top))
+    }
+}
 
-fn fit_preview(img: image::RgbaImage) -> (Vec<u8>, u32, u32) {
-    let (w, h) = (img.width(), img.height());
-    let s = (PREVIEW_W as f64 / w as f64)
-        .min(PREVIEW_H as f64 / h as f64)
-        .min(1.0);
-    if s < 1.0 {
-        let nw = ((w as f64 * s).round() as u32).max(1);
-        let nh = ((h as f64 * s).round() as u32).max(1);
-        let out = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
-        (out.into_raw(), nw, nh)
+// ---------------------------------------------------------------------------
+// DXGI Desktop Duplication
+// ---------------------------------------------------------------------------
+
+fn dxgi_grab_monitor(mon: &MonitorInfo) -> Result<image::RgbaImage, String> {
+    unsafe { dxgi_grab_monitor_unsafe(mon) }
+}
+
+// SAFETY: every COM call below is issued on interfaces obtained from
+// CreateDXGIFactory1/D3D11CreateDevice with valid arguments; the
+// unsafe surface is the `windows` crate's `unsafe fn` COM methods.
+unsafe fn dxgi_grab_monitor_unsafe(mon: &MonitorInfo) -> Result<image::RgbaImage, String> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    let _lock = DXGI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let factory: IDXGIFactory1 =
+        CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
+    let mut last_err = String::new();
+    // Prefer the adapter the output belongs to, but try every
+    // adapter/output pairing before giving up: on hybrid-GPU
+    // systems the device and the output must come from adapters
+    // that share the same LUID, and enumeration order does not say
+    // which pairing that is. Collect outputs first, then devices.
+    let mut outputs: Vec<(u32, String, windows::Win32::Graphics::Dxgi::IDXGIOutput)> = Vec::new();
+    let mut adapters: Vec<windows::Win32::Graphics::Dxgi::IDXGIAdapter1> = Vec::new();
+    for ai in 0..8u32 {
+        let adapter = match factory.EnumAdapters1(ai) {
+            Ok(a) => a,
+            Err(_) => break,
+        };
+        adapters.push(adapter);
+    }
+    for (ai, adapter) in adapters.iter().enumerate() {
+        for oi in 0..16u32 {
+            let output = match adapter.EnumOutputs(oi) {
+                Ok(o) => o,
+                Err(_) => break,
+            };
+            let desc = match output.GetDesc() {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            let rc = desc.DesktopCoordinates;
+            let name_end = desc.DeviceName.iter().position(|c| *c == 0).unwrap_or(desc.DeviceName.len());
+            let name = String::from_utf16_lossy(&desc.DeviceName[..name_end]);
+            let rect_match = rc.left == mon.left && rc.top == mon.top
+                && (rc.right - rc.left) == mon.width && (rc.bottom - rc.top) == mon.height;
+            tracing::debug!(
+                "DXGI candidate adapter={ai} output={oi} name={name} rc=({},{})-({},{}) attached={} want={} ({},{}) {}x{} primary={}",
+                rc.left, rc.top, rc.right, rc.bottom,
+                desc.AttachedToDesktop.as_bool(),
+                mon.device_name, mon.left, mon.top, mon.width, mon.height, mon.primary
+            );
+            if rect_match || name == mon.device_name {
+                outputs.push((ai as u32, name, output));
+            }
+        }
+    }
+    // Device creation uses the default adapter (see
+    // dxgi_create_device), so one attempt per matched output is
+    // enough. Outputs on a non-default adapter may reject
+    // duplication with E_INVALIDARG; the caller then falls back
+    // to a GDI region capture for that monitor.
+    for (target_ai, target_name, target_output) in &outputs {
+        let adapter: windows::Win32::Graphics::Dxgi::IDXGIAdapter = {
+            use windows::core::Interface;
+            match adapters[*target_ai as usize].cast() {
+                Ok(a) => a,
+                Err(e) => {
+                    last_err = format!("adapter {target_ai} cast: {e}");
+                    continue;
+                }
+            }
+        };
+        let (device, context) = match dxgi_create_device(&adapter) {
+            Ok(pair) => pair,
+            Err(e) => {
+                last_err = format!("adapter {target_ai} device: {e}");
+                continue;
+            }
+        };
+        match dxgi_grab_output(&device, &context, target_output) {
+            Ok(img) => return Ok(img),
+            Err(e) => {
+                last_err = format!("adapter {target_ai} output ({target_name}): {e}");
+                tracing::warn!("DXGI grab failed: {last_err}");
+            }
+        }
+    }
+    if last_err.is_empty() {
+        Err(format!("no DXGI output matched {} ({})", mon.device_name, mon.index))
     } else {
-        (img.into_raw(), w, h)
+        Err(last_err)
+    }
+}
+
+fn dxgi_create_device(
+    _adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter,
+) -> Result<
+    (
+        windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    ),
+    String,
+> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+        ID3D11Device, ID3D11DeviceContext,
+    };
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+
+    let mut device: Option<ID3D11Device> = None;
+    let mut context: Option<ID3D11DeviceContext> = None;
+    let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+    unsafe {
+        D3D11CreateDevice(
+            None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
+            D3D_DRIVER_TYPE_HARDWARE,
+            windows::Win32::Foundation::HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&feature_levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let device =
+        device.ok_or_else(|| "D3D11CreateDevice returned no device".to_string())?;
+    let context =
+        context.ok_or_else(|| "D3D11CreateDevice returned no context".to_string())?;
+    let dxgi_device: IDXGIDevice = device
+        .clone()
+        .cast()
+        .map_err(|e| e.to_string())?;
+    let _ = dxgi_device;
+    Ok((device, context))
+}
+
+fn dxgi_grab_output(
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    output: &windows::Win32::Graphics::Dxgi::IDXGIOutput,
+) -> Result<image::RgbaImage, String> {
+    unsafe { dxgi_grab_output_unsafe(device, context, output) }
+}
+
+// SAFETY: the duplication is acquired once per call, every acquired
+// frame is released before return, and ACCESS_LOST recreates the
+// duplication at most once.
+unsafe fn dxgi_grab_output_unsafe(
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    output: &windows::Win32::Graphics::Dxgi::IDXGIOutput,
+) -> Result<image::RgbaImage, String> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIOutput1,
+        IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    };
+    let out1: IDXGIOutput1 = output
+        .cast()
+        .map_err(|e| format!("IDXGIOutput1 cast: {e}"))?;
+    // DuplicateOutput1 (on IDXGIOutput5) lists the formats we
+    // accept (B8G8R8A8 is the duplication default); some drivers
+    // reject the plain call, so try it whenever available.
+    let formats = [
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    ];
+    let out5: Option<IDXGIOutput5> = output.cast().ok();
+    let make_dup = |device: &windows::Win32::Graphics::Direct3D11::ID3D11Device| {
+        if let Some(ref o5) = out5 {
+            if let Ok(d) = o5.DuplicateOutput1(device, 0, &formats) {
+                return Ok(d);
+            }
+        }
+        out1
+            .DuplicateOutput(device)
+            .map_err(|e| format!("DuplicateOutput: {e}"))
+    };
+    let mut dup: IDXGIOutputDuplication = make_dup(device)?;
+    let mut timeouts = 0u32;
+    let mut recreated = false;
+    // Some drivers deliver an all-black first frame right after
+    // DuplicateOutput, before the next compositor present. Accept
+    // a few more frames when the sampled image is all black; if
+    // it stays black, fail so the caller falls back to GDI instead
+    // of returning a black screenshot.
+    let mut black_frames = 0u32;
+    loop {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource: Option<IDXGIResource> = None;
+        match dup.AcquireNextFrame(250, &mut info, &mut resource) {
+            Ok(()) => {
+                tracing::debug!(
+                    "DXGI frame accumulated={} metadata={}",
+                    info.AccumulatedFrames,
+                    info.TotalMetadataBufferSize
+                );
+                let tex_res = resource
+                    .ok_or_else(|| "AcquireNextFrame returned no resource".to_string())?;
+                let tex: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D = tex_res
+                    .cast()
+                    .map_err(|e| format!("desktop texture cast: {e}"))?;
+                let img = dxgi_copy_texture(device, context, &tex);
+                let _ = dup.ReleaseFrame();
+                let img = img?;
+                if image_is_black(&img) {
+                    black_frames += 1;
+                    if black_frames <= 4 {
+                        timeouts = 0;
+                        continue;
+                    }
+                    return Err("DXGI frame is all black".to_string());
+                }
+                return Ok(img);
+            }
+            Err(e) => {
+                if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                    timeouts += 1;
+                    if timeouts > 8 {
+                        return Err("DXGI frame timeout (no new frame in ~2s)".to_string());
+                    }
+                    continue;
+                }
+                if e.code() == DXGI_ERROR_ACCESS_LOST && !recreated {
+                    recreated = true;
+                    timeouts = 0;
+                    dup = make_dup(device)
+                        .map_err(|e| format!("DuplicateOutput (retry after ACCESS_LOST): {e}"))?;
+                    continue;
+                }
+                return Err(format!("AcquireNextFrame: {e}"));
+            }
+        }
+    }
+}
+
+/// True when every sampled pixel is (near-)black in RGB. Alpha is
+/// ignored: duplication textures may carry meaningless alpha.
+fn image_is_black(img: &image::RgbaImage) -> bool {
+    for px in img.as_raw().chunks_exact(4).step_by(997) {
+        if px[0] > 8 || px[1] > 8 || px[2] > 8 {
+            return false;
+        }
+    }
+    true
+}
+
+fn dxgi_copy_texture(
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+) -> Result<image::RgbaImage, String> {
+    // In windows 0.62 GetDesc is an unsafe out-param method; the
+    // staging / Map work lives in dxgi_copy_texture_unsafe.
+    let mut desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+    unsafe { tex.GetDesc(&mut desc) };
+    let (w, h) = (desc.Width, desc.Height);
+    if w == 0 || h == 0 {
+        return Err("DXGI texture is empty".to_string());
+    }
+    unsafe { dxgi_copy_texture_unsafe(device, context, tex, desc, w, h) }
+}
+
+unsafe fn dxgi_copy_texture_unsafe(
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    desc: windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC,
+    w: u32,
+    h: u32,
+) -> Result<image::RgbaImage, String> {
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11Texture2D, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    };
+    let mut staging_desc = desc;
+    staging_desc.Usage = D3D11_USAGE_STAGING;
+    staging_desc.BindFlags = 0;
+    staging_desc.CPUAccessFlags = 0x20000; // D3D11_CPU_ACCESS_READ
+    staging_desc.MiscFlags = 0;
+    staging_desc.MipLevels = 1;
+    staging_desc.ArraySize = 1;
+    let mut staging: Option<ID3D11Texture2D> = None;
+    device
+        .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+        .map_err(|e| format!("staging texture: {e}"))?;
+    let staging = staging.ok_or_else(|| "staging texture is null".to_string())?;
+    context.CopyResource(&staging, tex);
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    context
+        .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        .map_err(|e| format!("staging Map: {e}"))?;
+    let row_pitch = mapped.RowPitch as usize;
+    let row_bytes = (w as usize) * 4;
+    let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+    for y in 0..h as usize {
+        std::ptr::copy_nonoverlapping(
+            (mapped.pData as *const u8).add(y * row_pitch),
+            buf.as_mut_ptr().add(y * row_bytes),
+            row_bytes,
+        );
+    }
+    context.Unmap(&staging, 0);
+    match desc.Format {
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+            for px in buf.chunks_exact_mut(4) {
+                px.swap(0, 2); // BGRA -> RGBA
+            }
+        }
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {}
+        other => {
+            return Err(format!("unsupported DXGI format {}", other.0));
+        }
+    }
+    image::RgbaImage::from_raw(w, h, buf)
+        .ok_or_else(|| "frame buffer size mismatch".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// GDI fallback + per-window PrintWindow capture + preview frames
+// ---------------------------------------------------------------------------
+
+/// GDI BitBlt of one virtual-desktop region (no CAPTUREBLT flag, so
+/// layered windows — including our own overlay — never appear).
+fn capture_region_rgba(left: i32, top: i32, w: i32, h: i32) -> Result<image::RgbaImage, String> {
+    if w <= 0 || h <= 0 {
+        return Err(format!("bad region {w}x{h}"));
+    }
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return Err("GetDC failed".into());
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+        let old = SelectObject(mem_dc, HGDIOBJ(bmp.0));
+        let blit = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), left, top, SRCCOPY);
+        let mut result = Err("BitBlt failed".to_string());
+        if blit.is_ok() {
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: 0, // BI_RGB
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+            let lines = GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                h as u32,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            if lines > 0 {
+                for px in buf.chunks_exact_mut(4) {
+                    px.swap(0, 2); // BGRA -> RGBA
+                }
+                result = image::RgbaImage::from_raw(w as u32, h as u32, buf)
+                    .ok_or_else(|| "frame buffer size mismatch".to_string());
+            } else {
+                result = Err("GetDIBits failed".into());
+            }
+        }
+        SelectObject(mem_dc, old);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
+        result
     }
 }
 
 /// Capture one window's own content with PrintWindow
 /// (PW_RENDERFULLCONTENT), which reads the window even while it is
-/// behind others — the point of background operation. Returns None
-/// when the window is gone, degenerate, or renders all-black (some
-/// protected surfaces), so the caller can fall back to the screen.
-fn capture_window_rgba(raw: isize) -> Option<image::RgbaImage> {
+/// behind others. Returns None when the window is gone, degenerate,
+/// or renders all-black (some protected surfaces).
+pub(crate) fn capture_window_rgba(raw: isize) -> Option<image::RgbaImage> {
     unsafe {
         let hwnd = HWND(raw as *mut core::ffi::c_void);
         if !IsWindow(Some(hwnd)).as_bool() {
@@ -99,7 +620,7 @@ fn capture_window_rgba(raw: isize) -> Option<image::RgbaImage> {
             return None;
         }
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-        if w <= 0 || h <= 0 || w > 3840 || h > 2160 {
+        if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
             return None;
         }
         let screen_dc = GetDC(None);
@@ -160,73 +681,35 @@ fn capture_window_rgba(raw: isize) -> Option<image::RgbaImage> {
     }
 }
 
+/// Preview frames fit inside this box (the preview window's image
+/// area is 440 px wide; see preview.rs).
+pub const PREVIEW_W: u32 = 440;
+pub const PREVIEW_H: u32 = 300;
+
+fn fit_preview(img: image::RgbaImage) -> (Vec<u8>, u32, u32) {
+    let (w, h) = (img.width(), img.height());
+    let s = (PREVIEW_W as f64 / w as f64)
+        .min(PREVIEW_H as f64 / h as f64)
+        .min(1.0);
+    if s < 1.0 {
+        let nw = ((w as f64 * s).round() as u32).max(1);
+        let nh = ((h as f64 * s).round() as u32).max(1);
+        let out = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
+        (out.into_raw(), nw, nh)
+    } else {
+        (img.into_raw(), w, h)
+    }
+}
+
 /// Capture for the action preview window: the target window's own
-/// content when a target is known (UIA actions), else the whole
-/// screen. Does NOT touch the shared scale state (coordinate
-/// mapping keeps following the screenshot tool's captures).
+/// content when a target is known (UIA actions), else the primary
+/// monitor. Does NOT touch the shared scale state.
 pub fn grab_preview_rgba(target_hwnd: isize) -> Option<(Vec<u8>, u32, u32)> {
     if target_hwnd != 0 {
         if let Some(img) = capture_window_rgba(target_hwnd) {
             return Some(fit_preview(img));
         }
     }
-    let (w, h) = screen_size();
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    let mut bgra = capture_bgra(w, h).ok()?;
-    for px in bgra.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
-    let img = image::RgbaImage::from_raw(w as u32, h as u32, bgra)?;
+    let (img, _, _) = grab_fullres(&CaptureTarget::Primary).ok()?;
     Some(fit_preview(img))
-}
-
-fn capture_bgra(w: i32, h: i32) -> Result<Vec<u8>, String> {
-    unsafe {
-        let screen_dc = GetDC(None);
-        if screen_dc.is_invalid() {
-            return Err("GetDC failed".into());
-        }
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
-        let bmp = CreateCompatibleBitmap(screen_dc, w, h);
-        let old = SelectObject(mem_dc, HGDIOBJ(bmp.0));
-        let blit = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), 0, 0, SRCCOPY);
-
-        let mut result = Err("BitBlt failed".to_string());
-        if blit.is_ok() {
-            let mut bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // top-down
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: 0, // BI_RGB
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-            let lines = GetDIBits(
-                mem_dc,
-                bmp,
-                0,
-                h as u32,
-                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            );
-            if lines > 0 {
-                result = Ok(buf);
-            } else {
-                result = Err("GetDIBits failed".into());
-            }
-        }
-        SelectObject(mem_dc, old);
-        let _ = DeleteObject(HGDIOBJ(bmp.0));
-        let _ = DeleteDC(mem_dc);
-        ReleaseDC(None, screen_dc);
-        result
-    }
 }

@@ -20,6 +20,7 @@ mod capture;
 mod config;
 mod gui;
 mod input;
+mod monitors;
 mod overlay;
 mod preview;
 mod server;

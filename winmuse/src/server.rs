@@ -52,46 +52,54 @@ impl CuServer {
             ),
             Tool::new(
                 "screenshot",
-                "Capture the primary display. Returns a PNG (at most 1280 px wide) plus a line of text with the real and scaled sizes. Give mouse coordinates in the returned image's pixel space.",
-                empty(),
+                "Capture a monitor, a window, or the full virtual desktop. Targets: `monitor` (0-based index from screen_info; default primary), `hwnd` (from list_windows; captured with PrintWindow, works on covered windows), or `virtual_desktop: true` (all monitors stitched). Returns a PNG plus a text line stating the target, its real-pixel origin in virtual-desktop coordinates, real and scaled sizes, and scale. A downscaled copy (at most 1280 px wide) is returned by default for token economy; set `scale_down: false` for full resolution. Give mouse coordinates in the returned image's pixel space; they map back via that capture's explicit target/origin/scale (or set `real_coordinates: true` on mouse tools to pass real virtual-desktop pixels directly).",
+                schema(json!({"type": "object", "properties": {
+                    "monitor": {"type": "integer"},
+                    "hwnd": {"type": "integer"},
+                    "virtual_desktop": {"type": "boolean", "default": false},
+                    "scale_down": {"type": "boolean", "default": true}}})),
             ),
             Tool::new(
                 "screen_info",
-                "Real display size, current screenshot scale, cursor position.",
+                "All monitors (index, device, virtual-desktop position/size, DPI scale, primary flag), the virtual-desktop bounding rect, the most recent screenshot's explicit target/origin/scale, and the cursor's real position.",
                 empty(),
             ),
             Tool::new(
                 "mouse_move",
-                "Move the cursor to (x, y) in scaled screenshot coordinates.",
+                "Move the cursor to (x, y) in the most recent screenshot's pixel space (or real virtual-desktop pixels with `real_coordinates: true`).",
                 schema(json!({"type": "object", "properties": {
-                    "x": {"type": "integer"}, "y": {"type": "integer"}},
+                    "x": {"type": "integer"}, "y": {"type": "integer"},
+                    "real_coordinates": {"type": "boolean", "default": false}},
                     "required": ["x", "y"]})),
             ),
             Tool::new(
                 "click",
-                "Click at (x, y) in scaled screenshot coordinates.",
+                "Click at (x, y) in the most recent screenshot's pixel space (or real virtual-desktop pixels with `real_coordinates: true`).",
                 schema(json!({"type": "object", "properties": {
                     "x": {"type": "integer"}, "y": {"type": "integer"},
                     "button": {"type": "string", "default": "left"},
-                    "clicks": {"type": "integer", "default": 1}},
+                    "clicks": {"type": "integer", "default": 1},
+                    "real_coordinates": {"type": "boolean", "default": false}},
                     "required": ["x", "y"]})),
             ),
             Tool::new(
                 "drag",
-                "Drag from (x1, y1) to (x2, y2), scaled screenshot coordinates.",
+                "Drag from (x1, y1) to (x2, y2) in the most recent screenshot's pixel space (or real virtual-desktop pixels with `real_coordinates: true`).",
                 schema(json!({"type": "object", "properties": {
                     "x1": {"type": "integer"}, "y1": {"type": "integer"},
                     "x2": {"type": "integer"}, "y2": {"type": "integer"},
-                    "duration": {"type": "number", "default": 0.5}},
+                    "duration": {"type": "number", "default": 0.5},
+                    "real_coordinates": {"type": "boolean", "default": false}},
                     "required": ["x1", "y1", "x2", "y2"]})),
             ),
             Tool::new(
                 "scroll",
-                "Scroll the wheel. Positive amount scrolls up, negative down. Optionally move to (x, y) first (scaled coordinates).",
+                "Scroll the wheel. Positive amount scrolls up, negative down. Optionally move to (x, y) first (most recent screenshot coordinates, or real pixels with `real_coordinates: true`).",
                 schema(json!({"type": "object", "properties": {
                     "amount": {"type": "integer"},
                     "x": {"type": "integer", "default": -1},
-                    "y": {"type": "integer", "default": -1}},
+                    "y": {"type": "integer", "default": -1},
+                    "real_coordinates": {"type": "boolean", "default": false}},
                     "required": ["amount"]})),
             ),
             Tool::new(
@@ -154,18 +162,42 @@ impl CuServer {
 
     /// Screenshot with the operation overlay briefly suspended, so
     /// captures never contain the frame/toast.
-    fn grab_clean_png(&self) -> Result<Vec<u8>, String> {
+    fn grab_clean(
+        &self,
+        target: &capture::CaptureTarget,
+        scale_down: bool,
+    ) -> Result<capture::Screenshot, String> {
         {
             let mut op = self.shared.op.lock().unwrap();
             op.suspend += 1;
         }
         std::thread::sleep(std::time::Duration::from_millis(180));
-        let result = capture::grab_scaled_png(&self.shared);
+        let result = capture::grab(&self.shared, target, scale_down);
         {
             let mut op = self.shared.op.lock().unwrap();
             op.suspend = op.suspend.saturating_sub(1);
         }
         result
+    }
+
+    /// Resolve `screenshot`/`find_text` target arguments to a
+    /// CaptureTarget. Precedence: virtual_desktop > hwnd > monitor
+    /// > primary.
+    fn capture_target(a: &Map<String, Value>) -> capture::CaptureTarget {
+        let gb = |k: &str, d: bool| a.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+        let gi = |k: &str| a.get(k).and_then(|v| v.as_i64());
+        if gb("virtual_desktop", false) {
+            capture::CaptureTarget::VirtualDesktop
+        } else if let Some(h) = gi("hwnd") {
+            if h != 0 {
+                return capture::CaptureTarget::Window(h as isize);
+            }
+            capture::CaptureTarget::Primary
+        } else if let Some(m) = gi("monitor") {
+            capture::CaptureTarget::Monitor(m.clamp(0, i64::MAX) as usize)
+        } else {
+            capture::CaptureTarget::Primary
+        }
     }
 
     /// The decision pipeline every call passes through:
@@ -244,51 +276,88 @@ impl CuServer {
         let gs = |k: &str, dflt: &str| {
             a.get(k).and_then(|v| v.as_str()).unwrap_or(dflt).to_string()
         };
+        let gb = |k: &str, dflt: bool| a.get(k).and_then(|v| v.as_bool()).unwrap_or(dflt);
         let text = |s: String| CallToolResult::success(vec![ContentBlock::text(s)]);
         let err = |s: String| CallToolResult::error(vec![ContentBlock::text(s)]);
 
         match name {
-            "screenshot" => match self.grab_clean_png() {
-                Ok(png) => {
-                    let st = self.shared.scale.lock().unwrap();
-                    let info = format!(
-                        "real={}x{} scaled={}x{} scale={:.4}",
-                        st.real_w, st.real_h, st.scaled_w, st.scaled_h, st.scale
-                    );
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
-                    CallToolResult::success(vec![ContentBlock::image(b64, "image/png"), ContentBlock::text(info)])
-                }
-                Err(e) => err(format!("screenshot failed: {e}")),
-            },
-            "screen_info" => {
-                {
-                    let st = self.shared.scale.lock().unwrap();
-                    if st.real_w == 0 {
-                        drop(st);
-                        let _ = self.grab_clean_png();
+            "screenshot" => {
+                let target = Self::capture_target(a);
+                let scale_down = gb("scale_down", true);
+                match self.grab_clean(&target, scale_down) {
+                    Ok(shot) => {
+                        let info = format!(
+                            "target={} origin=({},{}) real={}x{} scaled={}x{} scale={:.4} \
+                             (mouse coordinates are in this image's pixel space; \
+                             real = origin + coord/scale, or set real_coordinates=true \
+                             on mouse tools for real virtual-desktop pixels)",
+                            shot.target,
+                            shot.origin_x,
+                            shot.origin_y,
+                            shot.real_w,
+                            shot.real_h,
+                            shot.scaled_w,
+                            shot.scaled_h,
+                            shot.scale
+                        );
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.png);
+                        CallToolResult::success(vec![ContentBlock::image(b64, "image/png"), ContentBlock::text(info)])
                     }
+                    Err(e) => err(format!("screenshot failed: {e}")),
                 }
+            }
+            "screen_info" => {
+                let monitors = crate::monitors::list_monitors();
+                let (vl, vt, vw, vh) = crate::monitors::virtual_desktop_rect(&monitors);
+                let primary = monitors.iter().find(|m| m.primary);
                 let st = self.shared.scale.lock().unwrap();
                 let (cx, cy) = win::cursor_pos();
+                let last_capture = if st.scale > 0.0 {
+                    json!({
+                        "target": st.target,
+                        "origin_x": st.origin_x,
+                        "origin_y": st.origin_y,
+                        "real_width": st.real_w,
+                        "real_height": st.real_h,
+                        "scaled_width": st.scaled_w,
+                        "scaled_height": st.scaled_h,
+                        "scale": st.scale,
+                    })
+                } else {
+                    Value::Null
+                };
                 text(json!({
-                    "real_width": st.real_w,
-                    "real_height": st.real_h,
-                    "scaled_width": st.scaled_w,
-                    "scaled_height": st.scaled_h,
-                    "scale": st.scale,
+                    "monitors": monitors.iter().map(|m| json!({
+                        "index": m.index,
+                        "device": m.device_name,
+                        "left": m.left,
+                        "top": m.top,
+                        "width": m.width,
+                        "height": m.height,
+                        "primary": m.primary,
+                        "dpi_x": m.dpi_x,
+                        "dpi_y": m.dpi_y,
+                        "scale_factor": m.scale_factor(),
+                    })).collect::<Vec<_>>(),
+                    "virtual_desktop": {"left": vl, "top": vt, "width": vw, "height": vh},
+                    "primary_index": primary.map(|m| m.index),
+                    "real_width": primary.map(|m| m.width).unwrap_or(0),
+                    "real_height": primary.map(|m| m.height).unwrap_or(0),
+                    "last_capture": last_capture,
+                    "scale": if st.scale > 0.0 { st.scale } else { 1.0 },
                     "cursor_real": [cx, cy],
                 })
                 .to_string())
             }
             "mouse_move" => {
-                let (rx, ry) = self.shared.to_real(gi("x", 0), gi("y", 0));
+                let (rx, ry) = self.shared.to_real_explicit(gi("x", 0), gi("y", 0), gb("real_coordinates", false));
                 match input::move_to(rx, ry) {
                     Ok(()) => text(format!("cursor at real ({rx}, {ry})")),
                     Err(e) => err(e),
                 }
             }
             "click" => {
-                let (rx, ry) = self.shared.to_real(gi("x", 0), gi("y", 0));
+                let (rx, ry) = self.shared.to_real_explicit(gi("x", 0), gi("y", 0), gb("real_coordinates", false));
                 let button = gs("button", "left");
                 let clicks = gi("clicks", 1);
                 match input::click(rx, ry, &button, clicks) {
@@ -297,8 +366,9 @@ impl CuServer {
                 }
             }
             "drag" => {
-                let (rx1, ry1) = self.shared.to_real(gi("x1", 0), gi("y1", 0));
-                let (rx2, ry2) = self.shared.to_real(gi("x2", 0), gi("y2", 0));
+                let real = gb("real_coordinates", false);
+                let (rx1, ry1) = self.shared.to_real_explicit(gi("x1", 0), gi("y1", 0), real);
+                let (rx2, ry2) = self.shared.to_real_explicit(gi("x2", 0), gi("y2", 0), real);
                 match input::drag(rx1, ry1, rx2, ry2, gf("duration", 0.5)) {
                     Ok(()) => text(format!("dragged real ({rx1}, {ry1}) -> ({rx2}, {ry2})")),
                     Err(e) => err(e),
@@ -307,7 +377,7 @@ impl CuServer {
             "scroll" => {
                 let (x, y) = (gi("x", -1), gi("y", -1));
                 let at = if x >= 0 && y >= 0 {
-                    Some(self.shared.to_real(x, y))
+                    Some(self.shared.to_real_explicit(x, y, gb("real_coordinates", false)))
                 } else {
                     None
                 };
@@ -619,7 +689,7 @@ impl ServerHandler for CuServer {
         info.version = env!("CARGO_PKG_VERSION").to_string();
         config.server_info = info;
         config.instructions = Some(
-            "Computer Use for this Windows PC. Screenshots are scaled to at most 1280 px wide; give mouse coordinates in the scaled image's pixel space."
+            "Computer Use for this Windows PC. Screenshots may target a monitor, a window, or the full virtual desktop (see screen_info); each capture states its explicit target, real-pixel origin, and scale. Give mouse coordinates in the returned image's pixel space, or pass real_coordinates=true with real virtual-desktop pixels."
                 .to_string(),
         );
         config

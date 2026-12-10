@@ -5,10 +5,13 @@ use std::time::Instant;
 
 use crate::config::Config;
 
-/// Screenshot scale state, mirroring the Python server's `_state`:
-/// mouse coordinates arrive in the scaled screenshot's pixel space
-/// and are converted back to real pixels with the most recent
-/// screenshot's scale.
+/// Screenshot scale state (fork spec section 3): mouse coordinates
+/// arrive in the most recent screenshot's pixel space and are
+/// converted back to real virtual-desktop pixels with that capture's
+/// explicit per-target origin and scale:
+/// `real = origin + coord / scale`. The target description is kept
+/// so `screen_info` can report exactly which capture coordinates
+/// currently refer to.
 #[derive(Default)]
 pub struct ScaleState {
     pub scale: f64, // 0.0 = no screenshot taken yet
@@ -16,6 +19,12 @@ pub struct ScaleState {
     pub real_h: u32,
     pub scaled_w: u32,
     pub scaled_h: u32,
+    /// Real virtual-desktop pixel coordinates of the captured
+    /// image's top-left corner.
+    pub origin_x: i32,
+    pub origin_y: i32,
+    /// e.g. "primary", "monitor:2", "window:1234", "virtual_desktop".
+    pub target: String,
 }
 
 /// What the operation overlay is currently showing.
@@ -167,12 +176,33 @@ impl Shared {
     }
 
     pub fn to_real(&self, x: i64, y: i64) -> (i32, i32) {
+        self.to_real_explicit(x, y, false)
+    }
+
+    /// Map a tool coordinate to a real virtual-desktop pixel. With
+    /// `real_coordinates`, (x, y) already are real pixels and pass
+    /// through unchanged; otherwise they are in the most recent
+    /// screenshot's pixel space for its explicit target.
+    pub fn to_real_explicit(&self, x: i64, y: i64, real_coordinates: bool) -> (i32, i32) {
+        if real_coordinates {
+            return (x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    y.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+        }
         let st = self.scale.lock().unwrap();
-        let s = if st.scale > 0.0 { st.scale } else { 1.0 };
-        (
-            (x as f64 / s).round() as i32,
-            (y as f64 / s).round() as i32,
-        )
+        if st.scale > 0.0 {
+            let s = st.scale;
+            (
+                st.origin_x + (x as f64 / s).round() as i32,
+                st.origin_y + (y as f64 / s).round() as i32,
+            )
+        } else {
+            // No screenshot yet: coordinates are real pixels in the
+            // primary monitor's space.
+            let (ox, oy) = crate::monitors::primary_monitor()
+                .map(|m| (m.left, m.top))
+                .unwrap_or((0, 0));
+            (ox + x as i32, oy + y as i32)
+        }
     }
 
     /// Mark activity; auto-begin an operation on any tool call

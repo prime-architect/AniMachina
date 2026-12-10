@@ -38,7 +38,24 @@ that implements it.
 
 ## Replaced
 
-- (Phase 2) Capture engine — see commit history.
+- (Phase 2) Capture engine: GDI `BitBlt` of the primary monitor
+  (`SM_CXSCREEN`) is replaced by DXGI Desktop Duplication, one
+  duplication per output enumerated at runtime (`monitors.rs`:
+  geometry in virtual-desktop pixels plus effective DPI per
+  output). `screenshot` targets a monitor index, a window
+  (`PrintWindow`, as before), or the full virtual desktop
+  (stitched); `screen_info` reports all monitors. Coordinates are
+  real virtual-desktop pixels: the downscaled return is
+  parameterised (`scale_down`, default on) and mapping is explicit
+  per target (`origin + coord/scale`, reported on every capture;
+  `real_coordinates=true` passes real pixels through). Mouse
+  absolute mapping uses the whole virtual desktop
+  (`MOUSEEVENTF_VIRTUALDESK`). DXGI failures (including all-black
+  first frames and `E_INVALIDARG` from outputs on a non-default
+  adapter) fall back to a per-monitor GDI region capture.
+  Verified live on a 4-output layout (including a portrait
+  288-DPI output): per-monitor and virtual-desktop screenshots,
+  geometry match, window target via `PrintWindow`.
 
 ## Added
 

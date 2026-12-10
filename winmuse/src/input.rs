@@ -8,13 +8,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, VIRTUAL_KEY,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, VIRTUAL_KEY,
     VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME,
     VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
     VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
 };
 
-use crate::capture::screen_size;
+use crate::monitors;
 
 fn send(inputs: &[INPUT]) -> Result<(), String> {
     let n = unsafe {
@@ -61,18 +62,20 @@ fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     }
 }
 
-/// Convert real pixel coordinates to SendInput's 0..=65535 absolute space.
-/// Computed in i64 and clamped: an out-of-range coordinate from a
-/// client must not overflow or wrap.
+/// Convert a real virtual-desktop pixel to SendInput's 0..=65535
+/// absolute space over the whole virtual desktop (the
+/// MOUSEEVENTF_VIRTUALDESK mapping). Computed in i64 and clamped:
+/// an out-of-range coordinate from a client must not overflow.
 fn to_abs(x: i32, y: i32) -> (i32, i32) {
-    let (w, h) = screen_size();
-    let nx = if w > 1 {
-        ((x as i64 * 65535) / (w as i64 - 1)).clamp(0, 65535) as i32
+    let monitors = monitors::list_monitors();
+    let (vx, vy, vw, vh) = monitors::virtual_desktop_rect(&monitors);
+    let nx = if vw > 1 {
+        (((x as i64 - vx as i64) * 65535) / (vw as i64 - 1)).clamp(0, 65535) as i32
     } else {
         0
     };
-    let ny = if h > 1 {
-        ((y as i64 * 65535) / (h as i64 - 1)).clamp(0, 65535) as i32
+    let ny = if vh > 1 {
+        (((y as i64 - vy as i64) * 65535) / (vh as i64 - 1)).clamp(0, 65535) as i32
     } else {
         0
     };
@@ -81,7 +84,12 @@ fn to_abs(x: i32, y: i32) -> (i32, i32) {
 
 pub fn move_to(x: i32, y: i32) -> Result<(), String> {
     let (ax, ay) = to_abs(x, y);
-    send(&[mouse_input(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE)])
+    send(&[mouse_input(
+        ax,
+        ay,
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )])
 }
 
 fn button_flags(button: &str, down: bool) -> Result<MOUSE_EVENT_FLAGS, String> {
