@@ -13,12 +13,12 @@
 #   full     no allowlist checks (today's behavior)
 profile = "guided"
 
-# Optional bearer token. When set, clients must send
+# Bearer token (mandatory outside loopback-only mode, see
+# [server] below). Clients must send
 # "Authorization: Bearer <token>" (client.py: --token or the
 # WINMUSE_TOKEN environment variable; the legacy CU_BRIDGE_TOKEN
-# also works). When unset, tailnet
-# membership is the only access control. The Settings GUI can
-# generate one for you.
+# also works). Without a token the server refuses to serve. The
+# Settings GUI can generate one for you (32 random bytes, hex).
 # auth_token = "<random hex>"
 
 # Presence gate (GUI action tools only; read tools and the non-GUI
@@ -63,9 +63,13 @@ enabled = true
 # Bind address and port. Default: the machine's Tailscale address
 # (100.64.0.0/10) on port 18081, falling back to 127.0.0.1 when no
 # tailnet address exists. The WINMUSE_HOST / WINMUSE_PORT
-# environment variables override these.
+# environment variables override these. Only loopback and
+# 100.64.0.0/10 hosts are ever bound; anything else (0.0.0.0, LAN
+# addresses) is refused.
 # host = "100.x.x.x"
 # port = 18081
+# loopback_only = true  (explicit opt-in: bind 127.0.0.1 only and
+# make the bearer token optional)
 
 [overlay]
 # The operation overlay (glow frame + toast). Default OFF in the

@@ -1269,21 +1269,50 @@ pub fn tailnet_ipv4() -> Option<String> {
     }
 }
 
+/// Fork spec section 6: only loopback and the Tailscale CGNAT
+/// range (100.64.0.0/10) may ever be bound. Never 0.0.0.0, never
+/// a LAN address, whatever env/config asks for.
+fn bind_allowed(host: &str) -> bool {
+    if matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return true;
+    }
+    match host.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => {
+            let o = ip.octets();
+            o[0] == 100 && (64..=127).contains(&o[1])
+        }
+        Err(_) => false,
+    }
+}
+
 /// Where to bind: WINMUSE_HOST/WINMUSE_PORT env, then the config's
 /// [server] section, then the auto-detected tailnet address on the
 /// default port 18081 (loopback if no tailnet address exists).
+/// Loopback-only mode always binds 127.0.0.1. Disallowed hosts
+/// (LAN, 0.0.0.0) are refused with a warning and fall back to the
+/// tailnet address or loopback.
 pub fn detect_bind(cfg: &Config) -> (String, u16) {
-    let host = std::env::var("WINMUSE_HOST")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .or_else(|| cfg.server_host.clone())
-        .or_else(|| tailnet_ipv4())
-        .unwrap_or_else(|| "127.0.0.1".to_string());
     let port = std::env::var("WINMUSE_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .or(cfg.server_port)
         .unwrap_or(18081);
+    if cfg.loopback_only {
+        return ("127.0.0.1".to_string(), port);
+    }
+    let mut host = std::env::var("WINMUSE_HOST")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .or_else(|| cfg.server_host.clone())
+        .or_else(|| tailnet_ipv4())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    if !bind_allowed(&host) {
+        tracing::warn!(
+            "refusing disallowed bind host '{host}': only loopback and the Tailscale \
+             100.64.0.0/10 range are permitted; falling back"
+        );
+        host = tailnet_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
+    }
     (host, port)
 }
 
@@ -1306,8 +1335,27 @@ async fn auth(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let token = shared.config.read().unwrap().auth_token.clone();
-    if let Some(t) = token.filter(|t| !t.is_empty()) {
+    // Fork spec section 6: a bearer token is mandatory outside
+    // the explicit loopback-only opt-in. (Serving itself already
+    // refuses to start without a token; this also covers a token
+    // removed by a hot-reloaded config while running.)
+    let (token, required) = {
+        let cfg = shared.config.read().unwrap();
+        (
+            cfg.auth_token
+                .clone()
+                .filter(|t| !t.trim().is_empty()),
+            cfg.auth_required(),
+        )
+    };
+    if required {
+        let Some(t) = token.as_deref() else {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "server misconfigured: no auth_token is set (refusing unauthenticated requests)\n",
+            )
+                .into_response();
+        };
         let expected = format!("Bearer {t}");
         let ok = req
             .headers()

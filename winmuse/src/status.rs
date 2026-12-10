@@ -39,7 +39,29 @@ pub fn spawn(shared: Arc<Shared>) {
             let profile = shared.config.read().unwrap().profile.as_str();
             let state = op_state_name(&shared);
             let addr = shared.listen.read().unwrap().clone();
-            let key = format!("{serving}|{profile}|{state}|{addr:?}");
+            // Visible security warnings for Settings/status (fork
+            // spec section 6): missing-token refusal, and the
+            // loopback fallback when no tailnet address exists.
+            let warning: Option<&'static str> = {
+                let c = shared.config.read().unwrap();
+                if !c.loopback_only && !c.has_token() {
+                    Some(
+                        "not serving: no auth_token is set (required unless loopback-only mode is enabled in Settings)",
+                    )
+                } else if !c.loopback_only
+                    && serving
+                    && addr
+                        .as_deref()
+                        .map(|a| a.starts_with("http://127.0.0.1"))
+                        .unwrap_or(false)
+                    && crate::server::tailnet_ipv4().is_none()
+                {
+                    Some("no Tailscale address found; serving on loopback only")
+                } else {
+                    None
+                }
+            };
+            let key = format!("{serving}|{profile}|{state}|{addr:?}|{warning:?}");
             if key != last_key || ticks % 30 == 0 {
                 last_key = key;
                 let body = json!({
@@ -49,6 +71,7 @@ pub fn spawn(shared: Arc<Shared>) {
                     "serving": serving,
                     "profile": profile,
                     "op_state": state,
+                    "warning": warning,
                     "updated": crate::audit::now_iso8601(),
                 })
                 .to_string();

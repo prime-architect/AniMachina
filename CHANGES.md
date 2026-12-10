@@ -103,3 +103,23 @@ that implements it.
   `REFUSED:`/`CANCELLED:`, so the agent falls back to non-GUI
   tools (exec, shells, files). Read tools are never gated, and
   profile refusals still take precedence in `observe`.
+- (Phase 5) Security hardening (spec section 6):
+  - The bearer token is now mandatory: without `auth_token` the
+    server refuses to serve at all (and per-request auth returns
+    503), except in the explicit loopback-only opt-in
+    (`[server] loopback_only = true`, Settings checkbox), which
+    binds 127.0.0.1 only and makes the token optional. The GUI
+    generates 32-byte random hex tokens.
+  - Bind hosts are validated: only loopback and the Tailscale
+    CGNAT range 100.64.0.0/10 are ever bound (0.0.0.0 and LAN
+    addresses from env/config are refused with a warning and
+    fall back). With no tailnet address the server binds
+    loopback and logs a visible warning (also in status.json
+    and the Settings status line, along with the no-token
+    refusal reason).
+  - `scripts/setup-firewall.ps1` adds an inbound firewall rule
+    for the listen port scoped to 100.64.0.0/10.
+  - `scripts/setup-openssh.ps1` (separate and optional; the app
+    does not depend on it) installs Microsoft's Win32-OpenSSH
+    server from the official GitHub release, key-only auth, and
+    a tailnet-scoped firewall rule for port 22.

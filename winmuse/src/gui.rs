@@ -62,6 +62,7 @@ struct Txt {
     token_clear: &'static str,
     token_note: &'static str,
     token_client: &'static str,
+    loopback_only: &'static str,
     overlay_heading: &'static str,
     overlay_enable: &'static str,
     preview_enable: &'static str,
@@ -104,8 +105,9 @@ const JA: Txt = Txt {
     token_label: "Bearer トークン:",
     token_gen: "生成",
     token_clear: "クリア",
-    token_note: "トークンを設定すると、クライアントはヘッダー Authorization: Bearer <token> を送る必要があります。",
+    token_note: "サーバーにはベアートークンが必要です（下のループバック専用モードを有効な場合を除く）。クライアントは Authorization: Bearer <token> を送ります。",
     token_client: "クライアント側: client.py --token <設定したトークン>（トークン自体はここには表示しません）",
+    loopback_only: "ループバックのみ（127.0.0.1；トークン不要）",
     overlay_heading: "オーバーレイ",
     overlay_enable: "操作中オーバーレイ（発光フレーム＋トースト）を表示する",
     preview_enable: "アクションのプレビュー窓を表示する（右上・フォーカスを奪わない）",
@@ -148,8 +150,9 @@ const EN: Txt = Txt {
     token_label: "Bearer token:",
     token_gen: "Generate",
     token_clear: "Clear",
-    token_note: "With a token set, clients must send the header Authorization: Bearer <token>.",
+    token_note: "A bearer token is required to serve, unless loopback-only mode is enabled below. Clients send: Authorization: Bearer <token>.",
     token_client: "Client: client.py --token <your token> (the token itself is not shown here)",
+    loopback_only: "Loopback only (127.0.0.1; no token required)",
     overlay_heading: "Overlay",
     overlay_enable: "Show the operation overlay (glow frame + toast)",
     preview_enable: "Show the action preview window (top-right, never steals focus)",
@@ -235,6 +238,7 @@ struct SettingsApp {
     require_local_arm: bool,
     audit_enabled: bool,
     token: String,
+    loopback_only: bool,
     overlay_enabled: bool,
     preview_enabled: bool,
     overlay_lang: usize, // 0 auto, 1 ja, 2 en
@@ -258,6 +262,7 @@ impl SettingsApp {
             require_local_arm: cfg.require_local_arm,
             audit_enabled: cfg.audit_enabled,
             token: cfg.auth_token.clone().unwrap_or_default(),
+            loopback_only: cfg.loopback_only,
             overlay_enabled: cfg.overlay_enabled,
             preview_enabled: cfg.preview_enabled,
             overlay_lang: match cfg.overlay_lang.as_str() {
@@ -290,7 +295,7 @@ impl SettingsApp {
                 let addr = v["addr"].as_str().unwrap_or("—");
                 let profile = v["profile"].as_str().unwrap_or("—");
                 let state = v["op_state"].as_str().unwrap_or("—");
-                if serving {
+                let mut text = if serving {
                     // The template has three placeholders; fill by
                     // simple replacement to keep the strings table
                     // free of format-arg ordering concerns.
@@ -298,9 +303,16 @@ impl SettingsApp {
                         .replacen("{}", addr, 1)
                         .replacen("{}", profile, 1)
                         .replacen("{}", state, 1)
+                        .to_string()
                 } else {
-                    t.status_stopped.replacen("{}", profile, 1)
+                    t.status_stopped.replacen("{}", profile, 1).to_string()
+                };
+                if let Some(w) = v["warning"].as_str() {
+                    if !w.is_empty() {
+                        text = format!("{text} \u{2014} {w}");
+                    }
                 }
+                text
             }
             None => t.status_down.to_string(),
         };
@@ -316,6 +328,7 @@ impl SettingsApp {
         cfg.audit_enabled = self.audit_enabled;
         let token = self.token.trim().to_string();
         cfg.auth_token = if token.is_empty() { None } else { Some(token) };
+        cfg.loopback_only = self.loopback_only;
         cfg.overlay_enabled = self.overlay_enabled;
         cfg.preview_enabled = self.preview_enabled;
         cfg.overlay_lang = match self.overlay_lang {
@@ -468,7 +481,8 @@ impl eframe::App for SettingsApp {
                     ui.label(t.token_label);
                     ui.add(egui::TextEdit::singleline(&mut self.token).password(true).desired_width(260.0));
                     if ui.button(t.token_gen).clicked() {
-                        let bytes: [u8; 16] = rand::random();
+                        // Fork spec section 6: 32 random bytes, hex.
+                        let bytes: [u8; 32] = rand::random();
                         self.token = bytes.iter().map(|b| format!("{b:02x}")).collect();
                     }
                     if ui.button(t.token_clear).clicked() {
@@ -482,6 +496,7 @@ impl eframe::App for SettingsApp {
                     // tells the user everything they need.
                     ui.label(t.token_client);
                 }
+                ui.checkbox(&mut self.loopback_only, t.loopback_only);
 
                 ui.add_space(10.0);
                 ui.heading(t.overlay_heading);

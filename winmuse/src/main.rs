@@ -109,30 +109,42 @@ async fn supervise(shared: Arc<state::Shared>) {
         match (want, handle.is_some()) {
             (true, false) => {
                 let cfg = shared.config.read().unwrap().clone();
-                let (host, port) = server::detect_bind(&cfg);
-                if host == "127.0.0.1"
-                    && cfg.auth_token.as_deref().unwrap_or("").is_empty()
-                {
-                    tracing::warn!(
-                        "serving on loopback with no auth_token: any local process can \
-                         operate this PC without authentication. Set auth_token in the \
-                         config to require a bearer token."
+                // Fork spec section 6: a bearer token is mandatory
+                // unless the user explicitly opted into loopback-only
+                // mode in Settings. Without one, refuse to serve at
+                // all (the status file and GUI show why).
+                if !cfg.loopback_only && !cfg.has_token() {
+                    tracing::error!(
+                        "refusing to serve: no auth_token is configured. Set a bearer \
+                         token in Settings, or enable loopback-only mode \
+                         ([server] loopback_only = true) to serve on 127.0.0.1 without one."
                     );
-                }
-                match tokio::net::TcpListener::bind(format!("{host}:{port}")).await {
-                    Ok(listener) => {
-                        let app = server::build_router(shared.clone(), &host, port);
-                        *shared.listen.write().unwrap() =
-                            Some(format!("http://{host}:{port}/mcp"));
-                        shared.control.running.store(true, Ordering::Relaxed);
-                        tracing::info!("winmuse serving on http://{host}:{port}/mcp");
-                        handle = Some(tokio::spawn(async move {
-                            let _ = axum::serve(listener, app).await;
-                        }));
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                } else {
+                    let (host, port) = server::detect_bind(&cfg);
+                    if !cfg.loopback_only
+                        && host == "127.0.0.1"
+                        && server::tailnet_ipv4().is_none()
+                    {
+                        tracing::warn!(
+                            "no Tailscale address found; serving on loopback only"
+                        );
                     }
-                    Err(e) => {
-                        tracing::error!("bind {host}:{port} failed: {e} (retrying)");
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    match tokio::net::TcpListener::bind(format!("{host}:{port}")).await {
+                        Ok(listener) => {
+                            let app = server::build_router(shared.clone(), &host, port);
+                            *shared.listen.write().unwrap() =
+                                Some(format!("http://{host}:{port}/mcp"));
+                            shared.control.running.store(true, Ordering::Relaxed);
+                            tracing::info!("winmuse serving on http://{host}:{port}/mcp");
+                            handle = Some(tokio::spawn(async move {
+                                let _ = axum::serve(listener, app).await;
+                            }));
+                        }
+                        Err(e) => {
+                            tracing::error!("bind {host}:{port} failed: {e} (retrying)");
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
                     }
                 }
             }

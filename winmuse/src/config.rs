@@ -73,6 +73,10 @@ pub struct Config {
     /// [server] overrides; None = auto (tailnet address, port 18081).
     pub server_host: Option<String>,
     pub server_port: Option<u16>,
+    /// [server] loopback_only: explicit opt-in to serve on
+    /// 127.0.0.1 without a bearer token (fork spec section 6).
+    /// Default false: a token is mandatory outside loopback-only.
+    pub loopback_only: bool,
     /// [overlay] presentation settings.
     pub overlay_enabled: bool,
     /// [preview] action preview window (top-right, no focus steal).
@@ -106,6 +110,7 @@ impl Default for Config {
             auth_token: None,
             server_host: None,
             server_port: None,
+            loopback_only: false,
             // Fork change (spec section 2): overlay and preview are
             // retained but default OFF; the app lives in the tray
             // unless the user opens it.
@@ -126,6 +131,22 @@ impl Config {
     pub fn allows(&self, process_name: &str) -> bool {
         let name = process_name.to_lowercase();
         self.allow_processes.iter().any(|p| *p == name)
+    }
+
+    /// True when a non-empty bearer token is configured.
+    pub fn has_token(&self) -> bool {
+        self.auth_token
+            .as_deref()
+            .map(|t| !t.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Fork spec section 6: requests must authenticate when a
+    /// token is set, and also when loopback-only mode is off
+    /// (in which case a missing token refuses serving outright).
+    /// Only loopback-only mode without a token serves openly.
+    pub fn auth_required(&self) -> bool {
+        self.has_token() || !self.loopback_only
     }
 }
 
@@ -158,6 +179,7 @@ struct RawPreview {
 struct RawServer {
     host: Option<String>,
     port: Option<u16>,
+    loopback_only: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -277,6 +299,9 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
     if let Some(sv) = raw.server {
         cfg.server_host = sv.host.filter(|h| !h.trim().is_empty());
         cfg.server_port = sv.port;
+        if let Some(b) = sv.loopback_only {
+            cfg.loopback_only = b;
+        }
     }
     if let Some(ov) = raw.overlay {
         if let Some(b) = ov.enabled {
@@ -375,13 +400,16 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     out.push_str(&format!("block_win_keys = {}\n", cfg.block_win_keys));
     out.push_str(&format!("\n[consent]\nrequire_local_arm = {}\n", cfg.require_local_arm));
     out.push_str(&format!("\n[audit]\nenabled = {}\n", cfg.audit_enabled));
-    if cfg.server_host.is_some() || cfg.server_port.is_some() {
+    if cfg.server_host.is_some() || cfg.server_port.is_some() || cfg.loopback_only {
         out.push_str("\n[server]\n");
         if let Some(h) = &cfg.server_host {
             out.push_str(&format!("host = \"{}\"\n", esc(h)));
         }
         if let Some(p) = cfg.server_port {
             out.push_str(&format!("port = {p}\n"));
+        }
+        if cfg.loopback_only {
+            out.push_str("loopback_only = true\n");
         }
     }
     out.push_str("\n[overlay]\n");
