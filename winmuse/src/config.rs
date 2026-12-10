@@ -74,8 +74,11 @@ impl Default for Config {
             auth_token: None,
             server_host: None,
             server_port: None,
-            overlay_enabled: true,
-            preview_enabled: true,
+            // Fork change (spec section 2): overlay and preview are
+            // retained but default OFF; the app lives in the tray
+            // unless the user opens it.
+            overlay_enabled: false,
+            preview_enabled: false,
             overlay_lang: String::new(),
             overlay_title: String::new(),
             overlay_sub: String::new(),

@@ -57,8 +57,9 @@ enabled = true
 # port = 18081
 
 [overlay]
-# The operation overlay (glow frame + toast).
-enabled = true
+# The operation overlay (glow frame + toast). Default OFF in the
+# fork: the app lives in the tray unless the user opens it.
+enabled = false
 # Toast language: "" (follow the OS), "ja", or "en".
 lang = ""
 # Custom toast text for the active state; empty = built-in wording.
@@ -68,4 +69,5 @@ lang = ""
 [preview]
 # The action preview window (top-right; shows what the agent just
 # did, with Bring to front / Close buttons; never steals focus).
-enabled = true
+# Default OFF in the fork.
+enabled = false

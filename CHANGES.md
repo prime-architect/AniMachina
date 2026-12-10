@@ -1,0 +1,45 @@
+# Changes vs upstream winmuse
+
+This repository is a fork of [winmuse](https://github.com/Maguro-Tsukiji/winmuse)
+(MIT; see `LICENSE` — the upstream copyright and permission notice are
+kept), grown into a universal computer-use package for Windows per the
+fork spec of 2026-12-09. Governing principle: nothing machine-shaped
+(no hardcoded IPs, paths, monitor layouts, DPI values, or app-specific
+workarounds) is baked in; such values are discovered at runtime or are
+config options with sane defaults.
+
+This file grows phase by phase; each entry lands with the git commit
+that implements it.
+
+## Kept from upstream
+
+- MCP server on the official `rmcp` SDK (Streamable HTTP), tokio/axum stack.
+- Tray application + Settings GUI (eframe); config at
+  `%LOCALAPPDATA%\winmuse\config.toml`, hot-reloaded.
+- Permission profiles `observe` / `guided` / `full` with the guided
+  per-process allowlist; no silent default (starts in `observe`).
+- Operation model (`operation_begin` / `operation_end` /
+  `operation_status`), ESC cancels, idle operation times out.
+- Audit log (JSONL): every tool call with profile + decision;
+  text-bearing calls logged as character count + SHA-256 prefix.
+- UIA module (`uia.rs`): element refs, `list_elements`,
+  `get_element_text` (never password values), `invoke_element`,
+  `set_element_value`.
+- Overlay and action-preview window (retained, configurable).
+- Logon scheduled-task install/uninstall scripts.
+
+## Phase 1 — fork baseline
+
+- Overlay and preview now default **OFF** (`Config::default` and
+  `config.example.toml`); both remain configurable in Settings.
+- `scripts/install-task.ps1` registers the logon task at **Highest**
+  run level (pre-elevated, interactive session), falling back to
+  Limited with a warning when the script itself is not elevated.
+
+## Replaced
+
+- (Phase 2) Capture engine — see commit history.
+
+## Added
+
+- (Phase 3 onward) New tool groups, presence gate, security hardening.

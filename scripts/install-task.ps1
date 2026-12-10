@@ -11,8 +11,20 @@ $ExePath = [IO.Path]::GetFullPath($ExePath)
 if (-not (Test-Path $ExePath)) { throw "winmuse.exe not found: $ExePath (build it first: cargo build --release)" }
 $action = New-ScheduledTaskAction -Execute $ExePath
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-Register-ScheduledTask -TaskName "Winmuse" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-Write-Host "Task 'Winmuse' registered -> $ExePath"
+# Fork change (spec sections 2 and 8): the app runs pre-elevated via
+# its logon task, in the interactive session, with no console window.
+# Registering a Highest principal needs elevation; fall back to
+# Limited with a warning when this script itself is not elevated.
+$runLevel = "Highest"
+try {
+    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
+    Register-ScheduledTask -TaskName "Winmuse" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+} catch {
+    $runLevel = "Limited (fallback: re-run this script from an elevated PowerShell for Highest)"
+    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName "Winmuse" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+    Write-Warning "Could not register the task at Highest run level ($($_.Exception.Message)). Registered at Limited instead."
+}
+Write-Host "Task 'Winmuse' registered ($runLevel) -> $ExePath"
 Write-Host "It will start at the next logon. To start it now: Start-ScheduledTask -TaskName Winmuse"
