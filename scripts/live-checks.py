@@ -15,6 +15,10 @@ Checks (in order):
   c3-window     screenshot marks:true on the Notepad window returns marks,
                 and mouse_move by mark number works
   c3-desktop    screenshot marks:true on the virtual desktop returns marks
+  u5-verify     verify_state choice falls through deterministically when no
+                decision model is configured
+  u4-recall     recall gate error (or ranked hits when configured)
+  u6-browser    browser_status well-formed; unavailable stays a soft result
   a3-self       only with --a3: send the suspend hotkey through key_press,
                 confirm input refuses while suspended, send again to resume
 
@@ -245,6 +249,36 @@ def main():
         if err_m:
             detail += f" marks_error={err_m.group(1)[:160]}"
         h.report("c3-desktop", ok, detail)
+
+    # U5: verify_state falls through cleanly with no decision model
+    # configured (and still answers when one is).
+    data, raw, _ = h.call_json(
+        "verify_state",
+        {"kind": "choice", "question": "Which word?",
+         "options": ["alpha", "beta"], "text": "beta was chosen"},
+        timeout=60,
+    )
+    ok = bool(data) and data.get("source") in ("fallthrough", "decision_text")
+    if ok and data.get("source") == "fallthrough":
+        ok = data.get("deterministic_answer") == "beta"
+    h.report("u5-verify", ok, f"source={(data or {}).get('source')} reply={raw[:200]}")
+
+    # U4: recall gate is well-formed either way (gate error when the
+    # embedding slot is off, ranked hits when it is not).
+    err, texts, _ = h.call("recall", {"query": "probe", "limit": 3}, timeout=60)
+    joined = "\n".join(texts)
+    ok = ('"hits"' in joined) or ("semantic recall requires" in joined)
+    h.report("u4-recall-gate", ok, f"err={err} reply={joined[:200]}")
+
+    # U6: browser module reports state; unavailable is a soft result,
+    # never a tool error, so GUI fallback stays silent.
+    data, raw, _ = h.call_json("browser_status", timeout=60)
+    ok = bool(data) and isinstance(data.get("available"), bool)
+    if ok and not data.get("available"):
+        err2, texts2, _ = h.call("browser_tabs", {}, timeout=60)
+        joined2 = "\n".join(texts2).replace(" ", "")
+        ok = (not err2) and ('"available":false' in joined2)
+    h.report("u6-browser", ok, f"available={(data or {}).get('available')} reply={raw[:200]}")
 
     if args.a3:
         suspended = None

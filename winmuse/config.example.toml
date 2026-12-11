@@ -106,8 +106,8 @@ suspend_scope = "input"
  # client with input in flight is silent this long (seconds).
 # failsafe_silence_seconds = 10
 # Control lock idle expiry (C2): seconds without input before
- # another client session may take over driving. Default 120.
-# control_idle_expiry_seconds = 120
+ # another client session may take over driving. Default 20.
+# control_idle_expiry_seconds = 20
 
 [capture]
 backend = "auto"
@@ -140,14 +140,29 @@ backend = "auto"
 # chunk_bytes = 4194304            # default read chunk (max 16 MiB)
 # resume_window_seconds = 3600
 
-[vision]
-# Optional vision escalation (B8), off by default. On a find-text
-# miss the searched region (only) can go to an OpenAI-compatible
-# endpoint for a second read. No provider is built in.
+[escalation]
+# Unified cloud escalation (Addendum 2), off by default: exactly
+# four model slots behind one master switch. No model is hardcoded;
+# capability records from the provider catalog govern each slot.
 # enabled = false
-# endpoint = "https://your-endpoint.example/v1/chat/completions"
-# model = "your-vision-model"
+# provider = "https://openrouter.ai/api/v1"
+# vision_model = ""
+# decision_text_model = ""
+# decision_image_model = ""
+# embedding_model = ""
 # region_only = true
 # triggers = ["find_miss"]        # find_miss | low_confidence | manual_only
+# trim_threshold_chars = 12000
+# trim_via_vision = false
 # The API key is entered in Settings and stored in Windows
 # Credential Manager; it is never written to this file.
+# A legacy [vision] section is ignored (clean break).
+
+[browser]
+# D1 browser module (Chromium via CDP), attach-only and off by
+# default. The server never launches a browser: enable this and
+# launch Chrome/Edge yourself with --remote-debugging-port=<port>
+# for agent use. Without that, browser tools report unavailable
+# and GUI tools are used. Full profile only (like exec).
+# enabled = false
+# port = 9222

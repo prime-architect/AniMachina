@@ -119,7 +119,7 @@ environment variables. Or point any MCP client at
 `http://<tailscale-ip>:18081/mcp` (Streamable HTTP, protocol
 version 2025-03-26).
 
-## Tools (50)
+## Tools (65)
 
 | Tool | Kind | Notes |
 |---|---|---|
@@ -129,7 +129,7 @@ version 2025-03-26).
 | `list_elements` | read | UIA tree; issues element refs; `diff: true` returns snapshot diffs (C5) |
 | `get_element_text` | read | element Value/Text content (never a password value) |
 | `read_window` | read | covered windows included: UIA tree plus text (B5) |
-| `find_text` | read | OCR search; `escalate: true` requests vision escalation when enabled (B8) |
+| `find_text` | read | OCR search; `escalate: true` requests a vision-slot read when escalation is enabled; structureless misses can fall back to image-decision box grounding (`source: "judgment-box"`) |
 | `presence` | read | local input idle time and lock state |
 | `health` | read | live capabilities: capture backend per monitor, UIA, input methods, config, sessions (B6) |
 | `desktop_list` | read | virtual desktops |
@@ -153,6 +153,7 @@ version 2025-03-26).
 | `delete_file`, `restore_quarantined` | files | protected-paths wall applies; quarantine restore (C9) |
 | `list_dir` | read | directory listing inside the jail |
 | `exec`, `shell_open`/`shell_send`/`shell_list`/`shell_close` | system | commands and persistent shells |
+| `open_path` | action | open a document, folder, or URL with the default handler (B9); program/script targets are exec-class (full profile) |
 
 | Tool | Kind | Notes |
 |---|---|---|
@@ -164,6 +165,28 @@ version 2025-03-26).
 | `release_all_inputs` | op | releases every held key and button for the session (C1 failsafe) |
 | `discard_capture` | read | deletes a file-backed capture early (C10) |
 | `audit_export` | read | visual audit replay as one HTML file (A4) |
+| `fetch_raw_result` | read | retrieve the raw text of a trimmed tool result by its `result_id` |
+| `recall` | read | semantic recall over indexed window titles, audit entries, and snapshots (D4; needs the embedding slot) |
+| `verify_state` | read | probability-scored yes/no, choice, score, or box questions via the decision slots (D6); advisory, with fallthrough on low confidence |
+
+| Tool | Kind | Notes |
+|---|---|---|
+| `browser_status` | read | D1 browser module state: settings opt-in, debug-endpoint reachability, tab count |
+| `browser_tabs` / `browser_open` / `browser_switch` / `browser_close` | browser | tab management by command in the attached Chromium instance |
+| `browser_navigate` | browser | go to a URL, back, forward, or reload by command |
+| `browser_snapshot` / `browser_click` / `browser_type` | browser | page accessibility tree with element refs; act by reference (stale refs refuse) |
+| `browser_text` / `browser_wait` | browser | readable page text; wait for load without polling |
+
+**Browser module (D1, attach-only, off by default).** With
+`[browser] enabled = true` in settings and a Chromium instance you
+launched yourself with `--remote-debugging-port=<port>`, the
+`browser_*` tools drive that instance over the Chrome DevTools
+Protocol. The server never launches, relaunches, or reconfigures a
+browser. When no debug endpoint answers, the module reports
+`available: false` as a normal result (never a tool error) and
+browser work falls back silently to the GUI tools above. Attach
+tools are full-profile only, gated like `exec`, and refuse under
+`observe`.
 
 **Two control paths.** The coordinate tools above drive the real
 cursor and need the target window in front. The UI Automation tools
@@ -181,7 +204,6 @@ space; the server converts them back to real pixels using the scale
 of the most recent screenshot. The server is DPI-aware, so this
 holds under Windows display scaling ≠ 100%.
 
-Any tool call implicitly begins an operation (the overlay appears).
 Any tool call implicitly begins an operation (the overlay appears). An idle operation ends itself after 2 minutes.
 
 ### Action preview window
@@ -242,7 +264,7 @@ Options:
 
 - Stuck-input failsafe (C1): held keys and buttons are tracked per session. Silence past `failsafe_silence_seconds` (default 10), or a client disconnect, releases them all and audit-logs the release. `release_all_inputs` does it on demand.
 - Protected paths (C9): a generic walled garden built from the environment at runtime. Tier 0 (boot chain, recovery, live registry hives, System Volume Information and paging files on every volume, server files: exe, config, token store, audit log) is never writable. Tier 1 needs `confirm_protected = true` and is audit-logged; mass deletes escalate into Tier 1 rules, and quarantine mode moves Tier 1 deletes to a holding folder that `restore_quarantined` can undo.
-- Control lock (C2): one session drives input at a time. Other sessions get `CONTROLLED_BY_OTHER` until the holder calls `release_control` or the lock idles out (`control_idle_s`, default 120). Read-only tools are never locked.
+- Control lock (C2): one session drives input at a time. Other sessions get `CONTROLLED_BY_OTHER` until the holder calls `release_control`, finishes its operation, or the lock idles out (`control_idle_s`, default 20). Read-only tools are never locked.
 - Capture lifecycle (C10): normal captures stay in memory. File-backed and marked captures are cached with a TTL and size cap (`[captures]`), swept at startup, and removable via `discard_capture`.
 - Set-of-marks (C3): `screenshot` with `marked: true` returns a PNG with numbered boxes over interactive elements. Act on a box with the `mark` argument (`mark: 3`) on `click` or `mouse_move`; the server resolves it through the stored UIA reference and reports staleness like any ref.
 - Snapshot diffs (C5): `list_elements` with `diff: true` returns added, removed, and changed elements against the previous snapshot for that session, instead of the whole tree.
@@ -253,7 +275,7 @@ Options:
 
 - Scoped tokens (C7): besides the legacy `auth_token` (still an implicit full token, capped by the server profile), Settings can issue per-client tokens capped at observe, guided, or full, with an optional guided allowlist per token. Only SHA-256 hashes are stored (`tokens.toml`); values show once at issue and apply without a restart. An observe-scoped token has its input calls refused while its reads keep working, and revocation takes effect immediately.
 - Transfer integrity (C8): `read_file` and `write_file` chunks carry a per-chunk SHA-256, and completing chunks return the whole-file SHA-256 computed by the server. With a `transfer_id`, a transfer resumes from the last acknowledged chunk after an interruption; omit `offset` to resume. Chunk size and the resume window are `[transfer]` config.
-- Vision escalation (B8, off by default): a find-text miss can send the searched region to an operator-configured OpenAI-compatible vision endpoint for a second read. Endpoint, model, triggers (`find_miss`, `low_confidence`, `manual_only`) and `region_only` live in `[vision]` config; the API key lives in Windows Credential Manager and never in files or logs. Escalated results are marked `source: "vision"` and recorded in the audit log. With the setting off, behaviour is exactly local-only: no network calls.
+- Unified cloud escalation (Addendum 2, off by default): exactly four model slots behind one master switch in `[escalation]` — a vision chat model, a text-only decision model, an image decision model, and an embedding model — each picked from the provider's live catalog with a capability record and a Test connection action in Settings. Nothing model-specific is hardcoded, and there is no System-1, document-OCR, or distillation slot: grounding stays local (UIA/OCR, measured), documents read locally first with the vision slot as escalation, and the image decision slot's box questions are the marked model-estimated fallback for structureless surfaces. Decision answers (D6) are advisory, probability-scored in results and the audit log, with fallthrough to ordinary verification below 0.6 confidence or on provider failure. Oversized results are trimmed deterministically (marked, raw retrievable via `fetch_raw_result`), optionally routed through the vision slot. The API key lives in Windows Credential Manager and never in files or logs; with escalation off there are no network calls at all. A legacy `[vision]` section is ignored (clean break).
 
 ## Tray icon and Settings
 
@@ -267,8 +289,8 @@ launching `winmuse.exe` again while it is resident — opens Settings.
 repo checkout: `.\winmuse\target\release\winmuse.exe settings`). It edits the
 profile, the allowlist (a checklist of *currently running apps* — no
 typing executable names), the safety toggles, the audit log, the
-optional bearer token (with a generator), and the overlay (on/off,
-language, custom toast text). The GUI and the resident process are
+optional bearer token (with a generator), cloud escalation, and
+the overlay. The GUI and the resident process are
 the same executable; they communicate through the config file
 (hot-reloaded) and a `status.json` heartbeat in
 `%LOCALAPPDATA%\winmuse\`.

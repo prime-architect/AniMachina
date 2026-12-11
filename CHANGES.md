@@ -39,6 +39,31 @@ that implements it.
   A1 OCR matching gained the confusable-folding fallback and
   timeout `last_ocr_text` diagnostics. Health reports the
   operator `suspended` state.
+- Addendum 2 integration (units U1-U7): A6 amendment (frame-only
+  indicator; toast settings removed, legacy keys ignored) and B9
+  `open_path` (documents/folders/URLs in every profile; program and
+  script targets are exec-class, full profile only like `exec`).
+  The original standalone B8 `[vision]` escalation is discarded and
+  replaced by the unified `[escalation]` settings: exactly four
+  cloud slots (vision chat, text decision, image decision,
+  embedding) behind one master switch, each with a live
+  per-category catalog picker, capability record/card, and test
+  connection (D5/D7); a legacy `[vision]` section is ignored. There
+  are no System-1, document-OCR, or distillation slots. Oversized
+  tool results are trimmed deterministically (marked, raw
+  retrievable via `fetch_raw_result`, optional vision routing) and
+  change narration rides the vision slot (U3). D4 semantic `recall`
+  indexes window titles, audit entries, and snapshot digests
+  through the embedding slot (U4). D6 decisions land as the
+  advisory `verify_state` tool plus image-decision `judgment-box`
+  grounding fallback in `find_text`, both with fallthrough below
+  0.6 confidence or on provider failure (U5). D1 browser module:
+  attach-only CDP (`browser_*` tools) to an operator-launched
+  Chromium debug endpoint; the server never launches a browser and
+  unavailability is a soft result with silent GUI fallback (U6).
+  The control lock now releases when an operation completes
+  instead of idling out (backstop `control_idle_s` default 20s).
+  Tool count: 65. Unit tests: 93.
 
 ## Kept from upstream
 
