@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Live checks for the winmuse supplement/addendum fixes (A1, C3, A3 visibility).
+
+Runs against a live winmuse server on this machine. By default it reads
+the listen address from %LOCALAPPDATA%\\winmuse\\status.json and a bearer
+token (if any) from the sibling config.toml. Overrides: --host/--port/--token,
+or environment WINMUSE_HOST / WINMUSE_PORT / WINMUSE_TOKEN.
+
+Checks (in order):
+  health        health tool answers
+  a3-vis        health reports the operator `suspended` state
+  setup         find or open Notepad, focus it, type the A1 probe text
+  a1-uia        wait_for_text source=uia finds the probe text in one call
+  a1-ocr        wait_for_text source=ocr finds the probe text in one call
+  c3-window     screenshot marks:true on the Notepad window returns marks,
+                and mouse_move by mark number works
+  c3-desktop    screenshot marks:true on the virtual desktop returns marks
+  a3-self       only with --a3: send the suspend hotkey through key_press,
+                confirm input refuses while suspended, send again to resume
+
+Exit code is 0 only when every run check passes. A3-VIS and A3-SELF are
+reported separately: A3 acceptance is a manual hotkey press by design, so
+a3-self proves the end-to-end path with a synthetic chord when asked, but
+the manual press remains the acceptance evidence.
+"""
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+PROBE_TEXT = "hello-wait-a1"
+HOTKEY = "ctrl+alt+f8"
+
+
+def load_client_class(repo_root):
+    path = os.path.join(repo_root, "client", "client.py")
+    spec = importlib.util.spec_from_file_location("winmuse_client", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.McpClient
+
+
+def server_addr_from_status():
+    status = os.path.join(
+        os.environ.get("LOCALAPPDATA", ""), "winmuse", "status.json"
+    )
+    try:
+        with open(status, encoding="utf-8") as f:
+            addr = json.load(f).get("addr", "")
+        m = re.match(r"https?://([^:/]+):(\d+)", addr)
+        if m:
+            return m.group(1), int(m.group(2))
+    except Exception:
+        pass
+    return "127.0.0.1", 18081
+
+
+def token_from_config():
+    cfg = os.path.join(
+        os.environ.get("LOCALAPPDATA", ""), "winmuse", "config.toml"
+    )
+    try:
+        with open(cfg, encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(r'auth_token\s*=\s*"([^"]+)"', text)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
+class Harness:
+    def __init__(self, client):
+        self.client = client
+        self.results = []
+
+    def call(self, name, args=None, timeout=120):
+        result = self.client.call_tool(name, args or {}, timeout=timeout)
+        texts = []
+        has_image = False
+        for block in result.get("content", []):
+            if block.get("type") == "text":
+                texts.append(block.get("text", ""))
+            elif block.get("type") == "image":
+                has_image = True
+        return result.get("isError", False), texts, has_image
+
+    def call_json(self, name, args=None, timeout=120):
+        _, texts, has_image = self.call(name, args, timeout)
+        joined = "\n".join(texts)
+        try:
+            return json.loads(joined), joined, has_image
+        except Exception:
+            return None, joined, has_image
+
+    def report(self, check, ok, detail):
+        status = "PASS" if ok else "FAIL"
+        self.results.append((check, ok))
+        print(f"{status} {check}: {detail}", flush=True)
+
+    def find_notepad_hwnd(self):
+        data, raw, _ = self.call_json("window_list")
+        if isinstance(data, list):
+            for w in data:
+                title = str(w.get("title", "")).lower()
+                if "notepad" in title or "untitled" in title:
+                    return w.get("hwnd"), w.get("title")
+        return None, raw[:200]
+
+    def setup_notepad(self):
+        hwnd, title = self.find_notepad_hwnd()
+        if hwnd is None:
+            subprocess.Popen(["notepad.exe"])
+            time.sleep(2.0)
+            hwnd, title = self.find_notepad_hwnd()
+        if hwnd is None:
+            self.report("setup", False, f"no Notepad window found ({title})")
+            return None
+        _, texts, _ = self.call(
+            "window_op",
+            {"op": "focus", "hwnd": hwnd, "confirm_takeover": True},
+        )
+        time.sleep(0.4)
+        err, texts, _ = self.call(
+            "type_text",
+            {"text": PROBE_TEXT + "\r\n", "confirm_takeover": True},
+        )
+        time.sleep(0.4)
+        if err:
+            self.report("setup", False, f"type_text failed: {' '.join(texts)[:200]}")
+            return None
+        self.report("setup", True, f"hwnd={hwnd} title={title!r} typed probe text")
+        return hwnd
+
+
+def main():
+    parser = argparse.ArgumentParser(description="winmuse live checks (A1/C3/A3)")
+    parser.add_argument("--host", default=os.environ.get("WINMUSE_HOST"))
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--token", default=os.environ.get("WINMUSE_TOKEN"))
+    parser.add_argument(
+        "--a3",
+        action="store_true",
+        help="also run the synthetic suspend-hotkey self-test (sends the chord twice)",
+    )
+    parser.add_argument(
+        "--skip-desktop",
+        action="store_true",
+        help="skip the virtual-desktop marks check (run it last; on old builds it can wedge UIA)",
+    )
+    args = parser.parse_args()
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    host, port = server_addr_from_status()
+    if args.host:
+        host = args.host
+    if args.port:
+        port = args.port
+    token = args.token or token_from_config()
+    McpClient = load_client_class(repo_root)
+    client = McpClient(host, port, token=token)
+    client.initialize()
+    h = Harness(client)
+    print(f"server {host}:{port}", flush=True)
+
+    # health + A3 visibility
+    data, raw, _ = h.call_json("health", timeout=60)
+    if data is None:
+        h.report("health", False, f"unparsable health reply: {raw[:200]}")
+    else:
+        h.report("health", True, f"status={data.get('status')} uia={data.get('uia', {}).get('status')}")
+        if "suspended" in data:
+            h.report("a3-vis", True, f"suspended={data.get('suspended')}")
+        else:
+            h.report("a3-vis", False, "health has no `suspended` field")
+
+    hwnd = h.setup_notepad()
+    if hwnd is not None:
+        # A1 via UIA
+        t0 = time.time()
+        data, raw, img = h.call_json(
+            "wait_for_text",
+            {"text": PROBE_TEXT, "source": "uia", "hwnd": hwnd, "timeout_s": 10},
+            timeout=60,
+        )
+        ok = bool(data and data.get("satisfied"))
+        detail = f"elapsed={time.time()-t0:.1f}s reply={raw[:220]}"
+        h.report("a1-uia", ok, detail)
+
+        # A1 via OCR (the path that misread hello-wait-a1 as hello-wait-al)
+        t0 = time.time()
+        data, raw, img = h.call_json(
+            "wait_for_text",
+            {"text": PROBE_TEXT, "source": "ocr", "hwnd": hwnd, "timeout_s": 20},
+            timeout=90,
+        )
+        ok = bool(data and data.get("satisfied"))
+        detail = f"elapsed={time.time()-t0:.1f}s image={img} reply={raw[:300]}"
+        h.report("a1-ocr", ok, detail)
+
+        # C3 window-scoped marks
+        t0 = time.time()
+        _, texts, _ = h.call("screenshot", {"hwnd": hwnd, "marks": True}, timeout=90)
+        joined = "\n".join(texts)
+        count = None
+        m = re.search(r'"mark_count":\s*(\d+)', joined)
+        if m:
+            count = int(m.group(1))
+        err_m = re.search(r'"marks_error":\s*"([^"]*)"', joined)
+        ok = count is not None and count > 0 and err_m is None
+        detail = f"elapsed={time.time()-t0:.1f}s mark_count={count}"
+        if err_m:
+            detail += f" marks_error={err_m.group(1)[:160]}"
+        h.report("c3-window", ok, detail)
+        if ok:
+            _, mtexts, _ = h.call(
+                "mouse_move", {"mark": 1, "confirm_takeover": True}, timeout=60
+            )
+            h.report(
+                "c3-window-act",
+                not any("STALE_REF" in t for t in mtexts),
+                " ".join(mtexts)[:200],
+            )
+
+    # C3 desktop marks last: on a wedged build this can block the UIA worker.
+    if not args.skip_desktop:
+        t0 = time.time()
+        _, texts, _ = h.call(
+            "screenshot", {"virtual_desktop": True, "marks": True}, timeout=120
+        )
+        joined = "\n".join(texts)
+        count = None
+        m = re.search(r'"mark_count":\s*(\d+)', joined)
+        if m:
+            count = int(m.group(1))
+        err_m = re.search(r'"marks_error":\s*"([^"]*)"', joined)
+        ok = count is not None and count > 0 and err_m is None
+        detail = f"elapsed={time.time()-t0:.1f}s mark_count={count}"
+        if err_m:
+            detail += f" marks_error={err_m.group(1)[:160]}"
+        h.report("c3-desktop", ok, detail)
+
+    if args.a3:
+        suspended = None
+        try:
+            h.call("key_press", {"keys": HOTKEY, "confirm_takeover": True}, timeout=60)
+            time.sleep(0.6)
+            data2, _, _ = h.call_json("health", timeout=60)
+            suspended = data2.get("suspended") if data2 else None
+            _, mtexts, _ = h.call(
+                "mouse_move", {"x": 20, "y": 20, "confirm_takeover": True}, timeout=60
+            )
+            refused = any("SUSPENDED" in t for t in mtexts)
+            h.report(
+                "a3-self",
+                bool(suspended) and refused,
+                f"suspended={suspended} input_refused={refused}",
+            )
+        finally:
+            # Always try to resume, even on failure above.
+            try:
+                h.call(
+                    "key_press",
+                    {"keys": HOTKEY, "confirm_takeover": True},
+                    timeout=60,
+                )
+                time.sleep(0.6)
+                data3, _, _ = h.call_json("health", timeout=60)
+                after = data3.get("suspended") if data3 else None
+                print(f"a3-resume: suspended after second chord = {after}", flush=True)
+                if after:
+                    print(
+                        "WARNING: still suspended. Resume manually with the "
+                        f"hotkey ({HOTKEY}) or the tray Resume menu.",
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(f"a3-resume failed: {exc}", flush=True)
+
+    failed = [name for name, ok in h.results if not ok]
+    if failed:
+        print(f"SUMMARY FAIL: {', '.join(failed)}")
+        return 1
+    print("SUMMARY PASS: all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
