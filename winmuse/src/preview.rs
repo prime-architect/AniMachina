@@ -695,7 +695,7 @@ fn run(shared: Arc<Shared>) {
         let (want, frame, seq, ja) = {
             let (preview_on, ja) = {
                 let cfg = shared.config.read().unwrap();
-                (cfg.preview_enabled, crate::config::effective_lang(&cfg) == "ja")
+                (cfg.preview_enabled, crate::config::os_is_japanese())
             };
             let (active, cancelled, op_suspend) = {
                 let op = shared.op.lock().unwrap();

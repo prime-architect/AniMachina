@@ -110,11 +110,6 @@ pub struct Config {
     pub overlay_enabled: bool,
     /// [preview] action preview window (top-right, no focus steal).
     pub preview_enabled: bool,
-    /// "" = follow the OS language, otherwise "ja" or "en".
-    pub overlay_lang: String,
-    /// Custom operating-toast texts ("" = language preset).
-    pub overlay_title: String,
-    pub overlay_sub: String,
     /// [files] jail roots for read_file/write_file/list_dir, in
     /// addition to the default root (the user profile).
     pub file_roots: Vec<PathBuf>,
@@ -138,7 +133,9 @@ pub struct Config {
     pub capture_backend: String,
     /// [operator] stuck-input failsafe silence window (C1).
     pub failsafe_silence_s: u64,
-    /// [operator] control-lock idle expiry (C2), seconds.
+    /// [operator] control-lock idle expiry (C2), seconds. Backstop
+    /// only: the lock normally releases at operation_end and when
+    /// an action call completes. Default 20.
     pub control_idle_s: u64,
     /// [protected] walled-garden settings (C9).
     pub protected_tier1_hard_deny: bool,
@@ -153,14 +150,33 @@ pub struct Config {
     /// [transfer] default read chunk and resume window (C8).
     pub transfer_chunk_bytes: u64,
     pub transfer_resume_window_s: u64,
-    /// [vision] optional vision escalation (B8). The API key
-    /// is never stored here; it lives in Windows Credential
-    /// Manager (see vision.rs).
-    pub vision_enabled: bool,
-    pub vision_endpoint: String,
-    pub vision_model: String,
-    pub vision_region_only: bool,
-    pub vision_triggers: Vec<String>,
+    /// [escalation] unified cloud escalation (Addendum 2 B8
+    /// rewrite): four model slots behind one master switch,
+    /// off by default. The old standalone [vision] section is
+    /// discarded entirely; a legacy section in the file is
+    /// ignored. The API key is never stored here; it lives in
+    /// the escalation Credential Manager entry (escalation.rs).
+    pub escalation_enabled: bool,
+    pub escalation_provider: String,
+    pub escalation_vision_model: String,
+    pub escalation_decision_text_model: String,
+    pub escalation_decision_image_model: String,
+    pub escalation_embedding_model: String,
+    pub escalation_region_only: bool,
+    pub escalation_triggers: Vec<String>,
+    /// [escalation] oversized-result trimming threshold in
+    /// characters; 0 disables trimming except per-call force.
+    pub escalation_trim_threshold_chars: u64,
+    /// [escalation] route trimming through the vision slot model
+    /// instead of deterministic trimming (fallback: deterministic).
+    pub escalation_trim_via_vision: bool,
+    /// [browser] D1 browser module (CDP, attach-only): a settings
+    /// opt-in to attach to an operator-launched Chromium debug
+    /// endpoint. The server never launches a browser with
+    /// debugging enabled; when nothing answers on the port the
+    /// module reports itself unavailable and GUI tools take over.
+    pub browser_cdp_enabled: bool,
+    pub browser_cdp_port: u16,
     /// Human-readable note about the config source, for status.
     pub source_note: String,
 }
@@ -185,9 +201,6 @@ impl Default for Config {
             // unless the user opens it.
             overlay_enabled: false,
             preview_enabled: false,
-            overlay_lang: String::new(),
-            overlay_title: String::new(),
-            overlay_sub: String::new(),
             file_roots: Vec::new(),
             gui_gate: GuiGate::Auto,
             gate_idle_seconds: 60,
@@ -197,7 +210,7 @@ impl Default for Config {
             input_method_profiles: HashMap::new(),
             capture_backend: "auto".to_string(),
             failsafe_silence_s: 10,
-            control_idle_s: 120,
+            control_idle_s: 20,
             protected_tier1_hard_deny: false,
             protected_quarantine: false,
             protected_operator_tier0: Vec::new(),
@@ -208,11 +221,18 @@ impl Default for Config {
             captures_max_bytes: 536_870_912,
             transfer_chunk_bytes: 4 * 1024 * 1024,
             transfer_resume_window_s: 3600,
-            vision_enabled: false,
-            vision_endpoint: String::new(),
-            vision_model: String::new(),
-            vision_region_only: true,
-            vision_triggers: vec!["find_miss".to_string()],
+            escalation_enabled: false,
+            escalation_provider: "https://openrouter.ai/api/v1".to_string(),
+            escalation_vision_model: String::new(),
+            escalation_decision_text_model: String::new(),
+            escalation_decision_image_model: String::new(),
+            escalation_embedding_model: String::new(),
+            escalation_region_only: true,
+            escalation_triggers: vec!["find_miss".to_string()],
+            escalation_trim_threshold_chars: 12000,
+            escalation_trim_via_vision: false,
+            browser_cdp_enabled: false,
+            browser_cdp_port: 9222,
             source_note: "no config file; running in observe".to_string(),
         }
     }
@@ -260,7 +280,8 @@ struct RawConfig {
     protected: Option<RawProtected>,
     captures: Option<RawCaptures>,
     transfer: Option<RawTransfers>,
-    vision: Option<RawVision>,
+    escalation: Option<RawEscalation>,
+    browser: Option<RawBrowser>,
 }
 
 #[derive(Deserialize, Default)]
@@ -283,9 +304,9 @@ struct RawServer {
 #[derive(Deserialize, Default)]
 struct RawOverlay {
     enabled: Option<bool>,
-    lang: Option<String>,
-    title: Option<String>,
-    sub: Option<String>,
+    // Legacy toast keys (lang/title/sub) have no fields here and
+    // are ignored on load: the A6 amendment removed the toast
+    // and every toast text setting.
 }
 
 #[derive(Deserialize, Default)]
@@ -348,12 +369,23 @@ struct RawTransfers {
 }
 
 #[derive(Deserialize, Default)]
-struct RawVision {
+struct RawEscalation {
     enabled: Option<bool>,
-    endpoint: Option<String>,
-    model: Option<String>,
+    provider: Option<String>,
+    vision_model: Option<String>,
+    decision_text_model: Option<String>,
+    decision_image_model: Option<String>,
+    embedding_model: Option<String>,
     region_only: Option<bool>,
     triggers: Option<Vec<String>>,
+    trim_threshold_chars: Option<u64>,
+    trim_via_vision: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawBrowser {
+    enabled: Option<bool>,
+    port: Option<u16>,
 }
 
 /// The winmuse data directory: %LOCALAPPDATA%\winmuse.
@@ -462,18 +494,6 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
     if let Some(ov) = raw.overlay {
         if let Some(b) = ov.enabled {
             cfg.overlay_enabled = b;
-        }
-        if let Some(l) = ov.lang {
-            let l = l.trim().to_lowercase();
-            if l == "ja" || l == "en" {
-                cfg.overlay_lang = l;
-            }
-        }
-        if let Some(t) = ov.title {
-            cfg.overlay_title = t;
-        }
-        if let Some(t) = ov.sub {
-            cfg.overlay_sub = t;
         }
     }
     if let Some(pv) = raw.preview {
@@ -618,25 +638,48 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
             cfg.transfer_resume_window_s = n;
         }
     }
-    if let Some(v) = raw.vision {
+    if let Some(v) = raw.escalation {
         if let Some(b) = v.enabled {
-            cfg.vision_enabled = b;
+            cfg.escalation_enabled = b;
         }
-        if let Some(s) = v.endpoint {
-            cfg.vision_endpoint = s;
+        if let Some(s) = v.provider {
+            cfg.escalation_provider = s;
         }
-        if let Some(s) = v.model {
-            cfg.vision_model = s;
+        if let Some(s) = v.vision_model {
+            cfg.escalation_vision_model = s;
+        }
+        if let Some(s) = v.decision_text_model {
+            cfg.escalation_decision_text_model = s;
+        }
+        if let Some(s) = v.decision_image_model {
+            cfg.escalation_decision_image_model = s;
+        }
+        if let Some(s) = v.embedding_model {
+            cfg.escalation_embedding_model = s;
         }
         if let Some(b) = v.region_only {
-            cfg.vision_region_only = b;
+            cfg.escalation_region_only = b;
         }
         if let Some(list) = v.triggers {
-            cfg.vision_triggers = list
+            cfg.escalation_triggers = list
                 .into_iter()
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty())
                 .collect();
+        }
+        if let Some(n) = v.trim_threshold_chars {
+            cfg.escalation_trim_threshold_chars = n;
+        }
+        if let Some(b) = v.trim_via_vision {
+            cfg.escalation_trim_via_vision = b;
+        }
+    }
+    if let Some(v) = raw.browser {
+        if let Some(b) = v.enabled {
+            cfg.browser_cdp_enabled = b;
+        }
+        if let Some(n) = v.port {
+            cfg.browser_cdp_port = n.max(1);
         }
     }
     Ok(cfg)
@@ -705,15 +748,6 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     }
     out.push_str("\n[overlay]\n");
     out.push_str(&format!("enabled = {}\n", cfg.overlay_enabled));
-    if !cfg.overlay_lang.is_empty() {
-        out.push_str(&format!("lang = \"{}\"\n", cfg.overlay_lang));
-    }
-    if !cfg.overlay_title.is_empty() {
-        out.push_str(&format!("title = \"{}\"\n", esc(&cfg.overlay_title)));
-    }
-    if !cfg.overlay_sub.is_empty() {
-        out.push_str(&format!("sub = \"{}\"\n", esc(&cfg.overlay_sub)));
-    }
     out.push_str("\n[preview]\n");
     out.push_str(&format!("enabled = {}\n", cfg.preview_enabled));
     out.push_str("\n[operator]\n");
@@ -751,19 +785,33 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     out.push_str("\n[transfer]\n");
     out.push_str(&format!("chunk_bytes = {}\n", cfg.transfer_chunk_bytes));
     out.push_str(&format!("resume_window_seconds = {}\n", cfg.transfer_resume_window_s));
-    out.push_str("\n[vision]\n");
-    out.push_str(&format!("enabled = {}\n", cfg.vision_enabled));
-    out.push_str(&format!("endpoint = \"{}\"\n", esc(&cfg.vision_endpoint)));
-    out.push_str(&format!("model = \"{}\"\n", esc(&cfg.vision_model)));
-    out.push_str(&format!("region_only = {}\n", cfg.vision_region_only));
+    out.push_str("\n[escalation]\n");
+    out.push_str(&format!("enabled = {}\n", cfg.escalation_enabled));
+    out.push_str(&format!("provider = \"{}\"\n", esc(&cfg.escalation_provider)));
+    out.push_str(&format!("vision_model = \"{}\"\n", esc(&cfg.escalation_vision_model)));
+    out.push_str(&format!("decision_text_model = \"{}\"\n", esc(&cfg.escalation_decision_text_model)));
+    out.push_str(&format!("decision_image_model = \"{}\"\n", esc(&cfg.escalation_decision_image_model)));
+    out.push_str(&format!("embedding_model = \"{}\"\n", esc(&cfg.escalation_embedding_model)));
+    out.push_str(&format!("region_only = {}\n", cfg.escalation_region_only));
+    out.push_str(&format!(
+        "trim_threshold_chars = {}\n",
+        cfg.escalation_trim_threshold_chars
+    ));
+    out.push_str(&format!(
+        "trim_via_vision = {}\n",
+        cfg.escalation_trim_via_vision
+    ));
     out.push_str(&format!(
         "triggers = [{}]\n",
-        cfg.vision_triggers
+        cfg.escalation_triggers
             .iter()
             .map(|t| format!("\"{}\"", esc(t)))
             .collect::<Vec<_>>()
             .join(", ")
     ));
+    out.push_str("\n[browser]\n");
+    out.push_str(&format!("enabled = {}\n", cfg.browser_cdp_enabled));
+    out.push_str(&format!("port = {}\n", cfg.browser_cdp_port));
     out.push_str("\n[protected]\n");
     out.push_str(&format!("tier1_hard_deny = {}\n", cfg.protected_tier1_hard_deny));
     out.push_str(&format!("quarantine = {}\n", cfg.protected_quarantine));
@@ -817,17 +865,6 @@ pub fn os_is_japanese() -> bool {
     langid & 0x3FF == 0x11
 }
 
-/// The overlay language in force: the config choice, or the OS
-/// language when unset ("ja" on Japanese Windows, "en" elsewhere).
-pub fn effective_lang(cfg: &Config) -> String {
-    if cfg.overlay_lang == "ja" || cfg.overlay_lang == "en" {
-        cfg.overlay_lang.clone()
-    } else if os_is_japanese() {
-        "ja".to_string()
-    } else {
-        "en".to_string()
-    }
-}
 
 fn mtime_of(path: &PathBuf) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()

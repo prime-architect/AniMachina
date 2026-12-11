@@ -86,6 +86,175 @@ pub struct StepOutcome {
     pub detail: String,
 }
 
+/// Target classification for `open_path` (B9): ordinary targets
+/// (documents, folders, http/https URLs) are allowed in every
+/// profile; executable-class targets (programs, installers,
+/// scripts, shortcuts to them) are exec-class and require the
+/// full profile, exactly like the `exec` tool. The handler
+/// indirection must not become a way around exec permissions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenKind {
+    Ordinary,
+    ExecClass,
+}
+
+pub const EXEC_OPEN_EXTS: [&str; 27] = [
+    "exe", "msi", "msp", "bat", "cmd", "ps1", "psm1", "scr", "com", "msc", "reg", "vbs", "vbe",
+    "js", "jse", "wsf", "wsh", "lnk", "cpl", "hta", "ins", "isp", "jar", "jnlp", "pif", "gadget",
+    "application",
+];
+
+/// Classify an `open_path` target. `is_dir` comes from the live
+/// filesystem at the call site; URLs classify from the scheme
+/// alone. Pure given its inputs (unit-tested).
+pub fn classify_open_path(raw: &str, is_dir: bool) -> OpenKind {
+    let t = raw.trim().to_lowercase();
+    if t.starts_with("http://") || t.starts_with("https://") {
+        return OpenKind::Ordinary;
+    }
+    if is_dir {
+        return OpenKind::Ordinary;
+    }
+    let ext = std::path::Path::new(raw)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if EXEC_OPEN_EXTS.contains(&ext.as_str()) {
+        OpenKind::ExecClass
+    } else {
+        OpenKind::Ordinary
+    }
+}
+
+/// Profile refusal for an `open_path` target, if any (B9): None
+/// when the active profile may open this kind of target.
+pub fn open_path_refusal(kind: OpenKind, profile: Profile) -> Option<String> {
+    match (kind, profile) {
+        (_, Profile::Full) => None,
+        (OpenKind::Ordinary, _) => None,
+        (OpenKind::ExecClass, _) => Some(
+            "opening a program, installer, or script is an exec-class action and requires the full profile"
+                .to_string(),
+        ),
+    }
+}
+
+/// D1 browser module gate: the settings opt-in. When off, the
+/// module reports itself unavailable (a normal result, not a tool
+/// error) so the caller falls back to the GUI tools silently.
+fn browser_gate(cfg: &Config) -> Option<Value> {
+    if cfg.browser_cdp_enabled {
+        None
+    } else {
+        Some(json!({
+            "available": false,
+            "reason": "browser module is not enabled in settings ([browser] enabled = true)",
+            "fallback": "use the standard GUI tools to drive the browser",
+        }))
+    }
+}
+
+fn browser_unreachable(port: u16, e: &str) -> Value {
+    json!({
+        "available": false,
+        "reason": format!(
+            "no Chromium debug endpoint reachable at 127.0.0.1:{port} ({e}); launch Chrome or Edge with --remote-debugging-port={port} for agent use; the server never launches a browser"
+        ),
+        "fallback": "use the standard GUI tools to drive the browser",
+    })
+}
+
+fn open_kind_of_args(a: &Map<String, Value>) -> OpenKind {
+    let raw = a.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let is_dir = std::path::Path::new(raw).is_dir();
+    classify_open_path(raw, is_dir)
+}
+
+/// Launch `target` with the OS default handler (B9). Errors carry
+/// the shell result code, never a guessed explanation.
+pub fn shell_open(target: &str) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let verb = wide("open");
+    let file = wide(target);
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "shell default handler failed (ShellExecute result {code}) for: {target}"
+        ))
+    }
+}
+
+/// The handler executable the OS associates with a target (B9
+/// result reporting): folders go to the file manager, URLs to
+/// their protocol handler, files to their verb executable. None
+/// when the OS provides no association; never a guessed name.
+pub fn open_handler_for(target: &str, is_url: bool, is_dir: bool) -> Option<String> {
+    if is_dir {
+        return Some("explorer.exe".to_string());
+    }
+    let assoc = if is_url {
+        target.split("://").next().unwrap_or("").to_lowercase()
+    } else {
+        let ext = std::path::Path::new(target)
+            .extension()?
+            .to_str()?
+            .to_lowercase();
+        format!(".{ext}")
+    };
+    associated_executable(&assoc)
+}
+
+pub fn associated_executable(assoc: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{
+        AssocQueryStringW, ASSOCF, ASSOCSTR_EXECUTABLE,
+    };
+    let wide_a = assoc
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    let mut buf = vec![0u16; 512];
+    let mut len = buf.len() as u32;
+    let hr = unsafe {
+        AssocQueryStringW(
+            ASSOCF(0),
+            ASSOCSTR_EXECUTABLE,
+            PCWSTR(wide_a.as_ptr()),
+            PCWSTR::null(),
+            Some(windows::core::PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
+    };
+    if hr.is_ok() {
+        let s = String::from_utf16_lossy(&buf[..len as usize]);
+        let s = s.trim_end_matches('\0').trim();
+        // The association value may carry a verb argument tail
+        // (an exe path followed by a quoted placeholder); report
+        // the executable path part only.
+        let exe = s.split('%').next().unwrap_or(s).trim().trim_matches('"');
+        if !exe.is_empty() {
+            return Some(exe.to_string());
+        }
+    }
+    None
+}
+
 /// Tools allowed inside an input_batch (C6): input delivery,
 /// waits, and the synthetic `delay` step.
 pub fn batch_tool_allowed(tool: &str) -> bool {
@@ -522,13 +691,14 @@ impl CuServer {
             ),
             Tool::new(
                 "subscribe",
-                "Subscribe this session to desktop events (C4). The server pushes `winmuse/event` notifications (params carry an `event` field) as they happen: window_opened, window_closed, foreground_changed, layout_changed, process_started, process_exited, region_changed (with `region` {x,y,width,height} in real pixels + `threshold` changed-fraction, default 0.05). No polling needed.",
+                "Subscribe this session to desktop events (C4). The server pushes `winmuse/event` notifications (params carry an `event` field) as they happen: window_opened, window_closed, foreground_changed, layout_changed, process_started, process_exited, region_changed (with `region` {x,y,width,height} in real pixels + `threshold` changed-fraction, default 0.05). Pass `narrate: true` with region_changed for a follow-up one-line vision-model narration of material changes (>=25% of the region, at most one per 15s). No polling needed.",
                 schema(json!({"type": "object", "properties": {
                     "topics": {"type": "array", "items": {"type": "string"}},
                     "region": {"type": "object", "properties": {
                         "x": {"type": "integer"}, "y": {"type": "integer"},
                         "width": {"type": "integer"}, "height": {"type": "integer"}}},
-                    "threshold": {"type": "number", "default": 0.05}},
+                    "threshold": {"type": "number", "default": 0.05},
+                    "narrate": {"type": "boolean", "default": false}},
                     "required": ["topics"]})),
             ),
             Tool::new(
@@ -621,6 +791,118 @@ impl CuServer {
                     "shell": {"type": "string", "default": "cmd"},
                     "timeout_s": {"type": "number", "default": 60}},
                     "required": ["command"]})),
+            ),
+            Tool::new(
+                "open_path",
+                "Open a file path (document or folder) or an http/https URL with the operating system's default handler. Opening a program, installer, or script is exec-class and requires the full profile; documents, folders, and URLs work in every profile. Returns the kind and the handler executable where the OS provides it.",
+                schema(json!({"type": "object", "properties": {
+                    "path": {"type": "string"}},
+                    "required": ["path"]})),
+            ),
+            Tool::new(
+                "browser_status",
+                "Report the D1 browser module state: settings opt-in, debug endpoint reachability on the configured port, and tab count. Attach-only: the server never launches a browser. available=false means browser work should use the standard GUI tools.",
+                schema(json!({"type": "object", "properties": {}})),
+            ),
+            Tool::new(
+                "browser_tabs",
+                "List page tabs of the attached Chromium instance (index, id, title, url). Requires the browser module enabled in settings and a debug-enabled Chromium already running; otherwise returns available=false and GUI tools should be used. Full profile only.",
+                schema(json!({"type": "object", "properties": {}})),
+            ),
+            Tool::new(
+                "browser_open",
+                "Open a URL in a new tab of the attached Chromium instance by command (no pixel clicking). Full profile only.",
+                schema(json!({"type": "object", "properties": {
+                    "url": {"type": "string"}},
+                    "required": ["url"]})),
+            ),
+            Tool::new(
+                "browser_switch",
+                "Bring a tab to the front in the attached Chromium instance. tab is a target id or a 0-based index from browser_tabs. Full profile only.",
+                schema(json!({"type": "object", "properties": {
+                    "tab": {}}})),
+            ),
+            Tool::new(
+                "browser_close",
+                "Close a tab in the attached Chromium instance. tab is a target id or a 0-based index from browser_tabs. Full profile only.",
+                schema(json!({"type": "object", "properties": {
+                    "tab": {}},
+                    "required": ["tab"]})),
+            ),
+            Tool::new(
+                "browser_navigate",
+                "Navigate a tab by command: give url to go there, or op back|forward|reload. tab defaults to the first page. Full profile only.",
+                schema(json!({"type": "object", "properties": {
+                    "tab": {},
+                    "url": {"type": "string"},
+                    "op": {"type": "string"}}})),
+            ),
+            Tool::new(
+                "browser_snapshot",
+                "Snapshot the page accessibility tree with element references (ref, role, name). References feed browser_click and browser_type. Full profile only.",
+                schema(json!({"type": "object", "properties": {
+                    "tab": {}}})),
+            ),
+            Tool::new(
+                "browser_click",
+                "Click the element a browser_snapshot ref points at (scrolls into view and focuses first). Full profile only.",
+                schema(json!({"type": "object", "properties": {
+                    "ref": {"type": "string"}},
+                    "required": ["ref"]})),
+            ),
+            Tool::new(
+                "browser_type",
+                "Type text into the element a browser_snapshot ref points at (focuses and selects first). submit=true presses Enter afterwards. Full profile only.",
+                schema(json!({"type": "object", "properties": {
+                    "ref": {"type": "string"},
+                    "text": {"type": "string"},
+                    "submit": {"type": "boolean"}},
+                    "required": ["ref", "text"]})),
+            ),
+            Tool::new(
+                "browser_text",
+                "Extract the readable text (innerText) of a page in the attached Chromium instance. Full profile only.",
+                schema(json!({"type": "object", "properties": {
+                    "tab": {}}})),
+            ),
+            Tool::new(
+                "browser_wait",
+                "Wait for a page load to finish (load event / readyState complete) instead of polling. timeout_s defaults to 30. Full profile only.",
+                schema(json!({"type": "object", "properties": {
+                    "tab": {},
+                    "timeout_s": {"type": "number"}}})),
+            ),
+            Tool::new(
+                "verify_state",
+                "Ask a typed probability question (noul/choice/score/box) through the configured decision model slot. Text evidence routes to the text-only decision slot; image evidence (hwnd/title/monitor/region, or kind=box) routes to the image decision slot. Advisory only: low confidence or provider failure falls through to ordinary verification and says so in the result and audit log.",
+                schema(json!({"type": "object", "properties": {
+                    "kind": {"type": "string", "default": "noul"},
+                    "question": {"type": "string"},
+                    "options": {"description": "Choice options: array of keys or an object mapping key to definition"},
+                    "legend": {"type": "object"},
+                    "text": {"type": "string"},
+                    "hwnd": {"type": "integer"},
+                    "title": {"type": "string"},
+                    "monitor": {"type": "integer"},
+                    "region": {"type": "object", "properties": {
+                        "x": {"type": "integer"}, "y": {"type": "integer"},
+                        "width": {"type": "integer"}, "height": {"type": "integer"}}}},
+                    "required": ["question"]})),
+            ),
+            Tool::new(
+                "recall",
+                "Semantic recall over the local index of window titles, audit entries, and snapshot digests (embedded through the configured embedding model). Returns ranked hits with timestamps and live window references. Rebuilds the index from the audit log when it is empty.",
+                schema(json!({"type": "object", "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer", "default": 10}},
+                    "required": ["query"]})),
+            ),
+            Tool::new(
+                "fetch_raw_result",
+                "Retrieve the raw (untrimmed) text of a tool result that was returned trimmed. Pass the result_id from the trimmed result's marker. Raw texts expire after the captures retention window.",
+                schema(json!({"type": "object", "properties": {
+                    "result_id": {"type": "string"}},
+                    "required": ["result_id"]})),
             ),
             Tool::new(
                 "shell_open",
@@ -959,22 +1241,33 @@ impl CuServer {
                     frames,
                     error,
                 );
+                crate::recall::enqueue(
+                    &cfg,
+                    "audit",
+                    format!("{name} {decision} {summary}")
+                        .chars()
+                        .take(400)
+                        .collect(),
+                    None,
+                    None,
+                );
             }
         };
         let log = |decision: &str| log_full(decision, None, false);
-        const READ_ONLY: [&str; 22] = [
+        const READ_ONLY: [&str; 26] = [
             "screenshot", "screen_info", "list_windows", "window_list", "list_elements",
             "get_element_text", "read_file", "list_dir", "clipboard_get", "find_text",
             "presence", "desktop_list", "shell_list", "wait_for_window", "wait_for_text",
             "wait_for_change", "wait_for_process", "audit_export", "read_window", "health", "subscribe", "unsubscribe",
+            "fetch_raw_result", "recall", "verify_state", "browser_status",
         ];
-        const INPUT_TOOLS: [&str; 13] = [
+        const INPUT_TOOLS: [&str; 14] = [
             "mouse_move", "click", "drag", "scroll", "key_press", "type_text", "paste_text",
             "clipboard_set", "invoke_element", "set_element_value",
-            "focus_window", "window_op", "input_batch",
+            "focus_window", "window_op", "input_batch", "open_path",
         ];
         if matches!(name, "operation_begin" | "operation_end" | "operation_status") {
-            let (result, decision) = self.dispatch_op(name, args, &cfg, eff_profile);
+            let (result, decision) = self.dispatch_op(name, args, &cfg, eff_profile, session);
             log(decision);
             return result;
         }
@@ -1060,10 +1353,11 @@ impl CuServer {
         // Presence gate (fork spec section 5): GUI actions only.
         // Non-GUI tools (exec, shells, files) stay available as the
         // fallback the spec intends; read tools never reach here.
-        const GATED_TOOLS: [&str; 15] = [
+        const GATED_TOOLS: [&str; 16] = [
             "mouse_move", "click", "drag", "scroll", "key_press", "type_text", "paste_text",
             "focus_window", "invoke_element", "set_element_value",
             "clipboard_set", "window_op", "desktop_switch", "desktop_move_window", "input_batch",
+            "open_path",
         ];
         if GATED_TOOLS.contains(&name) {
             if let Some(reason) =
@@ -1108,7 +1402,7 @@ impl CuServer {
                 Err((holder_id, holder_label)) => {
                     log("controlled_by_other");
                     return CallToolResult::success(vec![ContentBlock::text(format!(
-                        "CONTROLLED_BY_OTHER: input is controlled by session {} ({}); that session must call release_control, or wait for the idle expiry",
+                        "CONTROLLED_BY_OTHER: input is controlled by session {} ({}); the lock releases automatically when the holder's current action completes, or after the idle expiry",
                         holder_label, holder_id
                     ))]);
                 }
@@ -1153,6 +1447,31 @@ impl CuServer {
                 }).to_string()));
             }
         }
+        // The focus (control) lock ends with the call that held
+        // it, not with the idle timeout: a completed action never
+        // squats the lock against the next session. Multi-call
+        // sequences re-acquire on their next action call. The
+        // idle expiry remains only as a backstop for crashed
+        // sessions that never complete a call.
+        if INPUT_TOOLS.contains(&name) {
+            self.shared.control_release(session);
+        }
+        if matches!(name, "read_window" | "list_elements") {
+            if let Some(digest) = result.content.iter().find_map(|b| match b {
+                ContentBlock::Text(t) => Some(t.text.clone()),
+                _ => None,
+            }) {
+                let hwnd = args.and_then(|a| a.get("hwnd")).and_then(|v| v.as_i64());
+                crate::recall::enqueue(
+                    &cfg,
+                    "snapshot",
+                    digest.chars().take(500).collect(),
+                    hwnd,
+                    None,
+                );
+            }
+        }
+        let result = self.apply_trimming(args, &cfg, result);
         result
     }
 
@@ -1323,14 +1642,22 @@ impl CuServer {
                         "transfers_active": self.shared.transfers.active_count(
                             std::time::Duration::from_secs(cfg.transfer_resume_window_s.max(1)),
                         ),
-                        "vision_enabled": cfg.vision_enabled,
-                        "vision_endpoint": cfg.vision_endpoint,
-                        "vision_model": cfg.vision_model,
-                        "vision_region_only": cfg.vision_region_only,
-                        "vision_triggers": cfg.vision_triggers,
-                        "vision_key_set": crate::vision::cred_get()
+                        "escalation_enabled": cfg.escalation_enabled,
+                        "escalation_provider": crate::escalation::endpoint_host(&cfg),
+                        "escalation_models": {
+                            "vision": cfg.escalation_vision_model,
+                            "decision_text": cfg.escalation_decision_text_model,
+                            "decision_image": cfg.escalation_decision_image_model,
+                            "embedding": cfg.escalation_embedding_model,
+                        },
+                        "escalation_region_only": cfg.escalation_region_only,
+                        "escalation_triggers": cfg.escalation_triggers,
+                        "browser_cdp_enabled": cfg.browser_cdp_enabled,
+                        "browser_cdp_port": cfg.browser_cdp_port,
+                        "escalation_key_set": crate::escalation::cred_get()
                             .map(|k| !k.trim().is_empty())
                             .unwrap_or(false),
+                        "escalation_slot_tests": crate::escalation::last_tests_json(),
                         "protected_tier1_hard_deny": cfg.protected_tier1_hard_deny,
                         "protected_quarantine": cfg.protected_quarantine,
                         "protected_mass_count": cfg.protected_mass_count,
@@ -2151,6 +2478,666 @@ impl CuServer {
                 .to_string()),
                 Err(e) => err(e),
             },
+            "browser_status" => {
+                let cfg_now = self.shared.config.read().unwrap().clone();
+                let port = cfg_now.browser_cdp_port;
+                let reachable = crate::browser::list_tabs(port).is_ok();
+                let available = cfg_now.browser_cdp_enabled && reachable;
+                let reason: Option<String> = if !cfg_now.browser_cdp_enabled {
+                    Some("browser module is not enabled in settings ([browser] enabled = true)".to_string())
+                } else if !reachable {
+                    Some(format!("no Chromium debug endpoint reachable at 127.0.0.1:{port}; launch Chrome or Edge with --remote-debugging-port={port} for agent use; the server never launches a browser"))
+                } else {
+                    None
+                };
+                let tabs_n = crate::browser::list_tabs(port).map(|t| t.len()).unwrap_or(0);
+                text(json!({
+                    "available": available,
+                    "enabled": cfg_now.browser_cdp_enabled,
+                    "reachable": reachable,
+                    "port": port,
+                    "browser": crate::browser::browser_version(port),
+                    "tabs": tabs_n,
+                    "reason": reason,
+                    "fallback": "use the standard GUI tools to drive the browser",
+                }).to_string())
+            },
+            "browser_tabs" => {
+                let cfg_now = self.shared.config.read().unwrap().clone();
+                if let Some(g) = browser_gate(&cfg_now) {
+                    return text(g.to_string());
+                }
+                let port = cfg_now.browser_cdp_port;
+                match crate::browser::list_tabs(port) {
+                    Ok(tabs) => {
+                        let list: Vec<Value> = tabs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, t)| crate::browser::tab_json(t, i))
+                            .collect();
+                        text(json!({"available": true, "tabs": list}).to_string())
+                    }
+                    Err(e) => text(browser_unreachable(port, &e).to_string()),
+                }
+            },
+            "browser_open" => {
+                let cfg_now = self.shared.config.read().unwrap().clone();
+                if let Some(g) = browser_gate(&cfg_now) {
+                    return text(g.to_string());
+                }
+                let url = gs("url", "");
+                if url.trim().is_empty() {
+                    return err("browser_open requires a non-empty url".to_string());
+                }
+                let port = cfg_now.browser_cdp_port;
+                match crate::browser::open_tab(port, &url) {
+                    Ok(tab) => {
+                        if cfg_now.audit_enabled {
+                            crate::audit::log_full(
+                                &self.shared.audit_path,
+                                "browser_open",
+                                eff_profile.as_str(),
+                                "browser",
+                                &json!(format!("url={url:?} tab={}", tab.id)),
+                                None,
+                                false,
+                            );
+                        }
+                        text(json!({
+                            "available": true,
+                            "tab": {"id": tab.id, "title": tab.title, "url": tab.url},
+                        }).to_string())
+                    }
+                    Err(e) => text(browser_unreachable(port, &e).to_string()),
+                }
+            },
+            "browser_switch" => {
+                let cfg_now = self.shared.config.read().unwrap().clone();
+                if let Some(g) = browser_gate(&cfg_now) {
+                    return text(g.to_string());
+                }
+                let port = cfg_now.browser_cdp_port;
+                let tabs = match crate::browser::list_tabs(port) {
+                    Ok(t) => t,
+                    Err(e) => return text(browser_unreachable(port, &e).to_string()),
+                };
+                let tab = match crate::browser::resolve_tab(&tabs, a.get("tab")) {
+                    Ok(t) => t.clone(),
+                    Err(e) => return err(e),
+                };
+                match crate::browser::activate_tab(port, &tab.id) {
+                    Ok(()) => text(json!({
+                        "available": true,
+                        "tab": {"id": tab.id, "title": tab.title, "url": tab.url},
+                    }).to_string()),
+                    Err(e) => text(browser_unreachable(port, &e).to_string()),
+                }
+            },
+            "browser_close" => {
+                let cfg_now = self.shared.config.read().unwrap().clone();
+                if let Some(g) = browser_gate(&cfg_now) {
+                    return text(g.to_string());
+                }
+                let port = cfg_now.browser_cdp_port;
+                let tabs = match crate::browser::list_tabs(port) {
+                    Ok(t) => t,
+                    Err(e) => return text(browser_unreachable(port, &e).to_string()),
+                };
+                let tab = match crate::browser::resolve_tab(&tabs, a.get("tab")) {
+                    Ok(t) => t.clone(),
+                    Err(e) => return err(e),
+                };
+                match crate::browser::close_tab(port, &tab.id) {
+                    Ok(()) => {
+                        if cfg_now.audit_enabled {
+                            crate::audit::log_full(
+                                &self.shared.audit_path,
+                                "browser_close",
+                                eff_profile.as_str(),
+                                "browser",
+                                &json!(format!("tab={} url={:?}", tab.id, tab.url)),
+                                None,
+                                false,
+                            );
+                        }
+                        text(json!({"available": true, "closed": tab.id}).to_string())
+                    }
+                    Err(e) => text(browser_unreachable(port, &e).to_string()),
+                }
+            },
+            "browser_navigate" => {
+                let cfg_now = self.shared.config.read().unwrap().clone();
+                if let Some(g) = browser_gate(&cfg_now) {
+                    return text(g.to_string());
+                }
+                let port = cfg_now.browser_cdp_port;
+                let tabs = match crate::browser::list_tabs(port) {
+                    Ok(t) => t,
+                    Err(e) => return text(browser_unreachable(port, &e).to_string()),
+                };
+                let tab = match crate::browser::resolve_tab(&tabs, a.get("tab")) {
+                    Ok(t) => t.clone(),
+                    Err(e) => return err(e),
+                };
+                let mut cdp = match crate::browser::Cdp::connect(&tab.ws_url) {
+                    Ok(c) => c,
+                    Err(e) => return text(browser_unreachable(port, &e).to_string()),
+                };
+                let url = gs("url", "");
+                let op = gs("op", "");
+                let what: String = if !url.trim().is_empty() {
+                    match crate::browser::navigate(&mut cdp, &url) {
+                        Ok(()) => format!("url={url:?}"),
+                        Err(e) => return err(e),
+                    }
+                } else {
+                    match op.to_lowercase().as_str() {
+                        "back" => match crate::browser::history_step(&mut cdp, -1) {
+                            Ok(()) => "back".to_string(),
+                            Err(e) => return err(e),
+                        },
+                        "forward" => match crate::browser::history_step(&mut cdp, 1) {
+                            Ok(()) => "forward".to_string(),
+                            Err(e) => return err(e),
+                        },
+                        "reload" => match crate::browser::reload(&mut cdp) {
+                            Ok(()) => "reload".to_string(),
+                            Err(e) => return err(e),
+                        },
+                        _ => {
+                            return err("browser_navigate requires url or op (back|forward|reload)".to_string())
+                        }
+                    }
+                };
+                if cfg_now.audit_enabled {
+                    crate::audit::log_full(
+                        &self.shared.audit_path,
+                        "browser_navigate",
+                        eff_profile.as_str(),
+                        "browser",
+                        &json!(format!("tab={} {what}", tab.id)),
+                        None,
+                        false,
+                    );
+                }
+                text(json!({
+                    "available": true,
+                    "tab": tab.id,
+                    "action": what,
+                }).to_string())
+            },
+            "browser_snapshot" => {
+                let cfg_now = self.shared.config.read().unwrap().clone();
+                if let Some(g) = browser_gate(&cfg_now) {
+                    return text(g.to_string());
+                }
+                let port = cfg_now.browser_cdp_port;
+                let tabs = match crate::browser::list_tabs(port) {
+                    Ok(t) => t,
+                    Err(e) => return text(browser_unreachable(port, &e).to_string()),
+                };
+                let tab = match crate::browser::resolve_tab(&tabs, a.get("tab")) {
+                    Ok(t) => t.clone(),
+                    Err(e) => return err(e),
+                };
+                let mut cdp = match crate::browser::Cdp::connect(&tab.ws_url) {
+                    Ok(c) => c,
+                    Err(e) => return text(browser_unreachable(port, &e).to_string()),
+                };
+                match crate::browser::page_snapshot(&mut cdp) {
+                    Ok((entries, refs)) => {
+                        let count = entries.len();
+                        let mut stored: std::collections::HashMap<String, (String, i64)> =
+                            std::collections::HashMap::new();
+                        for (r, b) in refs {
+                            stored.insert(r, (tab.id.clone(), b));
+                        }
+                        *self.shared.browser_refs.lock().unwrap() = stored;
+                        text(json!({
+                            "available": true,
+                            "tab": {"id": tab.id, "title": tab.title, "url": tab.url},
+                            "count": count,
+                            "nodes": entries,
+                        }).to_string())
+                    }
+                    Err(e) => err(e),
+                }
+            },
+            "browser_click" => {
+                let cfg_now = self.shared.config.read().unwrap().clone();
+                if let Some(g) = browser_gate(&cfg_now) {
+                    return text(g.to_string());
+                }
+                let port = cfg_now.browser_cdp_port;
+                let ref_id = gs("ref", "");
+                let (target_id, backend) = {
+                    let m = self.shared.browser_refs.lock().unwrap();
+                    match m.get(&ref_id) {
+                        Some(v) => v.clone(),
+                        None => {
+                            return err(format!(
+                                "unknown browser ref '{ref_id}'; take a browser_snapshot first (a new snapshot replaces the previous refs)"
+                            ))
+                        }
+                    }
+                };
+                let tabs = match crate::browser::list_tabs(port) {
+                    Ok(t) => t,
+                    Err(e) => return text(browser_unreachable(port, &e).to_string()),
+                };
+                let Some(tab) = tabs.iter().find(|t| t.id == target_id) else {
+                    return err(format!("stale browser ref '{ref_id}': its tab {} is gone; take a fresh browser_snapshot", target_id));
+                };
+                let mut cdp = match crate::browser::Cdp::connect(&tab.ws_url) {
+                    Ok(c) => c,
+                    Err(e) => return text(browser_unreachable(port, &e).to_string()),
+                };
+                match crate::browser::click_backend(&mut cdp, backend) {
+                    Ok(()) => {
+                        if cfg_now.audit_enabled {
+                            crate::audit::log_full(
+                                &self.shared.audit_path,
+                                "browser_click",
+                                eff_profile.as_str(),
+                                "browser",
+                                &json!(format!("ref={ref_id} tab={target_id} backend={backend}")),
+                                None,
+                                false,
+                            );
+                        }
+                        text(json!({"available": true, "clicked_ref": ref_id, "tab": target_id}).to_string())
+                    }
+                    Err(e) => err(e),
+                }
+            },
+            "browser_type" => {
+                let cfg_now = self.shared.config.read().unwrap().clone();
+                if let Some(g) = browser_gate(&cfg_now) {
+                    return text(g.to_string());
+                }
+                let port = cfg_now.browser_cdp_port;
+                let ref_id = gs("ref", "");
+                let text_arg = gs("text", "");
+                let submit = a.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+                let (target_id, backend) = {
+                    let m = self.shared.browser_refs.lock().unwrap();
+                    match m.get(&ref_id) {
+                        Some(v) => v.clone(),
+                        None => {
+                            return err(format!(
+                                "unknown browser ref '{ref_id}'; take a browser_snapshot first (a new snapshot replaces the previous refs)"
+                            ))
+                        }
+                    }
+                };
+                let tabs = match crate::browser::list_tabs(port) {
+                    Ok(t) => t,
+                    Err(e) => return text(browser_unreachable(port, &e).to_string()),
+                };
+                let Some(tab) = tabs.iter().find(|t| t.id == target_id) else {
+                    return err(format!("stale browser ref '{ref_id}': its tab {} is gone; take a fresh browser_snapshot", target_id));
+                };
+                let mut cdp = match crate::browser::Cdp::connect(&tab.ws_url) {
+                    Ok(c) => c,
+                    Err(e) => return text(browser_unreachable(port, &e).to_string()),
+                };
+                match crate::browser::type_backend(&mut cdp, backend, &text_arg, submit) {
+                    Ok(()) => {
+                        if cfg_now.audit_enabled {
+                            crate::audit::log_full(
+                                &self.shared.audit_path,
+                                "browser_type",
+                                eff_profile.as_str(),
+                                "browser",
+                                &json!(format!("ref={ref_id} tab={target_id} chars={} submit={submit}", text_arg.chars().count())),
+                                None,
+                                false,
+                            );
+                        }
+                        text(json!({"available": true, "typed_ref": ref_id, "tab": target_id, "chars": text_arg.chars().count()}).to_string())
+                    }
+                    Err(e) => err(e),
+                }
+            },
+            "browser_text" => {
+                let cfg_now = self.shared.config.read().unwrap().clone();
+                if let Some(g) = browser_gate(&cfg_now) {
+                    return text(g.to_string());
+                }
+                let port = cfg_now.browser_cdp_port;
+                let tabs = match crate::browser::list_tabs(port) {
+                    Ok(t) => t,
+                    Err(e) => return text(browser_unreachable(port, &e).to_string()),
+                };
+                let tab = match crate::browser::resolve_tab(&tabs, a.get("tab")) {
+                    Ok(t) => t.clone(),
+                    Err(e) => return err(e),
+                };
+                let mut cdp = match crate::browser::Cdp::connect(&tab.ws_url) {
+                    Ok(c) => c,
+                    Err(e) => return text(browser_unreachable(port, &e).to_string()),
+                };
+                match crate::browser::page_text(&mut cdp) {
+                    Ok(t) => text(json!({
+                        "available": true,
+                        "tab": {"id": tab.id, "title": tab.title, "url": tab.url},
+                        "text": t,
+                    }).to_string()),
+                    Err(e) => err(e),
+                }
+            },
+            "browser_wait" => {
+                let cfg_now = self.shared.config.read().unwrap().clone();
+                if let Some(g) = browser_gate(&cfg_now) {
+                    return text(g.to_string());
+                }
+                let port = cfg_now.browser_cdp_port;
+                let tabs = match crate::browser::list_tabs(port) {
+                    Ok(t) => t,
+                    Err(e) => return text(browser_unreachable(port, &e).to_string()),
+                };
+                let tab = match crate::browser::resolve_tab(&tabs, a.get("tab")) {
+                    Ok(t) => t.clone(),
+                    Err(e) => return err(e),
+                };
+                let mut cdp = match crate::browser::Cdp::connect(&tab.ws_url) {
+                    Ok(c) => c,
+                    Err(e) => return text(browser_unreachable(port, &e).to_string()),
+                };
+                let timeout_s = gf("timeout_s", 30.0).clamp(1.0, 300.0);
+                let (loaded, elapsed_ms) = crate::browser::wait_loaded(
+                    &mut cdp,
+                    std::time::Duration::from_secs_f64(timeout_s),
+                );
+                text(json!({
+                    "available": true,
+                    "tab": tab.id,
+                    "loaded": loaded,
+                    "elapsed_ms": elapsed_ms,
+                    "timeout_s": timeout_s,
+                }).to_string())
+            },
+            "verify_state" => {
+                let kind = gs("kind", "noul").to_lowercase();
+                let question = gs("question", "");
+                if question.trim().is_empty() {
+                    return err("verify_state requires a non-empty question".to_string());
+                }
+                if !matches!(kind.as_str(), "noul" | "choice" | "score" | "box") {
+                    return err("verify_state kind must be noul, choice, score, or box".to_string());
+                }
+                let cfg_now = self.shared.config.read().unwrap().clone();
+                let text_ev = a.get("text").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let has_image_ev = a.get("hwnd").is_some()
+                    || a.get("title").is_some()
+                    || a.get("monitor").is_some()
+                    || a.get("region").is_some();
+                // Deterministic fallthrough for choice over text evidence.
+                let deterministic: Option<String> = if kind == "choice" {
+                    let opts: Vec<String> = a
+                        .get("options")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|o| o.as_str().map(|s| s.to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    text_ev.as_ref().and_then(|t| {
+                        let low = t.to_lowercase();
+                        opts.iter()
+                            .find(|o| low.contains(&o.to_lowercase()))
+                            .cloned()
+                    })
+                } else {
+                    None
+                };
+                // Capture image evidence when asked for (box always
+                // needs an image; other kinds use one when given).
+                let captured: Option<(image::RgbaImage, i32, i32)> =
+                    if kind == "box" || has_image_ev {
+                        let target = Self::capture_target(a);
+                        match capture::grab_fullres(&target) {
+                            Ok((mut img, ox2, oy2)) => {
+                                if let Some(r) = a.get("region").and_then(|v| v.as_object()) {
+                                    let ri = |k: &str, d: i64| {
+                                        r.get(k).and_then(|v| v.as_i64()).unwrap_or(d)
+                                    };
+                                    let (rx, ry, rw, rh) = (
+                                        ri("x", ox2 as i64),
+                                        ri("y", oy2 as i64),
+                                        ri("width", 0),
+                                        ri("height", 0),
+                                    );
+                                    let ix = (rx - ox2 as i64).clamp(0, img.width() as i64);
+                                    let iy = (ry - oy2 as i64).clamp(0, img.height() as i64);
+                                    let iw = rw.min(img.width() as i64 - ix).max(0);
+                                    let ih = rh.min(img.height() as i64 - iy).max(0);
+                                    if iw <= 0 || ih <= 0 {
+                                        return err(
+                                            "verify_state region is empty or outside the capture"
+                                                .to_string(),
+                                        );
+                                    }
+                                    img = image::imageops::crop_imm(
+                                        &img,
+                                        ix as u32,
+                                        iy as u32,
+                                        iw as u32,
+                                        ih as u32,
+                                    )
+                                    .to_image();
+                                }
+                                Some((img, ox2, oy2))
+                            }
+                            Err(e) => {
+                                return err(format!("verify_state capture failed: {e}"));
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                if captured.is_none() && text_ev.is_none() {
+                    return err(
+                        "verify_state needs evidence: text, hwnd, title, monitor, or region"
+                            .to_string(),
+                    );
+                }
+                let (slot_kind, state) = if let Some((img, _, _)) = &captured {
+                    (
+                        crate::escalation::SlotKind::DecisionImage,
+                        json!([
+                            {"type": "text", "text": "Screenshot."},
+                            {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", crate::escalation::png_b64(img))}},
+                        ]),
+                    )
+                } else {
+                    (
+                        crate::escalation::SlotKind::DecisionText,
+                        json!(text_ev.clone().unwrap_or_default()),
+                    )
+                };
+                let questions = match kind.as_str() {
+                    "box" => json!({"target": {"type": "box", "instructions": question}}),
+                    "choice" => {
+                        let criteria = match a.get("options") {
+                            Some(Value::Object(opts)) => opts.clone(),
+                            Some(Value::Array(arr)) => arr
+                                .iter()
+                                .filter_map(|o| o.as_str().map(|s| (s.to_string(), json!(s))))
+                                .collect::<serde_json::Map<String, Value>>(),
+                            _ => serde_json::Map::new(),
+                        };
+                        json!({"q": {"type": "choice", "instructions": question, "criteria": criteria}})
+                    }
+                    "score" => {
+                        let mut q = json!({"type": "score", "instructions": question});
+                        if let Some(legend) = a.get("legend") {
+                            q.as_object_mut()
+                                .unwrap()
+                                .insert("legend".to_string(), legend.clone());
+                        }
+                        json!({"q": q})
+                    }
+                    _ => json!({"q": {"type": "noul", "instructions": question}}),
+                };
+                let qid = if kind == "box" { "target" } else { "q" };
+                match crate::escalation::decide(&cfg_now, slot_kind, state, questions) {
+                    Ok(resp) => {
+                        let model = resp
+                            .get("model")
+                            .and_then(|m| m.as_str())
+                            .map(|s| s.to_string());
+                        let parsed: Option<(Value, f64)> = match kind.as_str() {
+                            "noul" => crate::escalation::parse_noul(&resp, qid).map(|(v, p, c)| {
+                                (json!({"answer": v, "probability_true": p, "confidence": c}), c)
+                            }),
+                            "choice" => crate::escalation::parse_choice(&resp, qid).map(|(chosen, probs, c)| {
+                                (json!({
+                                    "answer": chosen,
+                                    "probabilities": probs.iter().map(|(k, p)| (k.clone(), json!(p))).collect::<serde_json::Map<String, Value>>(),
+                                    "confidence": c,
+                                }), c)
+                            }),
+                            "score" => crate::escalation::parse_score(&resp, qid).map(|(v, c)| {
+                                (json!({"answer": v, "confidence": c}), c.unwrap_or(1.0))
+                            }),
+                            _ => crate::escalation::parse_box(&resp, qid).ok().map(|b| {
+                                let (iw, ih) = captured
+                                    .as_ref()
+                                    .map(|(img, _, _)| (img.width() as f64, img.height() as f64))
+                                    .unwrap_or((1000.0, 1000.0));
+                                (
+                                    json!({
+                                        "box": {"left": b.left, "top": b.top, "right": b.right, "bottom": b.bottom},
+                                        "center_px": {"x": (b.left + b.right) / 2.0 / 1000.0 * iw, "y": (b.top + b.bottom) / 2.0 / 1000.0 * ih},
+                                        "image": {"width": iw, "height": ih},
+                                        "confidence": b.confidence,
+                                    }),
+                                    b.confidence.unwrap_or(1.0),
+                                )
+                            }),
+                        };
+                        match parsed {
+                            Some((fields, conf)) => {
+                                let low = conf < 0.6;
+                                let source = if low { "fallthrough" } else { slot_kind.as_str() };
+                                if cfg_now.audit_enabled {
+                                    crate::audit::log_full(
+                                        &self.shared.audit_path,
+                                        "verify_state",
+                                        eff_profile.as_str(),
+                                        "verify_state",
+                                        &json!(format!(
+                                            "kind={kind} source={source} confidence={conf} model={model:?}"
+                                        )),
+                                        None,
+                                        false,
+                                    );
+                                }
+                                let mut out = json!({
+                                    "kind": kind,
+                                    "source": source,
+                                    "slot": slot_kind.as_str(),
+                                    "model": model,
+                                    "confidence": conf,
+                                    "low_confidence_fallthrough": low,
+                                });
+                                out.as_object_mut()
+                                    .unwrap()
+                                    .extend(fields.as_object().cloned().unwrap_or_default());
+                                if low {
+                                    out.as_object_mut().unwrap().insert(
+                                        "deterministic_answer".to_string(),
+                                        deterministic
+                                            .clone()
+                                            .map(Value::String)
+                                            .unwrap_or(Value::Null),
+                                    );
+                                }
+                                text(out.to_string())
+                            }
+                            None => text(json!({
+                                "kind": kind,
+                                "source": "fallthrough",
+                                "slot": slot_kind.as_str(),
+                                "model": model,
+                                "judgment_error": format!("unparsable {kind} answer in decisions response"),
+                                "deterministic_answer": deterministic.clone().map(Value::String).unwrap_or(Value::Null),
+                            }).to_string()),
+                        }
+                    }
+                    Err(e) => text(json!({
+                        "kind": kind,
+                        "source": "fallthrough",
+                        "slot": slot_kind.as_str(),
+                        "judgment_error": e,
+                        "deterministic_answer": deterministic.map(Value::String).unwrap_or(Value::Null),
+                    }).to_string()),
+                }
+            },
+            "recall" => {
+                let query = gs("query", "");
+                let limit = gf("limit", 10.0) as usize;
+                let cfg_now = self.shared.config.read().unwrap().clone();
+                match crate::recall::recall_query(&cfg_now, &query, limit) {
+                    Ok((hits, total, rebuilt)) => text(json!({
+                        "query": query,
+                        "hits": hits.iter().map(|h| json!({
+                            "score": h.score, "at": h.at, "kind": h.kind, "text": h.text,
+                            "hwnd": h.hwnd, "title": h.title, "live": h.live,
+                        })).collect::<Vec<_>>(),
+                        "index_entries": total,
+                        "rebuilt_from_audit": rebuilt,
+                    }).to_string()),
+                    Err(e) => err(e),
+                }
+            },
+            "fetch_raw_result" => {
+                let id = gs("result_id", "");
+                let ttl = std::time::Duration::from_secs(
+                    self.shared.config.read().unwrap().captures_ttl_s.max(1),
+                );
+                match self.shared.fetch_raw_result(&id, ttl) {
+                    Some(raw) => text(raw),
+                    None => err(format!("unknown or expired result_id: {id}")),
+                }
+            },
+            "open_path" => {
+                let raw = gs("path", "");
+                let target = raw.trim();
+                if target.is_empty() {
+                    return err("open_path requires a non-empty path or URL".to_string());
+                }
+                let lower = target.to_lowercase();
+                let is_url = lower.starts_with("http://") || lower.starts_with("https://");
+                let path = std::path::Path::new(target);
+                let is_dir = !is_url && path.is_dir();
+                if !is_url && !path.exists() {
+                    return err(format!("open_path target does not exist: {target}"));
+                }
+                let kind = classify_open_path(target, is_dir);
+                let kind_name = if is_url {
+                    "url"
+                } else if is_dir {
+                    "folder"
+                } else if kind == OpenKind::ExecClass {
+                    "executable"
+                } else {
+                    "document"
+                };
+                let handler = open_handler_for(target, is_url, is_dir);
+                match shell_open(target) {
+                    Ok(()) => text(json!({
+                        "opened": target,
+                        "kind": kind_name,
+                        "handler": handler,
+                        "via": "shell default handler",
+                    })
+                    .to_string()),
+                    Err(e) => err(e),
+                }
+            },
             "shell_open" => match crate::exec::shell_open(
                 &self.shared.shells,
                 &gs("name", ""),
@@ -2474,12 +3461,17 @@ impl CuServer {
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.05)
                     .clamp(0.0, 1.0);
+                let narrate = a
+                    .get("narrate")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let subscribed = self.shared.subscribe(
                     session,
                     crate::events::SubscriptionSet {
                         topics: topics.into_iter().collect(),
                         region,
                         threshold,
+                        narrate,
                     },
                 );
                 text(json!({"subscribed": subscribed, "session": session}).to_string())
@@ -2588,11 +3580,11 @@ impl CuServer {
                     let target = Self::capture_target(a);
                     match capture::grab_fullres(&target) {
                         Ok((img, ox, oy)) => {
-                            // Kept only for a non-region-only vision
-                            // escalation (B8); no clone otherwise.
+                            // Kept only for a non-region-only escalation
+                            // (B8); no clone otherwise.
                             let full_img = {
                                 let c = self.shared.config.read().unwrap();
-                                if c.vision_enabled && !c.vision_region_only {
+                                if c.escalation_enabled && !c.escalation_region_only {
                                     Some(img.clone())
                                 } else {
                                     None
@@ -2629,16 +3621,19 @@ impl CuServer {
                                         .get("escalate")
                                         .and_then(|v| v.as_bool())
                                         .unwrap_or(false);
+                                    let mut vision_error: Option<String> = None;
+                                    let mut judgment_error: Option<String> = None;
                                     if matches.is_empty()
-                                        && crate::vision::should_escalate(
+                                        && crate::escalation::should_escalate(
                                             &cfg_now,
                                             explicit,
                                             true,
                                             total_words == 0,
+                                            "find_text",
                                         )
                                     {
                                         let (send_img, off_x, off_y) =
-                                            if cfg_now.vision_region_only {
+                                            if cfg_now.escalation_region_only {
                                                 (
                                                     &work,
                                                     ox as f64 + crop_ox as f64,
@@ -2654,23 +3649,25 @@ impl CuServer {
                                                     ),
                                                 }
                                             };
-                                        match crate::vision::escalate(
+                                        match crate::escalation::escalate_adapted(
                                             &cfg_now, send_img, &query,
                                         ) {
-                                            Ok(ans) => {
+                                            Ok((ans, adaptations)) => {
                                                 if cfg_now.audit_enabled {
                                                     crate::audit::log_full(
                                                         &self.shared.audit_path,
                                                         "find_text",
                                                         eff_profile.as_str(),
-                                                        "vision_escalation",
+                                                        "escalation",
                                                         &json!(format!(
-                                                            "query={query:?} region={}x{} endpoint={}",
+                                                            "query={query:?} region={}x{} endpoint={} model={} adaptations={:?}",
                                                             send_img.width(),
                                                             send_img.height(),
-                                                            crate::vision::endpoint_host(
-                                                                &cfg_now.vision_endpoint,
+                                                            crate::escalation::endpoint_host(
+                                                                &cfg_now,
                                                             ),
+                                                            cfg_now.escalation_vision_model,
+                                                            adaptations,
                                                         )),
                                                         None,
                                                         false,
@@ -2678,11 +3675,11 @@ impl CuServer {
                                                 }
                                                 let r1 =
                                                     |v: f64| (v * 10.0).round() / 10.0;
-                                                let list: Vec<Value> = if ans.found {
-                                                    let cx = off_x + ans.x.unwrap_or(0.0);
-                                                    let cy = off_y + ans.y.unwrap_or(0.0);
-                                                    vec![json!({
-                                                        "text": ans.text.unwrap_or_default(),
+                                                if ans.found {
+                                                    let cx = off_x + ans.x;
+                                                    let cy = off_y + ans.y;
+                                                    let list: Vec<Value> = vec![json!({
+                                                        "text": ans.text,
                                                         "x": r1(cx),
                                                         "y": r1(cy),
                                                         "width": 0.0,
@@ -2690,11 +3687,8 @@ impl CuServer {
                                                         "center_x": r1(cx),
                                                         "center_y": r1(cy),
                                                         "source": "vision",
-                                                    })]
-                                                } else {
-                                                    Vec::new()
-                                                };
-                                                return text(json!({
+                                                    })];
+                                                    return text(json!({
                                                     "query": query,
                                                     "target": target.describe(),
                                                     "origin_x": ox,
@@ -2702,21 +3696,110 @@ impl CuServer {
                                                     "matches": list,
                                                     "source": "vision",
                                                     "escalated": true,
-                                                })
-                                                .to_string());
+                                                    "adaptations": adaptations,
+                                                    })
+                                                    .to_string());
+                                                }
+                                                // Vision read nothing actionable: fall through to the
+                                                // image decision box grounding below.
                                             }
                                             Err(e) => {
+                                                // Fall through to image decision box grounding; the
+                                                // error surfaces in the local result below when no
+                                                // box answer arrives either.
+                                                vision_error = Some(e);
+                                            }
+                                        }
+                                    }
+                                    // Image decision box grounding (D6): the fallback
+                                    // for structureless surfaces when local OCR/UIA and
+                                    // the vision slot found nothing actionable.
+                                    if matches.is_empty()
+                                        && cfg_now.escalation_enabled
+                                        && !cfg_now
+                                            .escalation_decision_image_model
+                                            .trim()
+                                            .is_empty()
+                                    {
+                                        let (send_img, off_x, off_y) =
+                                            if cfg_now.escalation_region_only {
+                                                (
+                                                    &work,
+                                                    ox as f64 + crop_ox as f64,
+                                                    oy as f64 + crop_oy as f64,
+                                                )
+                                            } else {
+                                                match &full_img {
+                                                    Some(f) => (f, ox as f64, oy as f64),
+                                                    None => (
+                                                        &work,
+                                                        ox as f64 + crop_ox as f64,
+                                                        oy as f64 + crop_oy as f64,
+                                                    ),
+                                                }
+                                            };
+                                        match crate::escalation::decide_box(
+                                            &cfg_now,
+                                            send_img,
+                                            &format!(
+                                                "Locate the following text on screen: {query}"
+                                            ),
+                                        ) {
+                                            Ok(b) => {
+                                                if cfg_now.audit_enabled {
+                                                    crate::audit::log_full(
+                                                        &self.shared.audit_path,
+                                                        "find_text",
+                                                        eff_profile.as_str(),
+                                                        "judgment_box",
+                                                        &json!(format!(
+                                                            "query={query:?} model={} confidence={:?} box={}x{}+{}+{}",
+                                                            cfg_now
+                                                                .escalation_decision_image_model,
+                                                            b.confidence,
+                                                            b.left,
+                                                            b.top,
+                                                            b.right,
+                                                            b.bottom,
+                                                        )),
+                                                        None,
+                                                        false,
+                                                    );
+                                                }
+                                                let r1 = |v: f64| (v * 10.0).round() / 10.0;
+                                                let iw = send_img.width() as f64;
+                                                let ih = send_img.height() as f64;
+                                                let cx = off_x
+                                                    + (b.left + b.right) / 2.0 / 1000.0 * iw;
+                                                let cy = off_y
+                                                    + (b.top + b.bottom) / 2.0 / 1000.0 * ih;
+                                                let bw = (b.right - b.left).abs() / 1000.0 * iw;
+                                                let bh = (b.bottom - b.top).abs() / 1000.0 * ih;
+                                                let list: Vec<Value> = vec![json!({
+                                                    "text": query,
+                                                    "x": r1(off_x + b.left / 1000.0 * iw),
+                                                    "y": r1(off_y + b.top / 1000.0 * ih),
+                                                    "width": r1(bw),
+                                                    "height": r1(bh),
+                                                    "center_x": r1(cx),
+                                                    "center_y": r1(cy),
+                                                    "source": "judgment-box",
+                                                })];
                                                 return text(json!({
                                                     "query": query,
                                                     "target": target.describe(),
                                                     "origin_x": ox,
                                                     "origin_y": oy,
-                                                    "matches": Vec::<Value>::new(),
-                                                    "source": "local",
-                                                    "escalated": false,
-                                                    "vision_error": e,
+                                                    "matches": list,
+                                                    "source": "judgment-box",
+                                                    "escalated": true,
+                                                    "judgment_model": cfg_now.escalation_decision_image_model,
+                                                    "confidence": b.confidence,
                                                 })
                                                 .to_string());
+                                            }
+                                            Err(e) => {
+                                                judgment_error = Some(e);
                                             }
                                         }
                                     }
@@ -2741,6 +3824,8 @@ impl CuServer {
                                         "origin_x": ox, "origin_y": oy,
                                         "matches": list,
                                         "source": "local",
+                                        "escalation_error": vision_error,
+                                        "judgment_error": judgment_error,
                                     })
                                     .to_string())
                                 }
@@ -3141,13 +4226,92 @@ fn eff_allows(cfg: &Config, eff_allow: Option<&[String]>, p: &str) -> bool {
     }
 }
 
+/// Trim one oversized result text (U3): through the vision slot
+/// when the operator enabled that routing and the slot answers,
+/// else deterministic trimming. Returns the trimmed text and
+/// the source that produced it.
+fn trim_one(cfg: &Config, original: &str, threshold: usize) -> (String, &'static str) {
+    if cfg.escalation_trim_via_vision
+        && cfg.escalation_enabled
+        && !cfg.escalation_vision_model.trim().is_empty()
+    {
+        let input = if original.chars().count() > 60000 {
+            crate::trim::elide_middle(original, 40000, 20000)
+        } else {
+            original.to_string()
+        };
+        let prompt = format!(
+            "Compress the following tool output so it is much shorter while preserving every identifier, number, error message, and actionable element. Output only the compressed text.\n\n{input}"
+        );
+        let record = crate::escalation::get_capability_cached(&cfg.escalation_vision_model);
+        if let Ok((out, _, _)) = crate::escalation::chat_once(
+            cfg,
+            &cfg.escalation_vision_model,
+            &prompt,
+            None,
+            record.as_ref(),
+        ) {
+            if !out.trim().is_empty() {
+                return (out, "vision");
+            }
+        }
+    }
+    (crate::trim::trim_block(original, threshold), "deterministic")
+}
+
 impl CuServer {
+    /// Built-in oversized-result trimming (U3, revised D2):
+    /// deterministic by default, raw retrievable by result id.
+    /// Per-call overrides: `raw: true` returns the untrimmed
+    /// result; `trim: true` (or legacy `distilled: true`) forces
+    /// trimming below the configured threshold.
+    fn apply_trimming(
+        &self,
+        args: Option<&Map<String, Value>>,
+        cfg: &Config,
+        mut result: CallToolResult,
+    ) -> CallToolResult {
+        let raw_arg = args
+            .and_then(|a| a.get("raw"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if raw_arg {
+            return result;
+        }
+        let force = args
+            .and_then(|a| a.get("trim").or_else(|| a.get("distilled")))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut threshold = cfg.escalation_trim_threshold_chars as usize;
+        if threshold == 0 && !force {
+            return result;
+        }
+        if force {
+            threshold = 1;
+        }
+        let ttl = std::time::Duration::from_secs(cfg.captures_ttl_s.max(1));
+        for block in result.content.iter_mut() {
+            if let ContentBlock::Text(t) = block {
+                let original = t.text.clone();
+                if original.chars().count() >= threshold {
+                    let (trimmed, source) = trim_one(cfg, &original, threshold);
+                    if trimmed != original {
+                        let id = self.shared.store_raw_result(original.clone(), ttl);
+                        t.text = crate::trim::mark_trimmed(&trimmed, &original, &id, source);
+                    }
+                }
+            }
+        }
+        result
+    }
+
     fn dispatch_op(
         &self,
         name: &str,
         args: Option<&Map<String, Value>>,
         cfg: &Config,
         eff_profile: Profile,
+        session: &str,
     ) -> (CallToolResult, &'static str) {
         let text = |s: String| CallToolResult::success(vec![ContentBlock::text(s)]);
         match name {
@@ -3192,6 +4356,10 @@ impl CuServer {
                 }
             }
             "operation_end" => {
+                // A completed computer-use operation always ends
+                // this session's focus (control) lock; the next
+                // session never waits for the idle expiry.
+                self.shared.control_release(session);
                 uia::clear_cache();
                 let was_cancelled = {
                     let mut op = self.shared.op.lock().unwrap();
@@ -3260,9 +4428,19 @@ impl CuServer {
     ) -> Option<String> {
         match eff_profile {
             Profile::Full => None,
-            Profile::Observe => Some(format!(
-                "profile 'observe' is read-only; input tool '{name}' is not allowed"
-            )),
+            Profile::Observe => {
+                // B9: opening a document, folder, or URL is an
+                // ordinary action allowed under observe; only
+                // exec-class targets refuse.
+                if name == "open_path" {
+                    let empty = Map::new();
+                    open_path_refusal(open_kind_of_args(args.unwrap_or(&empty)), Profile::Observe)
+                } else {
+                    Some(format!(
+                        "profile 'observe' is read-only; input tool '{name}' is not allowed"
+                    ))
+                }
+            }
             Profile::Guided => {
                 let empty_map = Map::new();
                 let a = args.unwrap_or(&empty_map);
@@ -3339,6 +4517,16 @@ impl CuServer {
                     // guided mode it would bypass the allowlist
                     // entirely. shell_close merely ends a session
                     // this server opened, so it stays allowed.
+                    // D1: the browser module drives logged-in
+                    // sessions like the exec channel, so attach is
+                    // full-profile only. browser_status is read-only
+                    // and never reaches this check.
+                    "browser_tabs" | "browser_open" | "browser_switch" | "browser_close"
+                    | "browser_navigate" | "browser_snapshot" | "browser_click"
+                    | "browser_type" | "browser_text" | "browser_wait" => Some(
+                        "browser module attach is not available in guided mode; use the full profile"
+                            .to_string(),
+                    ),
                     "exec" | "shell_open" | "shell_send" => Some(
                         "command execution is not available in guided mode; use the full profile"
                             .to_string(),
@@ -3390,6 +4578,10 @@ impl CuServer {
                             )),
                         }
                     }
+                    // B9: documents, folders, and URLs are ordinary
+                    // actions; programs and scripts are exec-class
+                    // and stay full-profile only, like exec.
+                    "open_path" => open_path_refusal(open_kind_of_args(a), Profile::Guided),
                     _ => None,
                 }
             }
@@ -3838,5 +5030,31 @@ mod fg_tests {
         assert_eq!(fg_match(Some(&intended), &pres(Some(6))), Some(false));
         assert_eq!(fg_match(Some(&intended), &pres(None)), None);
         assert_eq!(fg_match(None, &pres(Some(5))), None);
+    }
+
+    #[test]
+    fn classify_open_path_cases() {
+        assert_eq!(classify_open_path("https://example.com/a", false), OpenKind::Ordinary);
+        assert_eq!(classify_open_path("HTTP://EXAMPLE.COM", false), OpenKind::Ordinary);
+        assert_eq!(classify_open_path(r"C:\docs\notes.txt", false), OpenKind::Ordinary);
+        assert_eq!(classify_open_path(r"C:\docs\report.docx", false), OpenKind::Ordinary);
+        assert_eq!(classify_open_path(r"C:\docs", true), OpenKind::Ordinary);
+        assert_eq!(classify_open_path(r"C:\setup\install.msi", false), OpenKind::ExecClass);
+        assert_eq!(classify_open_path(r"C:\app\tool.EXE", false), OpenKind::ExecClass);
+        assert_eq!(classify_open_path(r"C:\scripts\build.ps1", false), OpenKind::ExecClass);
+        assert_eq!(classify_open_path(r"C:\tools\run.lnk", false), OpenKind::ExecClass);
+        assert_eq!(classify_open_path(r"C:\noext\file", false), OpenKind::Ordinary);
+    }
+
+    #[test]
+    fn open_path_profile_matrix() {
+        // Documents and URLs succeed in every profile (B9
+        // acceptance 2); exec-class targets are full-only.
+        assert!(open_path_refusal(OpenKind::Ordinary, Profile::Observe).is_none());
+        assert!(open_path_refusal(OpenKind::Ordinary, Profile::Guided).is_none());
+        assert!(open_path_refusal(OpenKind::Ordinary, Profile::Full).is_none());
+        assert!(open_path_refusal(OpenKind::ExecClass, Profile::Full).is_none());
+        assert!(open_path_refusal(OpenKind::ExecClass, Profile::Observe).is_some());
+        assert!(open_path_refusal(OpenKind::ExecClass, Profile::Guided).is_some());
     }
 }

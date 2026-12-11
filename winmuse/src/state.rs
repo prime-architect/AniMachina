@@ -55,7 +55,7 @@ pub struct OpState {
     pub armed: bool,        // F9 pressed (only used with require_local_arm)
     pub awaiting_arm: bool, // operation_begin is waiting for F9
     pub last_call: Option<Instant>,
-    pub flash_until: Option<Instant>, // show the "cancelled" toast until then
+    pub flash_until: Option<Instant>, // show the cancelled frame tint until then
     pub suspend: u32,                 // >0 while a screenshot is being captured
     pub hwnd: isize,
     pub visible: bool,
@@ -239,7 +239,12 @@ mod tests {
         assert_eq!(err, ("a".to_string(), "A@1".to_string()));
         assert!(!sh.control_release("b"));
         assert!(sh.control_release("a"));
+        // Release ends the lock at once: the next session takes
+        // it on the same tick, with no idle wait (the completed-
+        // use release rule).
         assert!(sh.control_acquire_at("b", "B@1", exp, t0).is_ok());
+        assert!(sh.control_release("b"));
+        assert!(sh.control_acquire_at("a", "A@1", exp, t0).is_ok());
         // After idle expiry the lock can be taken by another.
         let t1 = t0 + Duration::from_secs(121);
         assert!(sh.control_acquire_at("a", "A@1", exp, t1).is_ok());
@@ -319,6 +324,13 @@ pub struct Shared {
     pub tokens: crate::tokens::TokenStore,
     /// Fallback session counter when no transport id is visible.
     pub anon_seq: AtomicU64,
+    /// Raw texts of trimmed tool results by result id, with the
+    /// instant stored (fetch_raw_result TTL, capped count).
+    pub trim_store: Mutex<std::collections::HashMap<String, (Instant, String)>>,
+    pub trim_seq: AtomicU64,
+    /// Last browser snapshot references (D1): ref id -> CDP
+    /// backendDOMNodeId. Replaced wholesale by each browser_snapshot.
+    pub browser_refs: Mutex<std::collections::HashMap<String, (String, i64)>>,
 }
 
 /// One flattened snapshot node kept for diffing (C5).
@@ -416,6 +428,9 @@ impl Shared {
             transfers: crate::transfers::TransferRegistry::new(),
             tokens: crate::tokens::TokenStore::new(crate::tokens::store_path()),
             anon_seq: AtomicU64::new(0),
+            trim_store: Mutex::new(Default::default()),
+            trim_seq: AtomicU64::new(0),
+            browser_refs: Mutex::new(Default::default()),
         };
         let (kept, deleted) =
             sh.captures.startup_sweep(std::time::Duration::from_secs(ttl_s));
@@ -590,6 +605,52 @@ impl Shared {
         }
     }
 
+    /// Store a trimmed result's raw text for later retrieval
+    /// (fetch_raw_result). Returns the result id. Expired and
+    /// excess entries are pruned on store.
+    pub fn store_raw_result(&self, text: String, ttl: Duration) -> String {
+        let seq = self.trim_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!("raw-{seq}-{nanos}");
+        let now = Instant::now();
+        if let Ok(mut m) = self.trim_store.lock() {
+            m.retain(|_, (at, _)| now.duration_since(*at) < ttl);
+            while m.len() >= 64 {
+                let oldest = m
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => {
+                        m.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+            m.insert(id.clone(), (now, text));
+        }
+        id
+    }
+
+    /// Retrieve a stored raw result within its TTL.
+    pub fn fetch_raw_result(&self, id: &str, ttl: Duration) -> Option<String> {
+        if let Ok(mut m) = self.trim_store.lock() {
+            let hit = m
+                .get(id)
+                .filter(|(at, _)| Instant::now().duration_since(*at) < ttl)
+                .map(|(_, t)| t.clone());
+            if hit.is_none() {
+                m.remove(id);
+            }
+            hit
+        } else {
+            None
+        }
+    }
+
     /// Merge a subscription into the session's set (C4);
     /// returns the resulting topics, sorted.
     pub fn subscribe(
@@ -603,9 +664,11 @@ impl Shared {
                     topics: Default::default(),
                     region: None,
                     threshold: 0.05,
+                    narrate: false,
                 },
             );
             entry.topics.extend(set.topics);
+            entry.narrate = entry.narrate || set.narrate;
             if set.region.is_some() {
                 entry.region = set.region;
             }

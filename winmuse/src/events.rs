@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -27,6 +27,82 @@ pub struct SubscriptionSet {
     pub topics: HashSet<String>,
     pub region: Option<[i32; 4]>,
     pub threshold: f64,
+    /// Opt-in narration (D3): region_changed events for this set
+    /// also carry a one-line vision-model description when the
+    /// change is material (see narration_due).
+    pub narrate: bool,
+}
+
+/// Narration gate (D3): only material changes, at most one
+/// narration per region per interval. Pure.
+pub fn narration_due(frac: f64, last: Option<Instant>, now: Instant) -> bool {
+    frac >= 0.25
+        && last
+            .map(|t| now.duration_since(t) >= Duration::from_secs(15))
+            .unwrap_or(true)
+}
+
+/// Ask the vision slot for a one-line description of the changed
+/// region image and push it as a follow-up region_changed event
+/// to the narrating sessions. Runs on its own thread so the
+/// watcher loop never blocks on the network. Any failure (no
+/// model, provider error) is silent: the plain event already
+/// went out with the changed fraction.
+fn spawn_narration(
+    shared: Arc<Shared>,
+    img: image::RgbaImage,
+    region: [i32; 4],
+    frac: f64,
+    sids: Vec<String>,
+) {
+    std::thread::spawn(move || {
+        let cfg = shared.config.read().unwrap().clone();
+        if !cfg.escalation_enabled || cfg.escalation_vision_model.trim().is_empty() {
+            return;
+        }
+        let record =
+            crate::escalation::get_capability_cached(&cfg.escalation_vision_model);
+        let prompt = "Describe in one short line what changed in this screen region. Output only the one line, no JSON.";
+        let Ok((content, _, _)) = crate::escalation::chat_once(
+            &cfg,
+            &cfg.escalation_vision_model,
+            prompt,
+            Some(&img),
+            record.as_ref(),
+        ) else {
+            return;
+        };
+        let line: String = content.trim().chars().take(240).collect();
+        if line.is_empty() {
+            return;
+        }
+        let Some(handle) = shared.tokio_handle() else {
+            return;
+        };
+        for sid in sids {
+            let Some(peer) = shared.session_peer(&sid) else {
+                continue;
+            };
+            let notif = rmcp::model::ServerNotification::CustomNotification(
+                rmcp::model::CustomNotification::new(
+                    "winmuse/event",
+                    Some(json!({
+                        "event": "region_changed",
+                        "region": region,
+                        "changed_fraction": frac,
+                        "narration": line,
+                    })),
+                ),
+            );
+            let shared2 = shared.clone();
+            let sid2 = sid.clone();
+            handle.spawn(async move {
+                if peer.send_notification(notif).await.is_err() {
+                    shared2.drop_subscription(&sid2);
+                }
+            });
+        }
+    });
 }
 
 impl SubscriptionSet {
@@ -103,6 +179,7 @@ pub fn spawn_events_watcher(shared: Arc<Shared>) {
         let mut prev_procs: Option<HashMap<u32, String>> = None;
         let layout_sig: Mutex<Option<String>> = Mutex::new(None);
         let mut region_prev: HashMap<[i32; 4], image::RgbaImage> = HashMap::new();
+        let mut narrate_last: HashMap<[i32; 4], Instant> = HashMap::new();
         let mut warned_no_handle = false;
         loop {
             std::thread::sleep(Duration::from_millis(500));
@@ -116,6 +193,17 @@ pub fn spawn_events_watcher(shared: Arc<Shared>) {
             let mut events: Vec<(String, Value, Option<[i32; 4]>)> = Vec::new();
             if let Some(prev) = &prev_fg {
                 if prev.foreground_hwnd != fg.foreground_hwnd {
+                    crate::recall::enqueue(
+                        &shared.config.read().unwrap().clone(),
+                        "foreground",
+                        format!(
+                            "{} {}",
+                            fg.foreground_process.as_deref().unwrap_or(""),
+                            fg.foreground_title.as_deref().unwrap_or("")
+                        ),
+                        fg.foreground_hwnd.map(|h| h as i64),
+                        fg.foreground_title.clone(),
+                    );
                     events.push((
                         "foreground_changed".to_string(),
                         json!({
@@ -130,6 +218,13 @@ pub fn spawn_events_watcher(shared: Arc<Shared>) {
             if let Some(prev) = &prev_windows {
                 let (opened, closed) = diff_windows(prev, &windows);
                 for (h, t) in opened {
+                    crate::recall::enqueue(
+                        &shared.config.read().unwrap().clone(),
+                        "window",
+                        t.clone(),
+                        Some(h as i64),
+                        Some(t.clone()),
+                    );
                     events.push((
                         "window_opened".into(),
                         json!({"event": "window_opened", "window": {"hwnd": h, "title": t, "process": crate::win::process_name_of_hwnd_value(h)}}),
@@ -197,6 +292,31 @@ pub fn spawn_events_watcher(shared: Arc<Shared>) {
                                 json!({"event": "region_changed", "region": r, "changed_fraction": frac}),
                                 Some(*r),
                             ));
+                            // D3 narration (opt-in per subscription):
+                            // material changes get a vision-slot
+                            // one-liner as a follow-up event.
+                            let narrate_sids: Vec<String> = subs_snapshot
+                                .iter()
+                                .filter(|(_, s)| {
+                                    s.narrate
+                                        && s.topics.contains("region_changed")
+                                        && s.region == Some(*r)
+                                })
+                                .map(|(sid, _)| sid.clone())
+                                .collect();
+                            if !narrate_sids.is_empty() {
+                                let now = Instant::now();
+                                if narration_due(frac, narrate_last.get(r).copied(), now) {
+                                    narrate_last.insert(*r, now);
+                                    spawn_narration(
+                                        shared.clone(),
+                                        img.clone(),
+                                        *r,
+                                        frac,
+                                        narrate_sids,
+                                    );
+                                }
+                            }
                         }
                     }
                     region_prev.insert(*r, img);
@@ -267,6 +387,16 @@ mod tests {
         let (started, exited) = diff_processes(&pp, &cp);
         assert_eq!(started, vec![(11, "b.exe".to_string())]);
         assert!(exited.is_empty());
+    }
+
+    #[test]
+    fn narration_due_cases() {
+        let t0 = Instant::now();
+        assert!(narration_due(0.25, None, t0));
+        assert!(!narration_due(0.24, None, t0));
+        assert!(!narration_due(0.9, Some(t0), t0));
+        assert!(!narration_due(0.9, Some(t0), t0 + Duration::from_secs(14)));
+        assert!(narration_due(0.9, Some(t0), t0 + Duration::from_secs(15)));
     }
 
     #[test]

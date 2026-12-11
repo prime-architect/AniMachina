@@ -99,6 +99,7 @@ pub fn roots_from_cfg(cfg: &Config) -> WallRoots {
     own_files.push(norm_str(&crate::config::config_path()));
     own_files.push(norm_str(&crate::config::audit_path()));
     own_files.push(norm_str(&crate::config::data_dir().join("tokens.toml")));
+    own_files.push(norm_str(&crate::recall::index_path()));
     WallRoots {
         system_root: norm_of(&env_or("SystemRoot", r"C:\Windows")),
         program_files: norm_of(&env_or("ProgramFiles", r"C:\Program Files")),

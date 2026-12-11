@@ -71,26 +71,34 @@ struct Txt {
     token_shown_once: &'static str,
     token_copy: &'static str,
     token_use_allow: &'static str,
-    vision_heading: &'static str,
-    vision_enable: &'static str,
-    vision_endpoint_label: &'static str,
-    vision_model_label: &'static str,
-    vision_key_label: &'static str,
-    vision_key_note: &'static str,
-    vision_key_clear: &'static str,
-    vision_trig_miss: &'static str,
-    vision_trig_lowconf: &'static str,
-    vision_trig_manual: &'static str,
-    vision_region_only: &'static str,
+    esc_heading: &'static str,
+    esc_enable: &'static str,
+    esc_provider_label: &'static str,
+    esc_key_label: &'static str,
+    esc_key_note: &'static str,
+    esc_key_clear: &'static str,
+    esc_trig_miss: &'static str,
+    esc_trig_lowconf: &'static str,
+    esc_trig_manual: &'static str,
+    esc_region_only: &'static str,
+    esc_trim_via: &'static str,
+    esc_recall_note: &'static str,
+    browser_heading: &'static str,
+    browser_enable: &'static str,
+    browser_port_label: &'static str,
+    browser_note: &'static str,
+    slot_vision_label: &'static str,
+    slot_decision_text_label: &'static str,
+    slot_decision_image_label: &'static str,
+    slot_embedding_label: &'static str,
+    fetch_models_btn: &'static str,
+    test_connection_btn: &'static str,
+    not_tested_label: &'static str,
+    override_label: &'static str,
     loopback_only: &'static str,
     overlay_heading: &'static str,
     overlay_enable: &'static str,
     preview_enable: &'static str,
-    toast_lang_label: &'static str,
-    toast_lang_opts: [&'static str; 3],
-    toast_title: &'static str,
-    toast_sub: &'static str,
-    toast_note: &'static str,
     save: &'static str,
     close: &'static str,
     saved_ok: &'static str,
@@ -136,26 +144,34 @@ const JA: Txt = Txt {
     token_shown_once: "今すぐコピーしてください。一度だけ表示されます:",
     token_copy: "コピー",
     token_use_allow: "guided: 上の許可リストをこのトークンに保存",
-    vision_heading: "Vision エスカレーション（任意）",
-    vision_enable: "Vision エスカレーションを有効化（既定はオフ）",
-    vision_endpoint_label: "エンドポイント URL:",
-    vision_model_label: "モデル:",
-    vision_key_label: "API キー:",
-    vision_key_note: "Windows Credential Manager に保存され、設定ファイルには保存されません。空欄なら保存済みのキーを維持します。",
-    vision_key_clear: "保存済みキーを削除",
-    vision_trig_miss: "テキスト検索ミス時にエスカレーション",
-    vision_trig_lowconf: "OCR が何も読めないとき（低信頼）にエスカレーション",
-    vision_trig_manual: "手動のみ（クライアントが escalate=true を渡す）",
-    vision_region_only: "検索した領域だけを送信（既定オン）",
+    esc_heading: "エスカレーション（クラウドモデル・任意）",
+    esc_enable: "クラウドのエスカレーションを有効化（既定はオフ）",
+    esc_provider_label: "プロバイダー基本URL:",
+    esc_key_label: "API キー:",
+    esc_key_note: "Windows Credential Manager に保存され、設定ファイルには保存されません。空欄なら保存済みのキーを維持します。",
+    esc_key_clear: "保存済みキーを削除",
+    esc_trig_miss: "テキスト検索ミス時にエスカレーション",
+    esc_trig_lowconf: "OCR が何も読めないとき（低信頼）にエスカレーション",
+    esc_trig_manual: "手動のみ（クライアントが escalate=true を渡す）",
+    esc_region_only: "検索した領域だけを送信（既定オン）",
+    esc_trim_via: "長い結果のトリミングに Vision モデルを使う（既定は組み込みトリミング）",
+    esc_recall_note: "Recall 有効時、ウィンドウ題と監査テキストはプロバイダーへ埋め込み送信されます。",
+    browser_heading: "ブラウザモジュール（CDP・任意）",
+    browser_enable: "ブラウザモジュールを有効化（既定はオフ）",
+    browser_port_label: "デバッグポート:",
+    browser_note: "アタッチのみ: エージェント用に --remote-debugging-port=<port> を付けて Chrome/Edge を自分で起動してください。サーバーがブラウザを起動することはありません。なければブラウザツールは利用不可を報告し、GUIツールが使われます。",
+    slot_vision_label: "Vision モデル（チャット）:",
+    slot_decision_text_label: "Decision モデル・テキストのみ:",
+    slot_decision_image_label: "Decision モデル・画像対応:",
+    slot_embedding_label: "Embedding モデル:",
+    fetch_models_btn: "モデル一覧を取得",
+    test_connection_btn: "接続テスト",
+    not_tested_label: "未テスト",
+    override_label: "警告を承知して保存する",
     loopback_only: "ループバックのみ（127.0.0.1；トークン不要）",
     overlay_heading: "オーバーレイ",
-    overlay_enable: "操作中オーバーレイ（発光フレーム＋トースト）を表示する",
+    overlay_enable: "操作中オーバーレイ（発光フレームのみ）を表示する",
     preview_enable: "アクションのプレビュー窓を表示する（右上・フォーカスを奪わない）",
-    toast_lang_label: "トーストの言語",
-    toast_lang_opts: ["おまかせ（OS の言語）", "日本語", "English"],
-    toast_title: "トースト題（操作中）:",
-    toast_sub: "トースト副題（操作中）:",
-    toast_note: "題・副題は空欄なら言語プリセットが使われます。",
     save: "保存",
     close: "閉じる",
     saved_ok: "保存しました。数秒で常駐プロセスに自動反映されます。",
@@ -201,26 +217,34 @@ const EN: Txt = Txt {
     token_shown_once: "Copy it now - shown once only:",
     token_copy: "Copy",
     token_use_allow: "Guided: snapshot the allowlist above into this token",
-    vision_heading: "Vision escalation (optional)",
-    vision_enable: "Enable vision escalation (default off)",
-    vision_endpoint_label: "Endpoint URL:",
-    vision_model_label: "Model:",
-    vision_key_label: "API key:",
-    vision_key_note: "Stored in Windows Credential Manager, never in the config file. Leave blank to keep the stored key.",
-    vision_key_clear: "Clear stored key",
-    vision_trig_miss: "Escalate on find-text miss",
-    vision_trig_lowconf: "Escalate when OCR reads nothing (low confidence)",
-    vision_trig_manual: "Manual only (client must pass escalate=true)",
-    vision_region_only: "Send only the searched region (default on)",
+    esc_heading: "Escalation (cloud models, optional)",
+    esc_enable: "Enable cloud escalation (default off)",
+    esc_provider_label: "Provider base URL:",
+    esc_key_label: "API key:",
+    esc_key_note: "Stored in Windows Credential Manager, never in the config file. Leave blank to keep the stored key.",
+    esc_key_clear: "Clear stored key",
+    esc_trig_miss: "Escalate on find-text miss",
+    esc_trig_lowconf: "Escalate when OCR reads nothing (low confidence)",
+    esc_trig_manual: "Manual only (client must pass escalate=true)",
+    esc_region_only: "Send only the searched region (default on)",
+    esc_trim_via: "Trim long results with the vision model (default: built-in trimming)",
+    esc_recall_note: "When recall indexes, window titles and audit text are embedded via the provider and leave this machine.",
+    browser_heading: "Browser module (CDP, optional)",
+    browser_enable: "Enable browser module (default off)",
+    browser_port_label: "Debug port:",
+    browser_note: "Attach-only: launch Chrome/Edge yourself with --remote-debugging-port=<port> for agent use. The server never launches a browser; without one, browser tools report unavailable and GUI tools are used.",
+    slot_vision_label: "Vision model (chat):",
+    slot_decision_text_label: "Decision model (text only):",
+    slot_decision_image_label: "Decision model (image):",
+    slot_embedding_label: "Embedding model:",
+    fetch_models_btn: "Fetch models",
+    test_connection_btn: "Test connection",
+    not_tested_label: "Not tested",
+    override_label: "Save anyway despite the warning",
     loopback_only: "Loopback only (127.0.0.1; no token required)",
     overlay_heading: "Overlay",
-    overlay_enable: "Show the operation overlay (glow frame + toast)",
+    overlay_enable: "Show the operation overlay (glow frame)",
     preview_enable: "Show the action preview window (top-right, never steals focus)",
-    toast_lang_label: "Toast language",
-    toast_lang_opts: ["Auto (OS language)", "Japanese", "English"],
-    toast_title: "Toast title (operating):",
-    toast_sub: "Toast subtitle (operating):",
-    toast_note: "Leave title/subtitle empty to use the language preset.",
     save: "Save",
     close: "Close",
     saved_ok: "Saved. The resident picks it up within a few seconds.",
@@ -301,9 +325,6 @@ struct SettingsApp {
     loopback_only: bool,
     overlay_enabled: bool,
     preview_enabled: bool,
-    overlay_lang: usize, // 0 auto, 1 ja, 2 en
-    overlay_title: String,
-    overlay_sub: String,
     status: String,
     status_checked: std::time::Instant,
     saved_note: String,
@@ -313,15 +334,34 @@ struct SettingsApp {
     new_token_profile: Profile,
     new_token_use_allow: bool,
     issued_token: String,
-    vision_enabled: bool,
-    vision_endpoint: String,
-    vision_model: String,
-    vision_region_only: bool,
-    vision_trig_miss: bool,
-    vision_trig_lowconf: bool,
-    vision_trig_manual: bool,
-    vision_key_input: String,
-    vision_key_set: bool,
+    esc_enabled: bool,
+    esc_provider: String,
+    esc_models: [String; 4],
+    esc_region_only: bool,
+    esc_trim_via: bool,
+    esc_trig_miss: bool,
+    esc_trig_lowconf: bool,
+    esc_trig_manual: bool,
+    esc_key_input: String,
+    esc_key_set: bool,
+    esc_fetched: [Vec<(String, String)>; 4],
+    esc_caps: [Option<crate::escalation::CapabilityRecord>; 4],
+    esc_cap_warn: [Option<String>; 4],
+    esc_override: [bool; 4],
+    esc_tests: [Option<crate::escalation::SlotTestResult>; 4],
+    esc_pending: Option<std::sync::mpsc::Receiver<EscMsg>>,
+    browser_enabled: bool,
+    browser_port: String,
+}
+
+enum EscMsg {
+    Models { slot: usize, list: Vec<(String, String)> },
+    Capability { slot: usize, rec: Result<crate::escalation::CapabilityRecord, String> },
+    Test { slot: usize, res: crate::escalation::SlotTestResult },
+}
+
+fn esc_kind(slot: usize) -> crate::escalation::SlotKind {
+    crate::escalation::SlotKind::ALL[slot]
 }
 
 impl SettingsApp {
@@ -339,13 +379,6 @@ impl SettingsApp {
             loopback_only: cfg.loopback_only,
             overlay_enabled: cfg.overlay_enabled,
             preview_enabled: cfg.preview_enabled,
-            overlay_lang: match cfg.overlay_lang.as_str() {
-                "ja" => 1,
-                "en" => 2,
-                _ => 0,
-            },
-            overlay_title: cfg.overlay_title.clone(),
-            overlay_sub: cfg.overlay_sub.clone(),
             status: String::new(),
             status_checked: std::time::Instant::now() - std::time::Duration::from_secs(10),
             saved_note: String::new(),
@@ -355,19 +388,44 @@ impl SettingsApp {
             new_token_profile: Profile::Observe,
             new_token_use_allow: false,
             issued_token: String::new(),
-            vision_enabled: cfg.vision_enabled,
-            vision_endpoint: cfg.vision_endpoint.clone(),
-            vision_model: cfg.vision_model.clone(),
-            vision_region_only: cfg.vision_region_only,
-            vision_trig_miss: cfg.vision_triggers.iter().any(|t| t == "find_miss"),
-            vision_trig_lowconf: cfg.vision_triggers.iter().any(|t| t == "low_confidence"),
-            vision_trig_manual: cfg.vision_triggers.iter().any(|t| t == "manual_only"),
-            vision_key_input: String::new(),
-            vision_key_set: crate::vision::cred_get()
+            esc_enabled: cfg.escalation_enabled,
+            esc_provider: cfg.escalation_provider.clone(),
+            esc_models: [
+                cfg.escalation_vision_model.clone(),
+                cfg.escalation_decision_text_model.clone(),
+                cfg.escalation_decision_image_model.clone(),
+                cfg.escalation_embedding_model.clone(),
+            ],
+            esc_region_only: cfg.escalation_region_only,
+            esc_trim_via: cfg.escalation_trim_via_vision,
+            browser_enabled: cfg.browser_cdp_enabled,
+            browser_port: cfg.browser_cdp_port.to_string(),
+            esc_trig_miss: cfg.escalation_triggers.iter().any(|t| t == "find_miss"),
+            esc_trig_lowconf: cfg.escalation_triggers.iter().any(|t| t == "low_confidence"),
+            esc_trig_manual: cfg.escalation_triggers.iter().any(|t| t == "manual_only"),
+            esc_key_input: String::new(),
+            esc_key_set: crate::escalation::cred_get()
                 .map(|k| !k.trim().is_empty())
                 .unwrap_or(false),
+            esc_fetched: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            esc_caps: [
+                crate::escalation::get_capability_cached(&cfg.escalation_vision_model),
+                crate::escalation::get_capability_cached(&cfg.escalation_decision_text_model),
+                crate::escalation::get_capability_cached(&cfg.escalation_decision_image_model),
+                crate::escalation::get_capability_cached(&cfg.escalation_embedding_model),
+            ],
+            esc_cap_warn: [None, None, None, None],
+            esc_override: [false, false, false, false],
+            esc_tests: [None, None, None, None],
+            esc_pending: None,
             loaded: cfg,
         };
+        for (slot, kind) in crate::escalation::SlotKind::ALL.iter().enumerate() {
+            if let Some(rec) = &app.esc_caps[slot] {
+                app.esc_cap_warn[slot] = crate::escalation::slot_gate_warning(*kind, rec);
+            }
+            app.esc_tests[slot] = crate::escalation::last_test(*kind);
+        }
         app.refresh_status();
         app
     }
@@ -429,44 +487,129 @@ impl SettingsApp {
         cfg.loopback_only = self.loopback_only;
         cfg.overlay_enabled = self.overlay_enabled;
         cfg.preview_enabled = self.preview_enabled;
-        cfg.overlay_lang = match self.overlay_lang {
-            1 => "ja".to_string(),
-            2 => "en".to_string(),
-            _ => String::new(),
-        };
-        cfg.overlay_title = self.overlay_title.clone();
-        cfg.overlay_sub = self.overlay_sub.clone();
-        cfg.vision_enabled = self.vision_enabled;
-        cfg.vision_endpoint = self.vision_endpoint.trim().to_string();
-        cfg.vision_model = self.vision_model.trim().to_string();
-        cfg.vision_region_only = self.vision_region_only;
+        cfg.escalation_enabled = self.esc_enabled;
+        cfg.escalation_provider = self.esc_provider.trim().to_string();
+        cfg.escalation_vision_model = self.esc_models[0].trim().to_string();
+        cfg.escalation_decision_text_model = self.esc_models[1].trim().to_string();
+        cfg.escalation_decision_image_model = self.esc_models[2].trim().to_string();
+        cfg.escalation_embedding_model = self.esc_models[3].trim().to_string();
+        cfg.escalation_region_only = self.esc_region_only;
+        cfg.escalation_trim_via_vision = self.esc_trim_via;
+        cfg.browser_cdp_enabled = self.browser_enabled;
+        cfg.browser_cdp_port = self
+            .browser_port
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p >= 1)
+            .unwrap_or(9222);
         let mut triggers = Vec::new();
-        if self.vision_trig_manual {
+        if self.esc_trig_manual {
             triggers.push("manual_only".to_string());
         } else {
-            if self.vision_trig_miss {
+            if self.esc_trig_miss {
                 triggers.push("find_miss".to_string());
             }
-            if self.vision_trig_lowconf {
+            if self.esc_trig_lowconf {
                 triggers.push("low_confidence".to_string());
             }
         }
-        cfg.vision_triggers = triggers;
+        cfg.escalation_triggers = triggers;
         cfg
+    }
+
+    fn handle_esc_msg(&mut self, msg: EscMsg) {
+        let t = txt();
+        match msg {
+            EscMsg::Models { slot, list } => {
+                self.esc_fetched[slot] = list;
+            }
+            EscMsg::Capability { slot, rec } => match rec {
+                Ok(r) => {
+                    self.esc_cap_warn[slot] =
+                        crate::escalation::slot_gate_warning(esc_kind(slot), &r);
+                    self.esc_override[slot] = false;
+                    self.esc_caps[slot] = Some(r);
+                }
+                Err(e) => {
+                    self.saved_note = format!("{}{e}", t.saved_err_prefix);
+                }
+            },
+            EscMsg::Test { slot, res } => {
+                self.esc_tests[slot] = Some(res);
+            }
+        }
+    }
+
+    fn esc_spawn<F>(&mut self, work: F)
+    where
+        F: FnOnce(std::sync::mpsc::Sender<EscMsg>) + Send + 'static,
+    {
+        if self.esc_pending.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<EscMsg>();
+        self.esc_pending = Some(rx);
+        std::thread::spawn(move || work(tx));
+    }
+
+    fn esc_fetch_models(&mut self, slot: usize) {
+        let cfg = self.collect_config();
+        let kind = esc_kind(slot);
+        self.esc_spawn(move |tx| {
+            let msg = match crate::escalation::fetch_models(&cfg, kind) {
+                Ok(list) => EscMsg::Models {
+                    slot,
+                    list: list.iter().map(|m| (m.id.clone(), m.name.clone())).collect(),
+                },
+                Err(e) => EscMsg::Capability { slot, rec: Err(e) },
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn esc_fetch_capability(&mut self, slot: usize) {
+        let cfg = self.collect_config();
+        let model = self.esc_models[slot].trim().to_string();
+        self.esc_spawn(move |tx| {
+            let rec = crate::escalation::fetch_and_cache_capability(&cfg, &model);
+            let _ = tx.send(EscMsg::Capability { slot, rec });
+        });
+    }
+
+    fn esc_test_slot(&mut self, slot: usize) {
+        let cfg = self.collect_config();
+        let kind = esc_kind(slot);
+        self.esc_spawn(move |tx| {
+            let res = crate::escalation::test_slot(&cfg, kind);
+            let _ = tx.send(EscMsg::Test { slot, res });
+        });
     }
 
     fn save(&mut self) {
         let t = txt();
-        let key = self.vision_key_input.trim().to_string();
+        // D5 gate: a slot whose capability record warns needs an
+        // explicit override before its model is saved.
+        for slot in 0..4 {
+            if self.esc_cap_warn[slot].is_some() && !self.esc_override[slot] {
+                self.saved_note = format!(
+                    "{}: {}",
+                    txt().saved_err_prefix,
+                    self.esc_cap_warn[slot].as_deref().unwrap_or_default()
+                );
+                return;
+            }
+        }
+        let key = self.esc_key_input.trim().to_string();
         if !key.is_empty() {
-            // The API key goes to Credential Manager only (B8);
+            // The API key goes to Credential Manager only;
             // it is never written into the config file.
-            if let Err(e) = crate::vision::cred_set(&key) {
+            if let Err(e) = crate::escalation::cred_set(&key) {
                 self.saved_note = format!("{}{e}", t.saved_err_prefix);
                 return;
             }
-            self.vision_key_input.clear();
-            self.vision_key_set = true;
+            self.esc_key_input.clear();
+            self.esc_key_set = true;
         }
         match config::save(&config::config_path(), &self.collect_config()) {
             Ok(()) => {
@@ -485,7 +628,29 @@ impl eframe::App for SettingsApp {
         if self.status_checked.elapsed() > std::time::Duration::from_secs(2) {
             self.refresh_status();
         }
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        let mut esc_disconnected = false;
+        let esc_msg = match &self.esc_pending {
+            Some(rx) => match rx.try_recv() {
+                Ok(m) => Some(m),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    esc_disconnected = true;
+                    None
+                }
+            },
+            None => None,
+        };
+        if esc_msg.is_some() || esc_disconnected {
+            self.esc_pending = None;
+        }
+        if let Some(m) = esc_msg {
+            self.handle_esc_msg(m);
+        }
+        if self.esc_pending.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
         let t = txt();
 
         egui::TopBottomPanel::bottom("settings-actions")
@@ -710,59 +875,152 @@ impl eframe::App for SettingsApp {
                 }
 
                 ui.add_space(10.0);
-                ui.heading(t.vision_heading);
-                ui.checkbox(&mut self.vision_enabled, t.vision_enable);
+                ui.heading(t.esc_heading);
+                ui.checkbox(&mut self.esc_enabled, t.esc_enable);
                 ui.horizontal(|ui| {
-                    ui.label(t.vision_endpoint_label);
-                    ui.text_edit_singleline(&mut self.vision_endpoint);
+                    ui.label(t.esc_provider_label);
+                    ui.text_edit_singleline(&mut self.esc_provider);
                 });
                 ui.horizontal(|ui| {
-                    ui.label(t.vision_model_label);
-                    ui.text_edit_singleline(&mut self.vision_model);
-                });
-                ui.horizontal(|ui| {
-                    ui.label(t.vision_key_label);
+                    ui.label(t.esc_key_label);
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.vision_key_input)
+                        egui::TextEdit::singleline(&mut self.esc_key_input)
                             .password(true)
                             .desired_width(260.0),
                     );
-                    if ui.button(t.vision_key_clear).clicked() {
-                        match crate::vision::cred_delete() {
-                            Ok(()) => self.vision_key_set = false,
-                            Err(e) => {
-                                self.saved_note =
-                                    format!("{}{e}", t.saved_err_prefix);
-                            }
-                        }
+                    if ui.button(t.esc_key_clear).clicked() {
+                        crate::escalation::cred_delete();
+                        self.esc_key_set = false;
                     }
                 });
-                ui.label(t.vision_key_note);
-                ui.checkbox(&mut self.vision_trig_miss, t.vision_trig_miss);
-                ui.checkbox(&mut self.vision_trig_lowconf, t.vision_trig_lowconf);
-                ui.checkbox(&mut self.vision_trig_manual, t.vision_trig_manual);
-                ui.checkbox(&mut self.vision_region_only, t.vision_region_only);
+                ui.label(t.esc_key_note);
+                ui.checkbox(&mut self.esc_trig_miss, t.esc_trig_miss);
+                ui.checkbox(&mut self.esc_trig_lowconf, t.esc_trig_lowconf);
+                ui.checkbox(&mut self.esc_trig_manual, t.esc_trig_manual);
+                ui.checkbox(&mut self.esc_region_only, t.esc_region_only);
+                ui.checkbox(&mut self.esc_trim_via, t.esc_trim_via);
+                let slot_labels = [
+                    t.slot_vision_label,
+                    t.slot_decision_text_label,
+                    t.slot_decision_image_label,
+                    t.slot_embedding_label,
+                ];
+                for slot in 0..4 {
+                    ui.label(slot_labels[slot]);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.esc_models[slot])
+                                .desired_width(300.0),
+                        );
+                        if ui.button(t.fetch_models_btn).clicked() {
+                            self.esc_fetch_models(slot);
+                        }
+                        if ui.button(t.test_connection_btn).clicked() {
+                            self.esc_test_slot(slot);
+                        }
+                    });
+                    if !self.esc_fetched[slot].is_empty() {
+                        let fetched = self.esc_fetched[slot].clone();
+                        let mut chosen = false;
+                        egui::ComboBox::from_id_salt(format!("esc-models-{slot}"))
+                            .selected_text(self.esc_models[slot].clone())
+                            .width(300.0)
+                            .show_ui(ui, |ui| {
+                                for (id, name) in &fetched {
+                                    let label = if name == id {
+                                        id.clone()
+                                    } else {
+                                        format!("{id} \u{2014} {name}")
+                                    };
+                                    if ui
+                                        .selectable_value(&mut self.esc_models[slot], id.clone(), label)
+                                        .clicked()
+                                    {
+                                        chosen = true;
+                                    }
+                                }
+                            });
+                        if chosen {
+                            self.esc_fetch_capability(slot);
+                        }
+                    }
+                    if let Some(rec) = &self.esc_caps[slot] {
+                        ui.label(format!(
+                            "{} {} | in: {} | out: {} | ctx: {} | params: {} | fetched {}",
+                            rec.id,
+                            rec.name,
+                            rec.input_modalities.join(","),
+                            rec.output_modalities.join(","),
+                            rec.context_length
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| "?".to_string()),
+                            rec.supported_parameters.join(","),
+                            rec.fetched_at,
+                        ));
+                        if !rec.providers.is_empty() {
+                            let best = rec
+                                .providers
+                                .iter()
+                                .max_by(|a, b| {
+                                    a.uptime_last_30m
+                                        .partial_cmp(&b.uptime_last_30m)
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .unwrap();
+                            ui.label(format!(
+                                "provider: {} (uptime {:.0}%)",
+                                best.name,
+                                best.uptime_last_30m.unwrap_or(0.0) * 100.0
+                            ));
+                        }
+                    }
+                    if let Some(warn) = &self.esc_cap_warn[slot] {
+                        ui.label(warn.clone());
+                        ui.checkbox(&mut self.esc_override[slot], t.override_label);
+                    }
+                    match &self.esc_tests[slot] {
+                        Some(r) => {
+                            if r.ok {
+                                let suffix = r
+                                    .answered_model
+                                    .clone()
+                                    .or_else(|| r.vector_dim.map(|d| format!("dim {d}")))
+                                    .map(|m| format!(" ({m})"))
+                                    .unwrap_or_default();
+                                ui.label(format!("OK {} ms{suffix}", r.latency_ms));
+                            } else {
+                                ui.label(format!(
+                                    "FAIL {} ms: {}",
+                                    r.latency_ms,
+                                    r.error.as_deref().unwrap_or_default()
+                                ));
+                            }
+                        }
+                        None => {
+                            ui.label(t.not_tested_label);
+                        }
+                    }
+                    if slot == 3 {
+                        ui.label(t.esc_recall_note);
+                    }
+                }
+
+                ui.add_space(10.0);
+                ui.heading(t.browser_heading);
+                ui.checkbox(&mut self.browser_enabled, t.browser_enable);
+                ui.horizontal(|ui| {
+                    ui.label(t.browser_port_label);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.browser_port)
+                            .desired_width(80.0),
+                    );
+                });
+                ui.label(t.browser_note);
 
                 ui.add_space(10.0);
                 ui.heading(t.overlay_heading);
                 ui.checkbox(&mut self.overlay_enabled, t.overlay_enable);
                 ui.checkbox(&mut self.preview_enabled, t.preview_enable);
-                egui::ComboBox::from_label(t.toast_lang_label)
-                    .selected_text(t.toast_lang_opts[self.overlay_lang])
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.overlay_lang, 0, t.toast_lang_opts[0]);
-                        ui.selectable_value(&mut self.overlay_lang, 1, t.toast_lang_opts[1]);
-                        ui.selectable_value(&mut self.overlay_lang, 2, t.toast_lang_opts[2]);
-                    });
-                ui.horizontal(|ui| {
-                    ui.label(t.toast_title);
-                    ui.text_edit_singleline(&mut self.overlay_title);
-                });
-                ui.horizontal(|ui| {
-                    ui.label(t.toast_sub);
-                    ui.text_edit_singleline(&mut self.overlay_sub);
-                });
-                ui.label(t.toast_note);
             });
 
         });

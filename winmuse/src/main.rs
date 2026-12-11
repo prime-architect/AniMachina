@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 //! winmuse: Computer Use MCP server for Windows.
 //!
 //! One binary, two faces:
@@ -38,8 +40,11 @@ mod state;
 mod status;
 mod tokens;
 mod transfers;
-mod vision;
+mod escalation;
 mod tray;
+mod trim;
+mod recall;
+mod browser;
 mod uia;
 mod waits;
 mod win;
