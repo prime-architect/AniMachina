@@ -29,14 +29,13 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, PeekMessageW, RegisterClassExW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, DestroyWindow, IsWindowVisible, PeekMessageW, RegisterClassExW,
     SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG,
     PM_REMOVE, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_POPUP,
 };
 
-use crate::capture::screen_size;
 use crate::state::{OverlayMode, Shared, IDLE_TIMEOUT_S};
 
 const VK_ESCAPE: i32 = 0x1B;
@@ -44,6 +43,14 @@ const VK_F9: i32 = 0x78;
 
 pub fn spawn(shared: Arc<Shared>) {
     std::thread::spawn(move || run(shared));
+}
+
+fn lock_op(shared: &Shared) -> std::sync::MutexGuard<'_, crate::state::OpState> {
+    shared.op.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn read_cfg(shared: &Shared) -> std::sync::RwLockReadGuard<'_, crate::config::Config> {
+    shared.config.read().unwrap_or_else(|e| e.into_inner())
 }
 
 fn frame_color(mode: OverlayMode) -> (u8, u8, u8) {
@@ -67,7 +74,7 @@ fn accent_color(mode: OverlayMode) -> (u8, u8, u8) {
 /// active/waiting sub-line carries the permission profile, as the
 /// permissions design requires (e.g. 権限: guided). Custom title/sub
 /// from the config override the operating toast's preset.
-fn texts(mode: OverlayMode, cfg: &crate::config::Config) -> (String, String) {
+fn texts(mode: OverlayMode, cfg: &crate::config::Config, label: &str) -> (String, String) {
     let profile = cfg.profile.as_str();
     let ja = crate::config::effective_lang(cfg) == "ja";
     match mode {
@@ -83,6 +90,9 @@ fn texts(mode: OverlayMode, cfg: &crate::config::Config) -> (String, String) {
                     format!("Press ESC to cancel - Profile: {profile}"),
                 )
             };
+            if !label.is_empty() {
+                sub = format!("{sub} - {label}");
+            }
             if !cfg.overlay_title.is_empty() {
                 title = cfg.overlay_title.clone();
             }
@@ -182,8 +192,8 @@ fn make_font(px: i32, weight: i32) -> HFONT {
 /// (title at (0,0) in white, sub at (0,42) in slate). GDI draws in
 /// color over a black background, so coverage is recovered from the
 /// brightest channel of each band; the color itself is known.
-fn render_text_block(mode: OverlayMode, cfg: &crate::config::Config) -> Option<(Vec<u8>, u32, u32)> {
-    let (title, sub) = texts(mode, cfg);
+fn render_text_block(mode: OverlayMode, cfg: &crate::config::Config, label: &str) -> Option<(Vec<u8>, u32, u32)> {
+    let (title, sub) = texts(mode, cfg, label);
     let (title, sub) = (title.as_str(), sub.as_str());
     let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
     unsafe {
@@ -274,7 +284,7 @@ fn render_text_block(mode: OverlayMode, cfg: &crate::config::Config) -> Option<(
 
 /// Render the full-screen overlay bitmap (straight RGBA) for a mode,
 /// and save a preview PNG under %TEMP%\winmuse\.
-fn render_bitmap(mode: OverlayMode, cfg: &crate::config::Config, w: i32, h: i32) -> Vec<u8> {
+fn render_bitmap(mode: OverlayMode, cfg: &crate::config::Config, label: &str, w: i32, h: i32) -> Vec<u8> {
     let mut buf = vec![0u8; (w * h * 4) as usize];
     let (fr, fg, fb) = frame_color(mode);
     let (br, bg, bb) = accent_color(mode);
@@ -302,7 +312,7 @@ fn render_bitmap(mode: OverlayMode, cfg: &crate::config::Config, w: i32, h: i32)
     }
 
     // --- toast pill, top centre ---
-    if let Some((text, tw, th)) = render_text_block(mode, cfg) {
+    if let Some((text, tw, th)) = render_text_block(mode, cfg, label) {
         let pill_w = tw as i32 + 46 + 58;
         let pill_h = 96;
         let x0 = (w - pill_w) / 2;
@@ -372,7 +382,7 @@ fn render_bitmap(mode: OverlayMode, cfg: &crate::config::Config, w: i32, h: i32)
 }
 
 /// Push an RGBA bitmap into the layered window (premultiplied BGRA).
-fn present(hwnd: HWND, rgba: &[u8], w: i32, h: i32) -> bool {
+fn present(hwnd: HWND, rgba: &[u8], w: i32, h: i32, x: i32, y: i32) -> bool {
     let mut bgra = vec![0u8; rgba.len()];
     for (i, px) in rgba.chunks_exact(4).enumerate() {
         let a = px[3] as u32;
@@ -416,7 +426,7 @@ fn present(hwnd: HWND, rgba: &[u8], w: i32, h: i32) -> bool {
         let ok = UpdateLayeredWindow(
             hwnd,
             Some(screen_dc),
-            Some(&POINT { x: 0, y: 0 }),
+            Some(&POINT { x, y }),
             Some(&SIZE { cx: w, cy: h }),
             Some(mem_dc),
             Some(&POINT { x: 0, y: 0 }),
@@ -443,16 +453,14 @@ unsafe extern "system" fn wndproc(
 }
 
 fn run(shared: Arc<Shared>) {
-    let (w, h) = screen_size();
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    let hwnd = unsafe {
-        let hinst = match GetModuleHandleW(None) {
+    let hinst = unsafe {
+        match GetModuleHandleW(None) {
             Ok(m) => HINSTANCE(m.0),
             Err(_) => return,
-        };
-        let class_name = windows::core::w!("WinmuseOverlay");
+        }
+    };
+    let class_name = windows::core::w!("WinmuseOverlay");
+    unsafe {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),
@@ -461,34 +469,21 @@ fn run(shared: Arc<Shared>) {
             ..Default::default()
         };
         let _ = RegisterClassExW(&wc);
-        let exstyle = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE
-            | WS_EX_TOOLWINDOW;
-        let hwnd = match CreateWindowExW(
-            exstyle,
-            class_name,
-            windows::core::w!(""),
-            WS_POPUP,
-            0,
-            0,
-            w,
-            h,
-            None,
-            None,
-            Some(hinst),
-            None,
-        ) {
-            Ok(h) => h,
-            Err(_) => return,
-        };
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, w, h, SWP_NOACTIVATE);
-        hwnd
-    };
-    {
-        let mut op = shared.op.lock().unwrap();
-        op.hwnd = hwnd.0 as isize;
     }
-
-    let mut bitmaps: Vec<((OverlayMode, String), Vec<u8>)> = Vec::new();
+    struct OvWin {
+        hwnd: HWND,
+        device: String,
+        left: i32,
+        top: i32,
+        w: i32,
+        h: i32,
+        visible: bool,
+        shown: Option<OverlayMode>,
+    }
+    let exstyle = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE
+        | WS_EX_TOOLWINDOW;
+    let mut wins: Vec<OvWin> = Vec::new();
+    let mut bitmaps: Vec<((OverlayMode, String, i32, i32), Vec<u8>)> = Vec::new();
     let mut esc_was_down = false;
     let mut f9_was_down = false;
     loop {
@@ -502,8 +497,6 @@ fn run(shared: Arc<Shared>) {
         let now = Instant::now();
 
         // --- ESC cancel (only while an operation is running) ---
-        // 0x8000 = key currently down; 0x0001 = pressed since the last
-        // call (a latch, so even a very short tap is never missed).
         let ks = unsafe { GetAsyncKeyState(VK_ESCAPE) } as u16;
         let esc_down = ks & 0x8000 != 0;
         let esc_hit = esc_down || ks & 0x0001 != 0;
@@ -512,17 +505,13 @@ fn run(shared: Arc<Shared>) {
         let f9_down = ks9 & 0x8000 != 0;
         let f9_hit = f9_down || ks9 & 0x0001 != 0;
         {
-            let mut op = shared.op.lock().unwrap();
+            let mut op = lock_op(&shared);
             if f9_hit && !f9_was_down && op.awaiting_arm {
                 op.armed = true;
                 op.awaiting_arm = false;
                 op.active = true;
                 op.last_call = Some(now);
             }
-        }
-        f9_was_down = f9_down || f9_hit;
-        {
-            let mut op = shared.op.lock().unwrap();
             if esc_hit && !esc_was_down && (op.active || op.awaiting_arm) && !op.cancelled {
                 op.cancelled = true;
                 op.awaiting_arm = false;
@@ -534,25 +523,22 @@ fn run(shared: Arc<Shared>) {
                 if let Some(lc) = op.last_call {
                     if lc.elapsed().as_secs_f64() > IDLE_TIMEOUT_S {
                         op.active = false;
-                        // The local F9 arm must not survive the
-                        // timeout: the next operation needs a fresh
-                        // local OK, exactly like a fresh start.
                         op.armed = false;
                         op.awaiting_arm = false;
                     }
                 }
             }
         }
+        f9_was_down = f9_down || f9_hit;
         esc_was_down = esc_down || esc_hit;
 
-        let want = {
+        let (want, label) = {
             // Read the config value BEFORE taking the op lock and
             // drop the guard at the semicolon: holding op while
-            // taking config (the old order here) inverts the
-            // config -> op order used elsewhere and, together with
-            // the config watcher's write lock, can deadlock.
-            let overlay_on = shared.config.read().unwrap().overlay_enabled;
-            let op = shared.op.lock().unwrap();
+            // taking config inverts the config -> op lock order
+            // used elsewhere and can deadlock with the watcher.
+            let overlay_on = read_cfg(&shared).overlay_enabled;
+            let op = lock_op(&shared);
             let m = if op.flash_until.map_or(false, |f| now < f) {
                 Some(OverlayMode::Cancelled)
             } else if op.awaiting_arm {
@@ -563,55 +549,148 @@ fn run(shared: Arc<Shared>) {
                 None
             };
             if op.suspend > 0 || !overlay_on {
-                None
+                (None, op.label.clone())
             } else {
-                m
+                (m, op.label.clone())
             }
         };
-        let (visible, shown) = {
-            let op = shared.op.lock().unwrap();
-            (op.visible, op.shown_mode)
-        };
-        match want {
-            None => {
-                if visible {
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                    }
-                    let mut op = shared.op.lock().unwrap();
-                    op.visible = false;
-                    op.shown_mode = None;
+
+        // Sync overlay windows to the live monitor layout (A6):
+        // one layered window per enumerated display, created and
+        // destroyed as displays come and go, never taking focus.
+        let mons = crate::monitors::list_monitors();
+        let mut kept: Vec<OvWin> = Vec::new();
+        for win in wins.drain(..) {
+            let alive = mons.iter().any(|m| {
+                m.device_name == win.device
+                    && m.left == win.left
+                    && m.top == win.top
+                    && m.width == win.w
+                    && m.height == win.h
+            });
+            if alive {
+                kept.push(win);
+            } else {
+                unsafe {
+                    let _ = DestroyWindow(win.hwnd);
                 }
             }
-            Some(mode) => {
-                let cfg = shared.config.read().unwrap().clone();
-                let key = (
-                    mode,
-                    format!(
-                        "{}|{}|{}|{}",
-                        cfg.profile.as_str(),
-                        crate::config::effective_lang(&cfg),
-                        cfg.overlay_title,
-                        cfg.overlay_sub
-                    ),
-                );
-                if !visible || shown != Some(mode) || !bitmaps.iter().any(|(k, _)| *k == key) {
-                    if !bitmaps.iter().any(|(k, _)| *k == key) {
-                        let bmp = render_bitmap(mode, &cfg, w, h);
-                        bitmaps.push((key.clone(), bmp));
-                    }
-                    let bmp = &bitmaps.iter().find(|(k, _)| *k == key).unwrap().1;
-                    if present(hwnd, bmp, w, h) {
+        }
+        wins = kept;
+        for m in &mons {
+            if wins.iter().any(|w| w.device == m.device_name) {
+                continue;
+            }
+            let hwnd = unsafe {
+                match CreateWindowExW(
+                    exstyle,
+                    class_name,
+                    windows::core::w!(""),
+                    WS_POPUP,
+                    m.left,
+                    m.top,
+                    m.width,
+                    m.height,
+                    None,
+                    None,
+                    Some(hinst),
+                    None,
+                ) {
+                    Ok(h) => h,
+                    Err(_) => continue,
+                }
+            };
+            unsafe {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), m.left, m.top, m.width, m.height, SWP_NOACTIVATE);
+            }
+            wins.push(OvWin {
+                hwnd,
+                device: m.device_name.clone(),
+                left: m.left,
+                top: m.top,
+                w: m.width,
+                h: m.height,
+                visible: false,
+                shown: None,
+            });
+        }
+
+        let cfg = if want.is_some() { Some(read_cfg(&shared).clone()) } else { None };
+        for win in &mut wins {
+            match want {
+                None => {
+                    let shown_now = unsafe { IsWindowVisible(win.hwnd).as_bool() };
+                    if win.visible || shown_now {
                         unsafe {
-                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            let _ = ShowWindow(win.hwnd, SW_HIDE);
                         }
-                        let mut op = shared.op.lock().unwrap();
-                        op.visible = true;
-                        op.shown_mode = Some(mode);
+                        win.visible = false;
+                        win.shown = None;
+                    }
+                }
+                Some(mode) => {
+                    if let Some(cfg) = &cfg {
+                        let key = (
+                            mode,
+                            format!(
+                                "{}|{}|{}|{}|{}",
+                                cfg.profile.as_str(),
+                                crate::config::effective_lang(cfg),
+                                cfg.overlay_title,
+                                cfg.overlay_sub,
+                                label
+                            ),
+                            win.w,
+                            win.h,
+                        );
+                        let need = !win.visible
+                            || win.shown != Some(mode)
+                            || !unsafe { IsWindowVisible(win.hwnd).as_bool() }
+                            || !bitmaps.iter().any(|(k, _)| *k == key);
+                        if need {
+                            if !bitmaps.iter().any(|(k, _)| *k == key) {
+                                let bmp = render_bitmap(mode, cfg, &label, win.w, win.h);
+                                bitmaps.push((key.clone(), bmp));
+                            }
+                            let bmp = &bitmaps.iter().find(|(k, _)| *k == key).unwrap().1;
+                            if present(win.hwnd, bmp, win.w, win.h, win.left, win.top) {
+                                unsafe {
+                                    let _ = ShowWindow(win.hwnd, SW_SHOWNOACTIVATE);
+                                }
+                                win.visible = true;
+                                win.shown = Some(mode);
+                            }
+                        }
                     }
                 }
             }
         }
+        {
+            let primary_dev = mons.iter().find(|m| m.primary).map(|m| m.device_name.clone());
+            let mut op = lock_op(&shared);
+            let any_visible = wins.iter().any(|w| w.visible);
+            op.visible = any_visible;
+            op.shown_mode = if any_visible { want } else { None };
+            op.hwnd = wins
+                .iter()
+                .find(|w| Some(&w.device) == primary_dev.as_ref())
+                .or_else(|| wins.first())
+                .map(|w| w.hwnd.0 as isize)
+                .unwrap_or(0);
+        }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toast_sub_names_session_label() {
+        let cfg = crate::config::Config::default();
+        let (_, sub) = texts(OverlayMode::Active, &cfg, "my-session");
+        assert!(sub.contains("my-session"), "sub missing label: {sub}");
+        let (_, sub2) = texts(OverlayMode::Active, &cfg, "");
+        assert!(!sub2.contains(" -  - "), "empty label left separator: {sub2}");
     }
 }

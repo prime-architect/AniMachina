@@ -16,9 +16,9 @@ profile = "guided"
 # Bearer token (mandatory outside loopback-only mode, see
 # [server] below). Clients must send
 # "Authorization: Bearer <token>" (client.py: --token or the
-# WINMUSE_TOKEN environment variable; the legacy CU_BRIDGE_TOKEN
-# also works). Without a token the server refuses to serve. The
-# Settings GUI can generate one for you (32 random bytes, hex).
+# WINMUSE_TOKEN environment variable). Without a token
+# the server refuses to serve. The Settings GUI can generate
+# one for you (32 random bytes, hex).
 # auth_token = "<random hex>"
 
 # Presence gate (GUI action tools only; read tools and the non-GUI
@@ -26,11 +26,12 @@ profile = "guided"
 # GUI actions refuse with "GATED: ..." so the agent falls back to
 # non-GUI tools instead of retrying:
 #   auto  refuse while the session is locked, or while the user was
-#         active within gui_gate_idle_seconds (default 600)
+#         active within gui_gate_idle_seconds (default 60)
 #   on    always refuse GUI actions
 #   off   never refuse for presence reasons
+#   always_confirm  refuse unless confirm_takeover=true is passed
 gui_gate = "auto"
-gui_gate_idle_seconds = 600
+gui_gate_idle_seconds = 60
 
 [guided]
 # Process names, with the .exe extension (as shown by Task
@@ -58,6 +59,11 @@ require_local_arm = false
 # Append-only JSONL log of every tool call and its decision.
 # Location: %LOCALAPPDATA%\winmuse\audit.jsonl — never in temp.
 enabled = true
+frames_enabled = true
+frame_max_count = 400
+
+[input]
+default_method = "sendinput"
 
 [server]
 # Bind address and port. Default: the machine's Tailscale address
@@ -91,4 +97,57 @@ enabled = false
 # Additional jail roots for read_file / write_file / list_dir,
 # beyond the default root (the user's profile directory).
 # Paths outside every root are refused. %USERPROFILE% etc. expand.
-# roots = ["E:\\Projects"]
+# roots = ["%USERPROFILE%\\shared"]
+
+[operator]
+hotkey = "ctrl+alt+f8"
+suspend_scope = "input"
+# Stuck-input failsafe (C1): release all held inputs when a
+ # client with input in flight is silent this long (seconds).
+# failsafe_silence_seconds = 10
+# Control lock idle expiry (C2): seconds without input before
+ # another client session may take over driving. Default 120.
+# control_idle_expiry_seconds = 120
+
+[capture]
+backend = "auto"
+
+[captures]
+# File-backed capture cache (C10). Normal captures never
+ # touch disk; this bounds the exceptions (file_backed
+ # screenshots, marked captures): TTL + total size cap.
+# ttl_seconds = 900
+# max_bytes = 536870912
+
+[protected]
+# Walled garden (C9). Tier 0 (boot chain, recovery, live
+ # registry hives, System Volume Information, paging files,
+# winmuse's own files) is never writable. Tier 1 (rest of
+ # %SystemRoot%, %ProgramFiles%, %ProgramData%, other users,' # profiles, credential stores) needs confirm_protected=true
+ # per call and is audit-logged. Operator additions:
+ # operator_tier0 = ["C:\\path\\never"]
+ # operator_tier1 = ["C:\\path\\careful"]
+ # tier1_hard_deny = false  # true removes overrides entirely
+ # quarantine = false         # Tier 1 deletes move to a holding folder
+ # mass_count = 1000          # guardrail: files per delete
+ # mass_bytes = 1073741824    # guardrail: bytes per delete
+# roots = ["%USERPROFILE%\\shared"]
+
+[transfer]
+# Transfer integrity and resume (C8). read_file/write_file chunks
+# carry SHA-256 hashes; transfers resume from the last acknowledged
+# chunk within the window below.
+# chunk_bytes = 4194304            # default read chunk (max 16 MiB)
+# resume_window_seconds = 3600
+
+[vision]
+# Optional vision escalation (B8), off by default. On a find-text
+# miss the searched region (only) can go to an OpenAI-compatible
+# endpoint for a second read. No provider is built in.
+# enabled = false
+# endpoint = "https://your-endpoint.example/v1/chat/completions"
+# model = "your-vision-model"
+# region_only = true
+# triggers = ["find_miss"]        # find_miss | low_confidence | manual_only
+# The API key is entered in Settings and stored in Windows
+# Credential Manager; it is never written to this file.

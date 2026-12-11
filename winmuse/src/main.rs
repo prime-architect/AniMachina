@@ -17,22 +17,31 @@
 
 mod audit;
 mod capture;
+mod captures;
+mod clipboard;
 mod desktops;
+mod events;
 mod exec;
 mod files;
 mod ocr;
 mod presence;
+mod protected;
 mod config;
 mod gui;
 mod input;
 mod monitors;
+mod marks;
 mod overlay;
 mod preview;
 mod server;
 mod state;
 mod status;
+mod tokens;
+mod transfers;
+mod vision;
 mod tray;
 mod uia;
+mod waits;
 mod win;
 
 use std::sync::atomic::Ordering;
@@ -218,6 +227,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let first_run = !initial.profile_chosen;
     let shared = Arc::new(state::Shared::new(initial, config::audit_path()));
     config::spawn_watcher(shared.clone(), config_path);
+    crate::state::spawn_failsafe_watchdog(shared.clone());
+    crate::captures::spawn_sweeper(shared.clone());
+    crate::events::spawn_events_watcher(shared.clone());
     spawn_open_settings_listener();
     overlay::spawn(shared.clone());
     preview::spawn(shared.clone());

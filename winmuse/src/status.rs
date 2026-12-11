@@ -1,6 +1,6 @@
 //! status.json: the resident process's heartbeat file at
 //! `%LOCALAPPDATA%\winmuse\status.json`, read by the settings GUI
-//! to show bridge state. Rewritten whenever anything it reports
+//! to show server state. Rewritten whenever anything it reports
 //! changes, and at least every 30 s as a liveness signal.
 
 use std::sync::atomic::Ordering;
@@ -13,6 +13,9 @@ use crate::state::Shared;
 
 /// The operation state as one word, for status.json and the tray.
 pub fn op_state_name(shared: &Shared) -> &'static str {
+    if shared.control.suspended.load(Ordering::Relaxed) {
+        return "suspended";
+    }
     let op = shared.op.lock().unwrap();
     if op.awaiting_arm {
         "waiting"

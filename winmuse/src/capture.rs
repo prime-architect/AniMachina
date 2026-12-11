@@ -30,6 +30,78 @@ use crate::state::Shared;
 pub const MAX_WIDTH: u32 = 1280;
 
 /// Serializes DXGI work: one device/context pair at a time.
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Capture backend preference (B6): auto tries DXGI first and
+/// falls back to GDI; dxgi/gdi force one backend. Set from
+/// config at startup and on every config reload.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BackendPref {
+    Auto,
+    Dxgi,
+    Gdi
+}
+
+impl BackendPref {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BackendPref::Auto => "auto",
+            BackendPref::Dxgi => "dxgi",
+            BackendPref::Gdi => "gdi",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<BackendPref> {
+        match s.trim().to_lowercase().as_str() {
+            "auto" => Some(BackendPref::Auto),
+            "dxgi" => Some(BackendPref::Dxgi),
+            "gdi" => Some(BackendPref::Gdi),
+            _ => None,
+        }
+    }
+}
+
+static BACKEND_PREF: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_backend_pref(p: BackendPref) {
+    BACKEND_PREF.store(
+        match p {
+            BackendPref::Auto => 0,
+            BackendPref::Dxgi => 1,
+            BackendPref::Gdi => 2,
+        },
+        Ordering::SeqCst,
+    );
+}
+
+pub fn backend_pref() -> BackendPref {
+    match BACKEND_PREF.load(Ordering::SeqCst) {
+        1 => BackendPref::Dxgi,
+        2 => BackendPref::Gdi,
+        _ => BackendPref::Auto,
+    }
+}
+
+/// Outcome of the most recent monitor capture attempt (B6).
+#[derive(Clone, Debug)]
+pub struct BackendRecord {
+    pub backend: &'static str,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+static LAST_BACKEND: Mutex<Option<BackendRecord>> = Mutex::new(None);
+
+pub fn last_backend() -> Option<BackendRecord> {
+    LAST_BACKEND.lock().map(|g| g.clone()).ok().flatten()
+}
+
+fn record_backend(backend: &'static str, ok: bool, error: Option<String>) {
+    if let Ok(mut g) = LAST_BACKEND.lock() {
+        *g = Some(BackendRecord { backend, ok, error });
+    }
+}
+
 static DXGI_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -139,19 +211,112 @@ pub fn grab_fullres(target: &CaptureTarget) -> Result<(image::RgbaImage, i32, i3
 }
 
 fn grab_monitor(m: &MonitorInfo) -> Result<image::RgbaImage, String> {
-    match dxgi_grab_monitor(m) {
-        Ok(img) => Ok(img),
-        Err(dxgi_err) => {
-            tracing::warn!(
-                "DXGI capture failed for monitor {} ({}): {dxgi_err}; falling back to GDI",
-                m.index,
-                m.device_name
-            );
-            capture_region_rgba(m.left, m.top, m.width, m.height).map_err(|gdi_err| {
-                format!("monitor {} capture failed (DXGI: {dxgi_err}; GDI: {gdi_err})", m.index)
-            })
+    match backend_pref() {
+        BackendPref::Gdi => {
+            match capture_region_rgba(m.left, m.top, m.width, m.height) {
+                Ok(img) => {
+                    record_backend("gdi", true, None);
+                    Ok(img)
+                }
+                Err(e) => {
+                    record_backend("gdi", false, Some(e.clone()));
+                    Err(format!("monitor {} capture failed (GDI forced: {e})", m.index))
+                }
+            }
         }
+        BackendPref::Dxgi => match dxgi_grab_monitor(m) {
+            Ok(img) => {
+                record_backend("dxgi", true, None);
+                Ok(img)
+            }
+            Err(e) => {
+                record_backend("dxgi", false, Some(e.clone()));
+                Err(format!("monitor {} capture failed (DXGI forced: {e})", m.index))
+            }
+        },
+        BackendPref::Auto => match dxgi_grab_monitor(m) {
+            Ok(img) => {
+                record_backend("dxgi", true, None);
+                Ok(img)
+            }
+            Err(dxgi_err) => {
+                tracing::warn!(
+                    "DXGI capture failed for monitor {} ({}): {dxgi_err}; falling back to GDI",
+                    m.index,
+                    m.device_name
+                );
+                match capture_region_rgba(m.left, m.top, m.width, m.height) {
+                    Ok(img) => {
+                        record_backend(
+                            "gdi",
+                            true,
+                            Some(format!("dxgi failed: {dxgi_err}")),
+                        );
+                        Ok(img)
+                    }
+                    Err(gdi_err) => {
+                        record_backend(
+                            "gdi",
+                            false,
+                            Some(format!("dxgi: {dxgi_err}; gdi: {gdi_err}")),
+                        );
+                        Err(format!(
+                            "monitor {} capture failed (DXGI: {dxgi_err}; GDI: {gdi_err})",
+                            m.index
+                        ))
+                    }
+                }
+            }
+        },
     }
+}
+
+/// One monitor capture probe result for the health report (B6).
+#[derive(Clone, Debug)]
+pub struct MonitorProbe {
+    pub index: usize,
+    pub device_name: String,
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub primary: bool,
+    pub backend: &'static str,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+/// Live per-monitor capture probe (B6): tries each enumerated
+/// monitor once through the normal capture path and reports
+/// the backend and outcome per monitor. Frames are discarded.
+pub fn probe_monitors() -> Vec<MonitorProbe> {
+    let monitors = list_monitors();
+    let mut out = Vec::new();
+    for m in &monitors {
+        let r = grab_monitor(m);
+        let rec = last_backend().unwrap_or(BackendRecord {
+            backend: "none",
+            ok: false,
+            error: Some("no attempt recorded".to_string()),
+        });
+        let (ok, error) = match r {
+            Ok(_) => (true, rec.error.clone()),
+            Err(e) => (false, Some(e)),
+        };
+        out.push(MonitorProbe {
+            index: m.index,
+            device_name: m.device_name.clone(),
+            left: m.left,
+            top: m.top,
+            width: m.width,
+            height: m.height,
+            primary: m.primary,
+            backend: rec.backend,
+            ok,
+            error,
+        });
+    }
+    out
 }
 
 /// Scaled PNG capture for the `screenshot` tool. Updates the shared
@@ -550,7 +715,7 @@ unsafe fn dxgi_copy_texture_unsafe(
 
 /// GDI BitBlt of one virtual-desktop region (no CAPTUREBLT flag, so
 /// layered windows — including our own overlay — never appear).
-fn capture_region_rgba(left: i32, top: i32, w: i32, h: i32) -> Result<image::RgbaImage, String> {
+pub fn capture_region_rgba(left: i32, top: i32, w: i32, h: i32) -> Result<image::RgbaImage, String> {
     if w <= 0 || h <= 0 {
         return Err(format!("bad region {w}x{h}"));
     }
@@ -712,4 +877,19 @@ pub fn grab_preview_rgba(target_hwnd: isize) -> Option<(Vec<u8>, u32, u32)> {
     }
     let (img, _, _) = grab_fullres(&CaptureTarget::Primary).ok()?;
     Some(fit_preview(img))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_pref_parse_cases() {
+        assert_eq!(BackendPref::parse("auto"), Some(BackendPref::Auto));
+        assert_eq!(BackendPref::parse("DXGI"), Some(BackendPref::Dxgi));
+        assert_eq!(BackendPref::parse(" gdi "), Some(BackendPref::Gdi));
+        assert_eq!(BackendPref::parse("wgc"), None);
+        assert_eq!(BackendPref::parse(""), None);
+        assert_eq!(BackendPref::Gdi.as_str(), "gdi");
+    }
 }

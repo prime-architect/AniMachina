@@ -6,6 +6,8 @@
 //! EnumDisplayMonitors / GetMonitorInfoW / GetDpiForMonitor.
 //! Order is deterministic: primary first, then by top, then left.
 
+use std::sync::Mutex;
+
 use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
@@ -50,6 +52,50 @@ impl MonitorInfo {
             bottom: self.bottom(),
         }
     }
+}
+
+/// Stable fingerprint of a monitor layout (device, geometry,
+/// primary flag, in enumeration order).
+pub fn layout_signature(mons: &[MonitorInfo]) -> String {
+    mons.iter()
+        .map(|m| {
+            format!(
+                "{}:{}:{}:{}:{}:{}",
+                m.device_name, m.left, m.top, m.width, m.height, m.primary as u8
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Layout as JSON for results (`displays` on a layout change).
+pub fn layout_json(mons: &[MonitorInfo]) -> serde_json::Value {
+    serde_json::Value::Array(
+        mons.iter()
+            .map(|m| {
+                serde_json::json!({
+                    "index": m.index,
+                    "device": m.device_name,
+                    "left": m.left,
+                    "top": m.top,
+                    "width": m.width,
+                    "height": m.height,
+                    "primary": m.primary,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Compare `mons` against the stored signature, store the new
+/// one, and report whether the layout changed. The first call
+/// (no stored signature) only sets the baseline.
+pub fn layout_changed(prev: &Mutex<Option<String>>, mons: &[MonitorInfo]) -> bool {
+    let sig = layout_signature(mons);
+    let mut guard = prev.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = matches!(&*guard, Some(old) if *old != sig);
+    *guard = Some(sig);
+    changed
 }
 
 /// All monitors in the virtual desktop, primary first.
@@ -125,4 +171,51 @@ pub fn virtual_desktop_rect(monitors: &[MonitorInfo]) -> (i32, i32, i32, i32) {
     let right = monitors.iter().map(|m| m.right()).max().unwrap_or(0);
     let bottom = monitors.iter().map(|m| m.bottom()).max().unwrap_or(0);
     (left, top, (right - left).max(0), (bottom - top).max(0))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mon(device: &str, left: i32, top: i32, w: i32, h: i32, primary: bool) -> MonitorInfo {
+        MonitorInfo {
+            index: 0,
+            device_name: device.to_string(),
+            left,
+            top,
+            width: w,
+            height: h,
+            primary,
+            dpi_x: 96,
+            dpi_y: 96,
+        }
+    }
+
+    #[test]
+    fn signature_stable_and_sensitive() {
+        let a = vec![
+            mon("DISPLAY1", 0, 0, 1920, 1080, true),
+            mon("DISPLAY2", 1920, 0, 1920, 1080, false),
+        ];
+        assert_eq!(layout_signature(&a), layout_signature(&a.clone()));
+        let mut resized = a.clone();
+        resized[1].width = 1280;
+        assert_ne!(layout_signature(&a), layout_signature(&resized));
+        let mut removed = a.clone();
+        removed.pop();
+        assert_ne!(layout_signature(&a), layout_signature(&removed));
+        let mut moved = a.clone();
+        moved[1].left = 2560;
+        assert_ne!(layout_signature(&a), layout_signature(&moved));
+    }
+
+    #[test]
+    fn changed_flag_lifecycle() {
+        let prev = Mutex::new(None);
+        let a = vec![mon("DISPLAY1", 0, 0, 1920, 1080, true)];
+        assert!(!layout_changed(&prev, &a));
+        assert!(!layout_changed(&prev, &a));
+        let b = vec![mon("DISPLAY1", 0, 0, 2560, 1440, true)];
+        assert!(layout_changed(&prev, &b));
+        assert!(!layout_changed(&prev, &b));
+    }
 }

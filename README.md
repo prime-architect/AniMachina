@@ -115,31 +115,55 @@ python client/client.py --host <tailscale-ip-of-the-pc> --token <token> list-too
 
 `--host` / `--port` / `--token` can also come from the
 `WINMUSE_HOST` / `WINMUSE_PORT` / `WINMUSE_TOKEN`
-environment variables (the legacy `CU_BRIDGE_*` names still work). Or point any MCP client at
+environment variables. Or point any MCP client at
 `http://<tailscale-ip>:18081/mcp` (Streamable HTTP, protocol
 version 2025-03-26).
 
-## Tools (17)
+## Tools (50)
 
 | Tool | Kind | Notes |
 |---|---|---|
-| `screenshot` | read | PNG, scaled to ≤1280 px wide; sets the coordinate scale |
-| `screen_info` | read | real size, scaled size, scale, cursor position |
-| `list_windows` | read | visible windows with titles and geometry |
-| `list_elements` | read | a window's UI Automation control tree; issues element refs |
-| `get_element_text` | read | an element's Value/Text content (never a password value) |
-| `operation_begin` | op | starts an operation (shows the overlay) |
-| `operation_end` | op | ends the operation (hides the overlay) |
-| `operation_status` | op | state, profile, allowlist, overlay visibility |
-| `mouse_move` | action | scaled coordinates |
-| `click` | action | left/right/middle, multi-click |
-| `drag` | action | interpolated path |
-| `scroll` | action | at a point, or at the cursor |
+| `screenshot` | read | PNG (optionally file-backed or marked, below); foreground truth included |
+| `screen_info` | read | real size, scaled size, scale, cursor position, foreground |
+| `list_windows` / `window_list` | read | visible windows with hwnds and titles |
+| `list_elements` | read | UIA tree; issues element refs; `diff: true` returns snapshot diffs (C5) |
+| `get_element_text` | read | element Value/Text content (never a password value) |
+| `read_window` | read | covered windows included: UIA tree plus text (B5) |
+| `find_text` | read | OCR search; `escalate: true` requests vision escalation when enabled (B8) |
+| `presence` | read | local input idle time and lock state |
+| `health` | read | live capabilities: capture backend per monitor, UIA, input methods, config, sessions (B6) |
+| `desktop_list` | read | virtual desktops |
+
+| Tool | Kind | Notes |
+|---|---|---|
+| `mouse_move`, `click`, `drag`, `scroll` | action | coords or element `ref` (B1); `method`: sendinput/uia/message (B2) |
 | `key_press` | action | `+`-separated combos, e.g. `ctrl+shift+esc` |
-| `type_text` | action | pastes via the clipboard (Unicode-safe) |
-| `focus_window` | action | raise a window by title substring |
-| `invoke_element` | action | Invoke/Toggle/Select/Expand an element by ref — no focus, no cursor |
-| `set_element_value` | action | set an element's text by ref — no clipboard, no focus |
+| `type_text` | action | keystroke-by-keystroke (short text, shortcuts) |
+| `paste_text` | action | clipboard-mediated; restores the prior clipboard (long text, B3) |
+| `focus_window` | action | by `hwnd` (preferred) or title substring |
+| `window_op` | action | minimize/maximize/restore/close/move/resize by hwnd or title |
+| `invoke_element` | action | Invoke/Toggle/Select/Expand by ref: no focus, no cursor |
+| `set_element_value` | action | set element text by ref: no clipboard, no focus |
+| `clipboard_get` / `clipboard_set` | read/action | text, image (PNG) and file list formats (B7) |
+| `desktop_switch`, `desktop_move_window` | action | virtual desktop switching |
+
+| Tool | Kind | Notes |
+|---|---|---|
+| `read_file` / `write_file` | files | chunked by offset; per-chunk and whole-file SHA-256; resumable transfers (C8) |
+| `delete_file`, `restore_quarantined` | files | protected-paths wall applies; quarantine restore (C9) |
+| `list_dir` | read | directory listing inside the jail |
+| `exec`, `shell_open`/`shell_send`/`shell_list`/`shell_close` | system | commands and persistent shells |
+
+| Tool | Kind | Notes |
+|---|---|---|
+| `operation_begin`/`operation_end`/`operation_status` | op | operation lifecycle (overlay plus preview) |
+| `wait_for_window`/`wait_for_text`/`wait_for_change`/`wait_for_process` | wait | server-side waits with timeout captures (A1) |
+| `input_batch` | action | a whole input sequence as one gated, locked unit (C6) |
+| `subscribe`/`unsubscribe` | read | push notifications for window, foreground and clipboard changes (C4) |
+| `release_control` | op | releases the C2 input lock |
+| `release_all_inputs` | op | releases every held key and button for the session (C1 failsafe) |
+| `discard_capture` | read | deletes a file-backed capture early (C10) |
+| `audit_export` | read | visual audit replay as one HTML file (A4) |
 
 **Two control paths.** The coordinate tools above drive the real
 cursor and need the target window in front. The UI Automation tools
@@ -158,7 +182,7 @@ of the most recent screenshot. The server is DPI-aware, so this
 holds under Windows display scaling ≠ 100%.
 
 Any tool call implicitly begins an operation (the overlay appears).
-An idle operation ends itself after 10 minutes.
+Any tool call implicitly begins an operation (the overlay appears). An idle operation ends itself after 2 minutes.
 
 ### Action preview window
 
@@ -204,6 +228,32 @@ Options:
   decision (`ok` / `refused` / `cancelled`). `type_text` and
   `set_element_value` are logged as a character count plus a short
   SHA-256 prefix, never as raw text. Screenshots are not stored.
+
+## Waits, foreground truth, and the operator override
+
+- Waits (A1): `wait_for_window`, `wait_for_text`, `wait_for_change` and `wait_for_process` block server-side until the condition holds or the timeout expires. A timeout returns a fresh capture. The client never polls screenshots to notice completion. OCR text matching is exact with a confusable-folding fallback (`1`, `l`, and `i` are equivalent, so a common OCR misread cannot fail a wait), and OCR wait timeouts report `last_ocr_text`: what OCR actually saw.
+- Foreground truth (A2): every capture and snapshot names the real foreground window. Every input result reports whether the intended target actually held the foreground, and flags a mismatch.
+- Operator override (A3): the tray icon shows idle, acting, and suspended states plus the last action. The default hotkey `ctrl+alt+f8` suspends input instantly (configurable); read-only tools keep working unless `suspend_scope = "all_actions"`. The `health` tool reports the current `suspended` state.
+- User-activity gate (A5): with `gui_gate = "auto"`, GUI input refuses while the person at the PC was active within `gui_gate_idle_seconds` (default 60), unless the caller passes `confirm_takeover = true`. Modes: `auto`, `on`, `always_confirm`, `off`.
+- On-screen indicator (A6): a glow frame and toast appear on every driven display for the duration of an input sequence, naming the controlling session. It never takes focus.
+- Visual audit (A4): actions log small before/after JPEG frames with a retention cap; `audit_export` renders the log as one HTML replay.
+
+## Robustness additions
+
+- Stuck-input failsafe (C1): held keys and buttons are tracked per session. Silence past `failsafe_silence_seconds` (default 10), or a client disconnect, releases them all and audit-logs the release. `release_all_inputs` does it on demand.
+- Protected paths (C9): a generic walled garden built from the environment at runtime. Tier 0 (boot chain, recovery, live registry hives, System Volume Information and paging files on every volume, server files: exe, config, token store, audit log) is never writable. Tier 1 needs `confirm_protected = true` and is audit-logged; mass deletes escalate into Tier 1 rules, and quarantine mode moves Tier 1 deletes to a holding folder that `restore_quarantined` can undo.
+- Control lock (C2): one session drives input at a time. Other sessions get `CONTROLLED_BY_OTHER` until the holder calls `release_control` or the lock idles out (`control_idle_s`, default 120). Read-only tools are never locked.
+- Capture lifecycle (C10): normal captures stay in memory. File-backed and marked captures are cached with a TTL and size cap (`[captures]`), swept at startup, and removable via `discard_capture`.
+- Set-of-marks (C3): `screenshot` with `marked: true` returns a PNG with numbered boxes over interactive elements. Act on a box with the `mark` argument (`mark: 3`) on `click` or `mouse_move`; the server resolves it through the stored UIA reference and reports staleness like any ref.
+- Snapshot diffs (C5): `list_elements` with `diff: true` returns added, removed, and changed elements against the previous snapshot for that session, instead of the whole tree.
+- Subscriptions (C4): `subscribe` pushes `winmuse/event` notifications (foreground changes, window open/close, clipboard writes) over the same connection, so clients need not poll.
+- Batches (C6): `input_batch` runs up to 100 steps as one gated, locked sequence and stops at the first failure.
+
+## Scoped tokens, transfers, and vision
+
+- Scoped tokens (C7): besides the legacy `auth_token` (still an implicit full token, capped by the server profile), Settings can issue per-client tokens capped at observe, guided, or full, with an optional guided allowlist per token. Only SHA-256 hashes are stored (`tokens.toml`); values show once at issue and apply without a restart. An observe-scoped token has its input calls refused while its reads keep working, and revocation takes effect immediately.
+- Transfer integrity (C8): `read_file` and `write_file` chunks carry a per-chunk SHA-256, and completing chunks return the whole-file SHA-256 computed by the server. With a `transfer_id`, a transfer resumes from the last acknowledged chunk after an interruption; omit `offset` to resume. Chunk size and the resume window are `[transfer]` config.
+- Vision escalation (B8, off by default): a find-text miss can send the searched region to an operator-configured OpenAI-compatible vision endpoint for a second read. Endpoint, model, triggers (`find_miss`, `low_confidence`, `manual_only`) and `region_only` live in `[vision]` config; the API key lives in Windows Credential Manager and never in files or logs. Escalated results are marked `source: "vision"` and recorded in the audit log. With the setting off, behaviour is exactly local-only: no network calls.
 
 ## Tray icon and Settings
 
@@ -296,7 +346,7 @@ can stand in for it.
 
 - Cannot cross the Windows **lock screen** or **UAC** secure desktop.
 - Elevated (administrator) windows do not accept input from the
-  non-elevated bridge (Windows UIPI).
+  non-elevated server process (Windows UIPI).
 - Primary monitor only.
 - Your own mouse and keyboard compete with the agent while it drives.
 - `type_text` pastes through the clipboard and **replaces its contents**.

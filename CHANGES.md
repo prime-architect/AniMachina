@@ -11,6 +11,35 @@ config options with sane defaults.
 This file grows phase by phase; each entry lands with the git commit
 that implements it.
 
+## Supplement and addendum (post-core additions)
+
+- Supplement v1: A1 wait primitives, A2 foreground truth, A3 operator
+  override (tray state plus hotkey), A4 visual audit frames and HTML
+  export, A5 user-activity gate, A6 on-screen activity indicator, and
+  B1 act-by-reference with staleness, B2 delivery methods, B3
+  paste_text, B4 live display enumeration, B5 read_window, B6 health,
+  B7 rich clipboard.
+- Addendum: C1 stuck-input failsafe, C2 control lock, C3
+  set-of-marks captures, C4 event subscriptions, C5 snapshot diffs,
+  C6 input_batch, C7 scoped client tokens, C8 transfer integrity and
+  resume, C9 protected paths, C10 capture lifecycle, and B8 optional
+  vision escalation (settings-controlled, API key in Credential
+  Manager). The Step 0 session registry underpins C1/C2/C4/C5.
+- Each item landed with unit tests and a live acceptance script.
+  The core live checks (A1 by UIA and OCR, C3 window and desktop
+  marks, A3 visibility) ship as `scripts/live-checks.py`; `--a3`
+  adds a synthetic suspend-hotkey self-test. Tool count: 50.
+- Follow-up fixes from live-check failures: C3 marks enumerate
+  the windows intersecting a window or monitor capture (desktop
+  walk kept as fallback for virtual_desktop) behind an
+  8-second deadline that returns partial results
+  (`marks_truncated`, `marks_scope`); a UIA roundtrip timeout
+  respawns the wedged worker thread instead of queueing every
+  later call behind it (cached refs then resolve as STALE_REF).
+  A1 OCR matching gained the confusable-folding fallback and
+  timeout `last_ocr_text` diagnostics. Health reports the
+  operator `suspended` state.
+
 ## Kept from upstream
 
 - MCP server on the official `rmcp` SDK (Streamable HTTP), tokio/axum stack.

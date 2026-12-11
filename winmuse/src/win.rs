@@ -175,6 +175,24 @@ pub fn process_name_at_point(x: i32, y: i32) -> Option<String> {
     }
 }
 
+/// Root window at a real virtual-desktop point (the window a
+/// click there would land on), if any.
+pub fn window_at_point(x: i32, y: i32) -> Option<isize> {
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let h = if root.0.is_null() { hwnd } else { root };
+        Some(h.0 as isize)
+    }
+}
+
+pub fn window_title_of_hwnd(raw: isize) -> Option<String> {
+    window_title(HWND(raw as *mut core::ffi::c_void))
+}
+
 /// Executable name of the process owning the foreground window —
 /// where keyboard input would land.
 pub fn foreground_process_name() -> Option<String> {

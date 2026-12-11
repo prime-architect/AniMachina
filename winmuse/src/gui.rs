@@ -56,12 +56,32 @@ struct Txt {
     audit_enable: &'static str,
     audit_open: &'static str,
     audit_path_prefix: &'static str,
-    bridge_heading: &'static str,
+    server_heading: &'static str,
     token_label: &'static str,
     token_gen: &'static str,
     token_clear: &'static str,
     token_note: &'static str,
     token_client: &'static str,
+    tokens_heading: &'static str,
+    tokens_note: &'static str,
+    token_name_label: &'static str,
+    token_issue: &'static str,
+    token_revoke: &'static str,
+    token_none: &'static str,
+    token_shown_once: &'static str,
+    token_copy: &'static str,
+    token_use_allow: &'static str,
+    vision_heading: &'static str,
+    vision_enable: &'static str,
+    vision_endpoint_label: &'static str,
+    vision_model_label: &'static str,
+    vision_key_label: &'static str,
+    vision_key_note: &'static str,
+    vision_key_clear: &'static str,
+    vision_trig_miss: &'static str,
+    vision_trig_lowconf: &'static str,
+    vision_trig_manual: &'static str,
+    vision_region_only: &'static str,
     loopback_only: &'static str,
     overlay_heading: &'static str,
     overlay_enable: &'static str,
@@ -86,7 +106,7 @@ const JA: Txt = Txt {
     profile_heading: "権限プロファイル",
     profile_observe: "observe — 読み取りのみ。スクリーンショットと窓一覧だけが使えます",
     profile_guided: "guided — 下で許可したアプリの中だけ操作できます",
-    profile_full: "full — 制限なし（従来の Python 版ブリッジと同じ）",
+    profile_full: "full — 制限なし",
     allow_heading: "許可アプリ（guided）",
     allow_desc: "いま画面に出ているアプリから選べます。ポインタ操作は「座標の下のアプリ」、キー操作は「前面のアプリ」で判定します。",
     not_running_suffix: "（起動していません）",
@@ -101,12 +121,32 @@ const JA: Txt = Txt {
     audit_enable: "すべてのツール呼び出しを記録する",
     audit_open: "監査ログを開く",
     audit_path_prefix: "保存先: ",
-    bridge_heading: "ブリッジ",
+    server_heading: "サーバー",
     token_label: "Bearer トークン:",
     token_gen: "生成",
     token_clear: "クリア",
     token_note: "サーバーにはベアートークンが必要です（下のループバック専用モードを有効な場合を除く）。クライアントは Authorization: Bearer <token> を送ります。",
     token_client: "クライアント側: client.py --token <設定したトークン>（トークン自体はここには表示しません）",
+    tokens_heading: "スコープ付きトークン",
+    tokens_note: "各トークンに上限プロファイルを付けられます（上のサーバープロファイルが全トークンの上限です）。保存されるのはハッシュのみで、値は発行時に一度だけ表示されます。再起動なしで反映されます。",
+    token_name_label: "名前:",
+    token_issue: "トークンを発行",
+    token_revoke: "取り消し",
+    token_none: "（未発行）",
+    token_shown_once: "今すぐコピーしてください。一度だけ表示されます:",
+    token_copy: "コピー",
+    token_use_allow: "guided: 上の許可リストをこのトークンに保存",
+    vision_heading: "Vision エスカレーション（任意）",
+    vision_enable: "Vision エスカレーションを有効化（既定はオフ）",
+    vision_endpoint_label: "エンドポイント URL:",
+    vision_model_label: "モデル:",
+    vision_key_label: "API キー:",
+    vision_key_note: "Windows Credential Manager に保存され、設定ファイルには保存されません。空欄なら保存済みのキーを維持します。",
+    vision_key_clear: "保存済みキーを削除",
+    vision_trig_miss: "テキスト検索ミス時にエスカレーション",
+    vision_trig_lowconf: "OCR が何も読めないとき（低信頼）にエスカレーション",
+    vision_trig_manual: "手動のみ（クライアントが escalate=true を渡す）",
+    vision_region_only: "検索した領域だけを送信（既定オン）",
     loopback_only: "ループバックのみ（127.0.0.1；トークン不要）",
     overlay_heading: "オーバーレイ",
     overlay_enable: "操作中オーバーレイ（発光フレーム＋トースト）を表示する",
@@ -131,7 +171,7 @@ const EN: Txt = Txt {
     profile_heading: "Permission profile",
     profile_observe: "observe — read-only. Screenshots and window lists only",
     profile_guided: "guided — input only inside the apps allowed below",
-    profile_full: "full — unrestricted (same as the legacy Python bridge)",
+    profile_full: "full — unrestricted",
     allow_heading: "Allowed apps (guided)",
     allow_desc: "Pick from the apps currently on screen. Pointer input is judged by the app under the point; keyboard input by the foreground app.",
     not_running_suffix: " (not running)",
@@ -146,12 +186,32 @@ const EN: Txt = Txt {
     audit_enable: "Record every tool call",
     audit_open: "Open audit log",
     audit_path_prefix: "Location: ",
-    bridge_heading: "Bridge",
+    server_heading: "Server",
     token_label: "Bearer token:",
     token_gen: "Generate",
     token_clear: "Clear",
     token_note: "A bearer token is required to serve, unless loopback-only mode is enabled below. Clients send: Authorization: Bearer <token>.",
     token_client: "Client: client.py --token <your token> (the token itself is not shown here)",
+    tokens_heading: "Scoped client tokens",
+    tokens_note: "Extra tokens, each capped at its own profile (the server profile above still caps every token). Only a hash is stored; the value is shown once when issued. Changes apply without a restart.",
+    token_name_label: "Name:",
+    token_issue: "Issue token",
+    token_revoke: "Revoke",
+    token_none: "(none issued)",
+    token_shown_once: "Copy it now - shown once only:",
+    token_copy: "Copy",
+    token_use_allow: "Guided: snapshot the allowlist above into this token",
+    vision_heading: "Vision escalation (optional)",
+    vision_enable: "Enable vision escalation (default off)",
+    vision_endpoint_label: "Endpoint URL:",
+    vision_model_label: "Model:",
+    vision_key_label: "API key:",
+    vision_key_note: "Stored in Windows Credential Manager, never in the config file. Leave blank to keep the stored key.",
+    vision_key_clear: "Clear stored key",
+    vision_trig_miss: "Escalate on find-text miss",
+    vision_trig_lowconf: "Escalate when OCR reads nothing (low confidence)",
+    vision_trig_manual: "Manual only (client must pass escalate=true)",
+    vision_region_only: "Send only the searched region (default on)",
     loopback_only: "Loopback only (127.0.0.1; no token required)",
     overlay_heading: "Overlay",
     overlay_enable: "Show the operation overlay (glow frame + toast)",
@@ -248,6 +308,20 @@ struct SettingsApp {
     status_checked: std::time::Instant,
     saved_note: String,
     first_run: bool,
+    scoped_tokens: Vec<crate::tokens::TokenRecord>,
+    new_token_name: String,
+    new_token_profile: Profile,
+    new_token_use_allow: bool,
+    issued_token: String,
+    vision_enabled: bool,
+    vision_endpoint: String,
+    vision_model: String,
+    vision_region_only: bool,
+    vision_trig_miss: bool,
+    vision_trig_lowconf: bool,
+    vision_trig_manual: bool,
+    vision_key_input: String,
+    vision_key_set: bool,
 }
 
 impl SettingsApp {
@@ -276,10 +350,34 @@ impl SettingsApp {
             status_checked: std::time::Instant::now() - std::time::Duration::from_secs(10),
             saved_note: String::new(),
             first_run: !cfg.profile_chosen,
+            scoped_tokens: crate::tokens::load_tokens(&crate::tokens::store_path()),
+            new_token_name: String::new(),
+            new_token_profile: Profile::Observe,
+            new_token_use_allow: false,
+            issued_token: String::new(),
+            vision_enabled: cfg.vision_enabled,
+            vision_endpoint: cfg.vision_endpoint.clone(),
+            vision_model: cfg.vision_model.clone(),
+            vision_region_only: cfg.vision_region_only,
+            vision_trig_miss: cfg.vision_triggers.iter().any(|t| t == "find_miss"),
+            vision_trig_lowconf: cfg.vision_triggers.iter().any(|t| t == "low_confidence"),
+            vision_trig_manual: cfg.vision_triggers.iter().any(|t| t == "manual_only"),
+            vision_key_input: String::new(),
+            vision_key_set: crate::vision::cred_get()
+                .map(|k| !k.trim().is_empty())
+                .unwrap_or(false),
             loaded: cfg,
         };
         app.refresh_status();
         app
+    }
+
+    fn persist_tokens(&mut self) {
+        if let Err(e) =
+            crate::tokens::save_tokens(&crate::tokens::store_path(), &self.scoped_tokens)
+        {
+            self.saved_note = format!("{}tokens: {e}", txt().saved_err_prefix);
+        }
     }
 
     fn refresh_status(&mut self) {
@@ -338,11 +436,38 @@ impl SettingsApp {
         };
         cfg.overlay_title = self.overlay_title.clone();
         cfg.overlay_sub = self.overlay_sub.clone();
+        cfg.vision_enabled = self.vision_enabled;
+        cfg.vision_endpoint = self.vision_endpoint.trim().to_string();
+        cfg.vision_model = self.vision_model.trim().to_string();
+        cfg.vision_region_only = self.vision_region_only;
+        let mut triggers = Vec::new();
+        if self.vision_trig_manual {
+            triggers.push("manual_only".to_string());
+        } else {
+            if self.vision_trig_miss {
+                triggers.push("find_miss".to_string());
+            }
+            if self.vision_trig_lowconf {
+                triggers.push("low_confidence".to_string());
+            }
+        }
+        cfg.vision_triggers = triggers;
         cfg
     }
 
     fn save(&mut self) {
         let t = txt();
+        let key = self.vision_key_input.trim().to_string();
+        if !key.is_empty() {
+            // The API key goes to Credential Manager only (B8);
+            // it is never written into the config file.
+            if let Err(e) = crate::vision::cred_set(&key) {
+                self.saved_note = format!("{}{e}", t.saved_err_prefix);
+                return;
+            }
+            self.vision_key_input.clear();
+            self.vision_key_set = true;
+        }
         match config::save(&config::config_path(), &self.collect_config()) {
             Ok(()) => {
                 self.first_run = false;
@@ -362,6 +487,23 @@ impl eframe::App for SettingsApp {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         let t = txt();
+
+        egui::TopBottomPanel::bottom("settings-actions")
+            .resizable(false)
+            .exact_height(42.0)
+            .show(ctx, |ui| {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button(t.save).clicked() {
+                        self.save();
+                    }
+                    if ui.button(t.close).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    ui.label(&self.saved_note);
+                });
+            });
+
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading(t.window_title);
@@ -476,7 +618,7 @@ impl eframe::App for SettingsApp {
                 ));
 
                 ui.add_space(10.0);
-                ui.heading(t.bridge_heading);
+                ui.heading(t.server_heading);
                 ui.horizontal(|ui| {
                     ui.label(t.token_label);
                     ui.add(egui::TextEdit::singleline(&mut self.token).password(true).desired_width(260.0));
@@ -497,6 +639,109 @@ impl eframe::App for SettingsApp {
                     ui.label(t.token_client);
                 }
                 ui.checkbox(&mut self.loopback_only, t.loopback_only);
+
+                ui.add_space(10.0);
+                ui.heading(t.tokens_heading);
+                ui.label(t.tokens_note);
+                if self.scoped_tokens.is_empty() {
+                    ui.label(t.token_none);
+                }
+                let mut revoke_at: Option<usize> = None;
+                for (i, rec) in self.scoped_tokens.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let short: String = rec.hash.chars().take(8).collect();
+                        ui.label(format!("{} - {} - {}", rec.name, rec.profile, short));
+                        if ui.button(t.token_revoke).clicked() {
+                            revoke_at = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = revoke_at {
+                    self.scoped_tokens.remove(i);
+                    self.persist_tokens();
+                }
+                ui.horizontal(|ui| {
+                    ui.label(t.token_name_label);
+                    ui.text_edit_singleline(&mut self.new_token_name);
+                    ui.radio_value(&mut self.new_token_profile, Profile::Observe, "observe");
+                    ui.radio_value(&mut self.new_token_profile, Profile::Guided, "guided");
+                    ui.radio_value(&mut self.new_token_profile, Profile::Full, "full");
+                });
+                ui.checkbox(&mut self.new_token_use_allow, t.token_use_allow);
+                if ui.button(t.token_issue).clicked() {
+                    let value = crate::tokens::generate_token();
+                    let mut name = self.new_token_name.trim().to_string();
+                    if name.is_empty() {
+                        name = format!("token-{}", self.scoped_tokens.len() + 1);
+                    }
+                    let allowlist = if self.new_token_profile == Profile::Guided
+                        && self.new_token_use_allow
+                    {
+                        Some(
+                            self.allow
+                                .iter()
+                                .map(|p| p.to_lowercase())
+                                .collect::<Vec<_>>(),
+                        )
+                    } else {
+                        None
+                    };
+                    self.scoped_tokens.push(crate::tokens::TokenRecord {
+                        name,
+                        hash: crate::tokens::hash_token(&value),
+                        profile: self.new_token_profile.as_str().to_string(),
+                        allowlist,
+                    });
+                    self.persist_tokens();
+                    self.issued_token = value;
+                }
+                if !self.issued_token.is_empty() {
+                    ui.label(t.token_shown_once);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.issued_token)
+                                .desired_width(320.0),
+                        );
+                        if ui.button(t.token_copy).clicked() {
+                            let v = self.issued_token.clone();
+                            ui.ctx().copy_text(v);
+                        }
+                    });
+                }
+
+                ui.add_space(10.0);
+                ui.heading(t.vision_heading);
+                ui.checkbox(&mut self.vision_enabled, t.vision_enable);
+                ui.horizontal(|ui| {
+                    ui.label(t.vision_endpoint_label);
+                    ui.text_edit_singleline(&mut self.vision_endpoint);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t.vision_model_label);
+                    ui.text_edit_singleline(&mut self.vision_model);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t.vision_key_label);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.vision_key_input)
+                            .password(true)
+                            .desired_width(260.0),
+                    );
+                    if ui.button(t.vision_key_clear).clicked() {
+                        match crate::vision::cred_delete() {
+                            Ok(()) => self.vision_key_set = false,
+                            Err(e) => {
+                                self.saved_note =
+                                    format!("{}{e}", t.saved_err_prefix);
+                            }
+                        }
+                    }
+                });
+                ui.label(t.vision_key_note);
+                ui.checkbox(&mut self.vision_trig_miss, t.vision_trig_miss);
+                ui.checkbox(&mut self.vision_trig_lowconf, t.vision_trig_lowconf);
+                ui.checkbox(&mut self.vision_trig_manual, t.vision_trig_manual);
+                ui.checkbox(&mut self.vision_region_only, t.vision_region_only);
 
                 ui.add_space(10.0);
                 ui.heading(t.overlay_heading);
@@ -520,16 +765,6 @@ impl eframe::App for SettingsApp {
                 ui.label(t.toast_note);
             });
 
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button(t.save).clicked() {
-                    self.save();
-                }
-                if ui.button(t.close).clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                ui.label(&self.saved_note);
-            });
         });
     }
 }

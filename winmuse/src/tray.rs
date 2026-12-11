@@ -3,8 +3,8 @@
 //!
 //! Hand-rolled Shell_NotifyIcon on its own thread with a hidden
 //! window (the architecture's fallback route, taken deliberately to
-//! keep the dependency count at zero). The icon's color mirrors the
-//! operation state; the right-click menu opens Settings, starts /
+//! keep the dependency count at zero). The icon shows a white W on a disc
+//! whose color mirrors the operation state; the right-click menu opens Settings, starts /
 //! stops serving, opens the audit log and the config folder, and
 //! quits. Double-click opens Settings.
 
@@ -13,10 +13,13 @@ use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
+    CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
     DIB_RGB_COLORS, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
+};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIF_ICON, NIF_MESSAGE,
     NIF_TIP, NOTIFYICONDATAW,
@@ -25,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, KillTimer,
     PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage,
-    HICON, ICONINFO, MSG, MF_SEPARATOR, MF_STRING, TPM_RIGHTBUTTON, WNDCLASSEXW,
+    HICON, ICONINFO, MSG, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_RIGHTBUTTON, WNDCLASSEXW,
     WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER,
 };
 
@@ -39,6 +42,9 @@ const ID_TOGGLE: usize = 1002;
 const ID_AUDIT: usize = 1003;
 const ID_FOLDER: usize = 1004;
 const ID_QUIT: usize = 1005;
+const ID_SUSPEND: usize = 1006;
+const HOTKEY_ID: i32 = 1;
+const WM_HOTKEY_MSG: u32 = 0x0312;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WM_CONTEXTMENU_MSG: u32 = 0x007B;
 
@@ -46,6 +52,9 @@ struct Ctx {
     shared: Arc<Shared>,
     icon: HICON,
     state_key: String,
+    /// Configured hotkey spec currently registered (A3), if any.
+    hotkey_str: Option<String>,
+    hotkey_registered: bool,
 }
 
 // The tray icon handle is only touched while holding the Ctx
@@ -67,6 +76,7 @@ fn state_color(state: &str, serving: bool) -> (u8, u8, u8) {
             "operating" => (59, 130, 246),
             "waiting" => (245, 158, 11),
             "cancelled" => (248, 113, 113),
+            "suspended" => (168, 85, 247),
             _ => (34, 197, 94), // idle: green
         }
     }
@@ -84,14 +94,17 @@ fn state_label(state: &str, serving: bool) -> &'static str {
             ("waiting", false) => "Waiting for OK",
             ("cancelled", true) => "キャンセル済み",
             ("cancelled", false) => "Cancelled",
+            ("suspended", true) => "一時停止中（操作者）",
+            ("suspended", false) => "Suspended (operator)",
             (_, true) => "待機中",
             (_, false) => "Idle",
         }
     }
 }
 
-fn tip_text(state: &str, serving: bool, profile: &str) -> String {
-    if crate::config::os_is_japanese() {
+fn tip_text(state: &str, serving: bool, profile: &str, last: Option<&str>, holder: Option<&str>) -> String {
+    let ja = crate::config::os_is_japanese();
+    let mut tip = if ja {
         format!(
             "winmuse — {} ・ 権限: {}",
             state_label(state, serving),
@@ -103,19 +116,105 @@ fn tip_text(state: &str, serving: bool, profile: &str) -> String {
             state_label(state, serving),
             profile
         )
+    };
+    if let Some(holder) = holder {
+        if ja {
+            tip.push_str(&format!(" ãƒ»åˆ¶å¾¡è€…: {holder}"));
+        } else {
+            tip.push_str(&format!(" - Controller: {holder}"));
+        }
     }
+    if let Some(last) = last {
+        if ja {
+            tip.push_str(&format!(" ・ 最終操作: {last}"));
+        } else {
+            tip.push_str(&format!(" - Last action: {last}"));
+        }
+    }
+    tip
 }
 
-/// Render a simple filled-circle icon in the state color.
+const ICON_SIZE: usize = 32;
+
+/// Distance from a point to a line segment, in pixels.
+fn dist_to_segment(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = vx * vx + vy * vy;
+    let t = if len2 == 0.0 {
+        0.0
+    } else {
+        (((px - a.0) * vx + (py - a.1) * vy) / len2).clamp(0.0, 1.0)
+    };
+    let dx = px - (a.0 + t * vx);
+    let dy = py - (a.1 + t * vy);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Render the tray icon as BGRA pixels: a filled disc in the state
+/// color with a white "W" letterform, so the icon is recognizable
+/// in the notification-area overflow instead of a plain dot.
+fn render_icon_pixels(rgb: (u8, u8, u8)) -> Vec<u8> {
+    const STROKE: f32 = 1.6;
+    const W_PTS: [(f32, f32); 5] = [
+        (8.0, 10.0),
+        (11.0, 22.0),
+        (16.0, 13.0),
+        (21.0, 22.0),
+        (24.0, 10.0),
+    ];
+    let s = ICON_SIZE;
+    let mut px = vec![0u8; s * s * 4];
+    for y in 0..s {
+        for x in 0..s {
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let a = ((14.5 - dist).clamp(0.0, 1.0) * 255.0) as u8;
+            let on_w = (0..W_PTS.len() - 1)
+                .any(|i| dist_to_segment(x as f32, y as f32, W_PTS[i], W_PTS[i + 1]) <= STROKE);
+            let (r, g, b) = if on_w && a > 0 { (255, 255, 255) } else { rgb };
+            let i = (y * s + x) * 4;
+            px[i] = b;
+            px[i + 1] = g;
+            px[i + 2] = r;
+            px[i + 3] = a;
+        }
+    }
+    px
+}
+
+/// Build a 1bpp icon mask (1 = transparent) from per-pixel alpha,
+/// rows bottom-up with each row padded to a 32-bit boundary, as
+/// CreateIconIndirect expects for hbmMask.
+fn render_mask_bytes(alpha: &[u8]) -> Vec<u8> {
+    let s = ICON_SIZE;
+    let row_bytes = (s + 31) / 32 * 4;
+    let mut out = vec![0u8; row_bytes * s];
+    for row in 0..s {
+        let image_y = (s - 1) - row;
+        for x in 0..s {
+            if alpha[image_y * s + x] == 0 {
+                out[row * row_bytes + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    out
+}
+
+/// Render a filled-circle icon in the state color, with a white
+/// "W" so winmuse is findable in the notification area.
 fn make_icon(rgb: (u8, u8, u8)) -> HICON {
-    const S: i32 = 32;
+    let s = ICON_SIZE as i32;
+    let pixels = render_icon_pixels(rgb);
+    let alpha: Vec<u8> = pixels.iter().skip(3).step_by(4).copied().collect();
+    let mask_bytes = render_mask_bytes(&alpha);
     unsafe {
         let screen_dc = GetDC(None);
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: S,
-                biHeight: -S,
+                biWidth: s,
+                biHeight: -s,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: 0,
@@ -127,38 +226,24 @@ fn make_icon(rgb: (u8, u8, u8)) -> HICON {
         let color = match CreateDIBSection(Some(screen_dc), &mut bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
             Ok(b) if !bits.is_null() => b,
             _ => {
+                tracing::error!("tray: color DIBSection creation failed");
                 ReleaseDC(None, screen_dc);
                 return HICON::default();
             }
         };
-        let px = std::slice::from_raw_parts_mut(bits as *mut u8, (S * S * 4) as usize);
-        for y in 0..S {
-            for x in 0..S {
-                let dx = x as f32 - 15.5;
-                let dy = y as f32 - 15.5;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let a = ((14.5 - dist).clamp(0.0, 1.0) * 255.0) as u8;
-                let i = ((y * S + x) * 4) as usize;
-                px[i] = rgb.2;
-                px[i + 1] = rgb.1;
-                px[i + 2] = rgb.0;
-                px[i + 3] = a;
-            }
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
+        // The mask is a monochrome compatible bitmap built from
+        // raw 1bpp rows (bottom-up, WORD-aligned). CreateBitmap
+        // needs no color table, unlike a 1bpp DIBSection whose
+        // BITMAPINFO would require two palette entries after the
+        // header while windows-rs carries only one.
+        let mask = CreateBitmap(s, s, 1, 1, Some(mask_bytes.as_ptr() as *const core::ffi::c_void));
+        if mask.0.is_null() {
+            tracing::error!("tray: mask CreateBitmap failed");
+            let _ = DeleteObject(HGDIOBJ(color.0));
+            ReleaseDC(None, screen_dc);
+            return HICON::default();
         }
-        let mut mask_bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        // The mask must be checked exactly like the color bitmap:
-        // on failure mask_bits stays null, and writing the mask
-        // bytes through it (the old unwrap_or_default path) is a
-        // null-pointer write.
-        let mask = match CreateDIBSection(Some(screen_dc), &mut bmi, DIB_RGB_COLORS, &mut mask_bits, None, 0) {
-            Ok(b) if !mask_bits.is_null() => b,
-            _ => {
-                let _ = DeleteObject(HGDIOBJ(color.0));
-                ReleaseDC(None, screen_dc);
-                return HICON::default();
-            }
-        };
-        std::ptr::write_bytes(mask_bits as *mut u8, 0, (S * S * 4) as usize);
         let info = ICONINFO {
             fIcon: windows::core::BOOL(1),
             xHotspot: 0,
@@ -167,13 +252,15 @@ fn make_icon(rgb: (u8, u8, u8)) -> HICON {
             hbmColor: color,
         };
         let icon = CreateIconIndirect(&info).unwrap_or_default();
+        if icon.0.is_null() {
+            tracing::error!("tray: CreateIconIndirect failed");
+        }
         let _ = DeleteObject(HGDIOBJ(color.0));
         let _ = DeleteObject(HGDIOBJ(mask.0));
         ReleaseDC(None, screen_dc);
         icon
     }
 }
-
 fn notify_data(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
     let mut data = NOTIFYICONDATAW::default();
     data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -188,23 +275,176 @@ fn notify_data(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
     data
 }
 
+fn last_action_display(shared: &Shared) -> Option<String> {
+    let guard = shared.last_action.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .map(|(n, at)| format!("{n} ({}s ago)", at.elapsed().as_secs()))
+}
+
+fn last_action_name(shared: &Shared) -> Option<String> {
+    let guard = shared.last_action.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map(|(n, _)| n.clone())
+}
+
+/// Parse a hotkey spec like "ctrl+alt+f8" into (Win32 modifier
+/// bits, virtual-key code). Modifiers: ctrl/control, alt, shift,
+/// win/meta. Keys: a-z, 0-9, f1-f24, and common named keys.
+fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
+    let mut mods: u32 = 0;
+    let mut vk: Option<u32> = None;
+    for part in spec.split('+') {
+        let t = part.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            return None;
+        }
+        match t.as_str() {
+            "ctrl" | "control" => mods |= 0x0002,
+            "alt" => mods |= 0x0001,
+            "shift" => mods |= 0x0004,
+            "win" | "meta" | "super" => mods |= 0x0008,
+            _ => {
+                if vk.is_some() {
+                    return None;
+                }
+                vk = Some(key_vk(&t)?);
+            }
+        }
+    }
+    Some((mods, vk?))
+}
+
+fn key_vk(t: &str) -> Option<u32> {
+    let bytes = t.as_bytes();
+    if bytes.len() == 1 {
+        let c = bytes[0];
+        return match c {
+            b'a'..=b'z' => Some((c - b'a' + 0x41) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 0x30) as u32),
+            _ => None,
+        };
+    }
+    if let Some(rest) = t.strip_prefix('f') {
+        if let Ok(n) = rest.parse::<u32>() {
+            if (1..=24).contains(&n) {
+                return Some(0x70 + n - 1);
+            }
+        }
+        return None;
+    }
+    Some(match t {
+        "pause" | "break" => 0x13,
+        "space" => 0x20,
+        "enter" | "return" => 0x0D,
+        "escape" | "esc" => 0x1B,
+        "tab" => 0x09,
+        "backspace" => 0x08,
+        "insert" => 0x2D,
+        "delete" | "del" => 0x2E,
+        "home" => 0x24,
+        "end" => 0x23,
+        "pageup" => 0x21,
+        "pagedown" => 0x22,
+        "left" => 0x25,
+        "up" => 0x26,
+        "right" => 0x27,
+        "down" => 0x28,
+        "capslock" => 0x14,
+        "numlock" => 0x90,
+        "scrolllock" => 0x91,
+        "printscreen" => 0x2C,
+        _ => return None,
+    })
+}
+
+/// Keep the tray window hotkey (A3) in sync with the config:
+/// re-register when the configured spec changes, so hot-reloads
+/// take effect without a restart. A failed registration is
+/// remembered and not retried until the spec changes.
+fn sync_hotkey(hwnd: HWND) {
+    let want = {
+        let c = ctx();
+        let cfg = c.shared.config.read().unwrap_or_else(|e| e.into_inner());
+        cfg.operator_hotkey.clone()
+    };
+    let want = want.trim().to_string();
+    let current = { ctx().hotkey_str.clone() };
+    if want.is_empty() {
+        if current.is_some() {
+            unsafe {
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
+            }
+            let mut c = ctx();
+            c.hotkey_str = None;
+            c.hotkey_registered = false;
+        }
+        return;
+    }
+    if current.as_deref() == Some(want.as_str()) {
+        return;
+    }
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
+    }
+    match parse_hotkey(&want) {
+        Some((mods, vk)) => {
+            // MOD_NOREPEAT (0x4000): key-down repeats must not
+            // toggle suspension repeatedly.
+            let ok = unsafe {
+                RegisterHotKey(Some(hwnd), HOTKEY_ID, HOT_KEY_MODIFIERS(mods | 0x4000), vk)
+                    .is_ok()
+            };
+            {
+                let mut c = ctx();
+                c.hotkey_str = Some(want.clone());
+                c.hotkey_registered = ok;
+            }
+            if ok {
+                tracing::warn!("tray: suspend hotkey registered: {want}");
+            } else {
+                tracing::error!("tray: RegisterHotKey failed for '{want}' (already in use by another app?)");
+            }
+        }
+        None => {
+            tracing::error!("tray: invalid operator_hotkey '{want}' in config; hotkey disabled");
+            let mut c = ctx();
+            c.hotkey_str = Some(want.clone());
+            c.hotkey_registered = false;
+        }
+    }
+}
+
 fn refresh_icon(hwnd: HWND) {
+    sync_hotkey(hwnd);
     let (key, icon, tip) = {
         let c = ctx();
         let serving = c.shared.control.running.load(Ordering::Relaxed);
         let state = op_state_name(&c.shared);
         let profile = c.shared.config.read().unwrap().profile.as_str().to_string();
-        let key = format!("{serving}|{state}|{profile}");
+        let last = last_action_display(&c.shared);
+        let holder = {
+            let expiry = std::time::Duration::from_secs(
+                c.shared.config.read().unwrap().control_idle_s.max(1),
+            );
+            c.shared
+                .control_holder(expiry)
+                .map(|(_, l, _)| l)
+        };
+        let key = format!(
+            "{serving}|{state}|{profile}|{}|{}",
+            last_action_name(&c.shared).unwrap_or_default(),
+            holder.as_deref().unwrap_or("")
+        );
         if key == c.state_key {
             return;
         }
         let icon = make_icon(state_color(state, serving));
-        let tip = tip_text(state, serving, &profile);
+        let tip = tip_text(state, serving, &profile, last.as_deref(), holder.as_deref());
         (key, icon, tip)
     };
     let data = notify_data(hwnd, icon, &tip);
     unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        if !Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() { tracing::error!("tray: Shell_NotifyIconW(NIM_MODIFY) failed"); }
     }
     let mut c = ctx();
     let old = std::mem::replace(&mut c.icon, icon);
@@ -253,6 +493,30 @@ fn show_menu(hwnd: HWND) {
                 (false, false) => "Start server",
             },
         );
+        let suspended = ctx().shared.control.suspended.load(Ordering::Relaxed);
+        item(
+            ID_SUSPEND,
+            match (suspended, ja) {
+                (true, true) => "入力を再開",
+                (true, false) => "Resume input",
+                (false, true) => "入力を一時停止",
+                (false, false) => "Suspend input",
+            },
+        );
+        if let Some(last) = last_action_display(&ctx().shared) {
+            let text = if ja {
+                format!("最終操作: {last}")
+            } else {
+                format!("Last action: {last}")
+            };
+            let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | MF_GRAYED,
+                0,
+                windows::core::PCWSTR::from_raw(wide.as_ptr()),
+            );
+        }
         item(ID_AUDIT, if ja { "監査ログを開く" } else { "Open audit log" });
         item(ID_FOLDER, if ja { "設定フォルダを開く" } else { "Open config folder" });
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
@@ -272,6 +536,11 @@ fn on_command(hwnd: HWND, id: usize) {
             let c = ctx();
             let want = c.shared.control.desired.load(Ordering::Relaxed);
             c.shared.control.desired.store(!want, Ordering::Relaxed);
+        }
+        ID_SUSPEND => {
+            let c = ctx();
+            let was = c.shared.control.suspended.fetch_xor(true, Ordering::Relaxed);
+            tracing::warn!("tray: agent input {} by operator (menu)", if was { "resumed" } else { "suspended" });
         }
         ID_AUDIT => {
             let path = ctx().shared.audit_path.clone();
@@ -324,6 +593,14 @@ unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
+        x if x == WM_HOTKEY_MSG => {
+            if wparam.0 as i32 == HOTKEY_ID {
+                let c = ctx();
+                let was = c.shared.control.suspended.fetch_xor(true, Ordering::Relaxed);
+                tracing::warn!("tray: agent input {} by operator (hotkey)", if was { "resumed" } else { "suspended" });
+            }
+            LRESULT(0)
+        }
         WM_COMMAND => {
             on_command(hwnd, wparam.0 & 0xFFFF);
             LRESULT(0)
@@ -341,11 +618,13 @@ pub fn spawn(shared: Arc<Shared>) {
         shared,
         icon: HICON::default(),
         state_key: String::new(),
+        hotkey_str: None,
+        hotkey_registered: false,
     }));
     std::thread::spawn(move || unsafe {
         let hinst = match GetModuleHandleW(None) {
             Ok(m) => HINSTANCE(m.0),
-            Err(_) => return,
+            Err(e) => { tracing::error!("tray: GetModuleHandleW failed: {e}"); return; },
         };
         let class_name = windows::core::w!("WinmuseTray");
         let wc = WNDCLASSEXW {
@@ -371,7 +650,7 @@ pub fn spawn(shared: Arc<Shared>) {
             None,
         ) {
             Ok(h) => h,
-            Err(_) => return,
+            Err(e) => { tracing::error!("tray: CreateWindowExW failed: {e}"); return; },
         };
         // Initial icon.
         let (icon, tip) = {
@@ -380,7 +659,21 @@ pub fn spawn(shared: Arc<Shared>) {
             let state = op_state_name(&c.shared);
             let profile = c.shared.config.read().unwrap().profile.as_str().to_string();
             let icon = make_icon(state_color(state, serving));
-            let tip = tip_text(state, serving, &profile);
+            let holder = {
+                let expiry = std::time::Duration::from_secs(
+                    c.shared.config.read().unwrap().control_idle_s.max(1),
+                );
+                c.shared
+                    .control_holder(expiry)
+                    .map(|(_, l, _)| l)
+            };
+            let tip = tip_text(
+                state,
+                serving,
+                &profile,
+                last_action_display(&c.shared).as_deref(),
+                holder.as_deref(),
+            );
             (icon, tip)
         };
         {
@@ -388,7 +681,7 @@ pub fn spawn(shared: Arc<Shared>) {
             c.icon = icon;
         }
         let data = notify_data(hwnd, icon, &tip);
-        let _ = Shell_NotifyIconW(NIM_ADD, &data);
+        if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() { tracing::error!("tray: Shell_NotifyIconW(NIM_ADD) failed"); }
         // Version 4 behavior (event packed in the low word of
         // lparam), matching the modern notification area.
         let mut vdata = notify_data(hwnd, icon, &tip);
@@ -404,4 +697,68 @@ pub fn spawn(shared: Arc<Shared>) {
         let data = notify_data(hwnd, HICON::default(), "");
         let _ = Shell_NotifyIconW(NIM_DELETE, &data);
     });
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn px(p: &[u8], x: usize, y: usize) -> [u8; 4] {
+        let i = (y * ICON_SIZE + x) * 4;
+        [p[i], p[i + 1], p[i + 2], p[i + 3]]
+    }
+
+    #[test]
+    fn corners_are_transparent() {
+        let p = render_icon_pixels((34, 197, 94));
+        assert_eq!(px(&p, 0, 0)[3], 0);
+        assert_eq!(px(&p, 31, 31)[3], 0);
+    }
+
+    #[test]
+    fn disc_uses_state_color_in_bgra_order() {
+        let p = render_icon_pixels((34, 197, 94));
+        // (4, 16) is inside the disc and away from the W strokes.
+        assert_eq!(px(&p, 4, 16), [94, 197, 34, 255]);
+    }
+
+    #[test]
+    fn w_letter_is_white_over_disc() {
+        let p = render_icon_pixels((34, 197, 94));
+        // Center vertex of the W, and its top-left endpoint.
+        assert_eq!(px(&p, 16, 13), [255, 255, 255, 255]);
+        assert_eq!(px(&p, 8, 10), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_marks_outside_transparent_and_inside_opaque() {
+        let p = render_icon_pixels((34, 197, 94));
+        let alpha: Vec<u8> = p.iter().skip(3).step_by(4).copied().collect();
+        let mask = render_mask_bytes(&alpha);
+        assert_eq!(mask.len(), 128);
+        // Stored row 0 is image row 31 (bottom): x=0 is outside.
+        assert_ne!(mask[0] & 0x80, 0);
+        // Image row 16 is stored row 15; x=16 is inside the disc.
+        assert_eq!(mask[15 * 4 + 2] & 0x80, 0);
+    }
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn parse_hotkey_cases() {
+        assert_eq!(parse_hotkey("ctrl+alt+f8"), Some((0x0003, 0x77)));
+        assert_eq!(parse_hotkey("CTRL + SHIFT + a"), Some((0x0006, 0x41)));
+        assert_eq!(parse_hotkey("win+9"), Some((0x0008, 0x39)));
+        assert_eq!(parse_hotkey("f12"), Some((0, 0x7B)));
+        assert_eq!(parse_hotkey("alt+delete"), Some((0x0001, 0x2E)));
+        assert_eq!(parse_hotkey(""), None);
+        assert_eq!(parse_hotkey("ctrl+"), None);
+        assert_eq!(parse_hotkey("ctrl+alt"), None);
+        assert_eq!(parse_hotkey("ctrl+alt+f8+x"), None);
+        assert_eq!(parse_hotkey("meta+scrolllock"), Some((0x0008, 0x91)));
+    }
 }

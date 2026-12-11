@@ -1,9 +1,12 @@
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
+
+use rmcp::service::Peer;
+use rmcp::RoleServer;
 
 /// Screenshot scale state (fork spec section 3): mouse coordinates
 /// arrive in the most recent screenshot's pixel space and are
@@ -58,6 +61,7 @@ pub struct OpState {
     pub visible: bool,
     pub shown_mode: Option<OverlayMode>,
     pub label: String,
+    pub ended: bool, // operation_end latched off until next operation_begin
 }
 
 impl Default for OpState {
@@ -74,6 +78,7 @@ impl Default for OpState {
             visible: false,
             shown_mode: None,
             label: String::new(),
+            ended: false,
         }
     }
 }
@@ -131,13 +136,123 @@ pub const CANCELLED_MSG: &str = "CANCELLED: the user pressed ESC and stopped the
 Do not retry any action. Report the cancellation to the user; \
 call operation_begin only for a new, user-approved operation.";
 
-pub const IDLE_TIMEOUT_S: f64 = 600.0; // auto-end an operation after 10 idle minutes
+pub const IDLE_TIMEOUT_S: f64 = 120.0; // auto-end an operation after 2 idle minutes
+
+/// Client sessions idle longer than this are forgotten.
+pub const SESSION_PRUNE_AGE: Duration = Duration::from_secs(600);
+
+/// Stuck-input failsafe watchdog (C1): a session with an input
+/// operation in flight that has been silent longer than the
+/// configured window gets every held input released, with the
+/// release written to the audit log. Also prunes stale sessions.
+pub fn spawn_failsafe_watchdog(shared: Arc<Shared>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let (silence_s, audit_on) = {
+            let cfg = shared.config.read().unwrap();
+            (cfg.failsafe_silence_s.max(1), cfg.audit_enabled)
+        };
+        let silence = Duration::from_secs(silence_s);
+        let now = Instant::now();
+        let targets: Vec<String> = {
+            let ops = shared.active_ops.lock().unwrap();
+            let sessions = shared.sessions.lock().unwrap();
+            ops.iter()
+                .filter(|(id, op)| {
+                    let idle = sessions
+                        .get(*id)
+                        .map(|s| now.duration_since(s.last_seen))
+                        .unwrap_or_else(|| now.duration_since(op.started));
+                    idle >= silence
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for id in targets {
+            let detail = crate::input::release_all_physical();
+            if audit_on {
+                if let Ok(cfg) = shared.config.read() {
+                    crate::audit::log_full(
+                        &shared.audit_path,
+                        "failsafe_release",
+                        cfg.profile.as_str(),
+                        "failsafe",
+                        &serde_json::json!({"session": id, "detail": detail}),
+                        None,
+                        false,
+                    );
+                }
+            }
+            shared.untrack_op(&id);
+        }
+        if let Ok(mut m) = shared.sessions.lock() {
+            m.retain(|_, s| now.duration_since(s.last_seen) < SESSION_PRUNE_AGE);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_touch_and_prune() {
+        let sh = Shared::new(
+            crate::config::Config::default(),
+            std::path::PathBuf::from("audit.jsonl"),
+        );
+        let t0 = Instant::now();
+        let k = sh.touch_session_at(Some("s1".into()), "c@1".into(), None, t0);
+        assert_eq!(k, "s1");
+        assert_eq!(sh.session_label("s1").as_deref(), Some("c@1"));
+        let ka = sh.touch_session_at(None, "d@2".into(), None, t0);
+        assert!(ka.starts_with("anon-"));
+        let t1 = t0 + Duration::from_secs(601);
+        sh.touch_session_at(Some("s2".into()), "e@3".into(), None, t1);
+        assert!(sh.session_label("s1").is_none());
+        assert_eq!(sh.session_label("s2").as_deref(), Some("e@3"));
+    }
+
+    #[test]
+    fn op_guard_tracks_and_clears() {
+        let sh = Shared::new(
+            crate::config::Config::default(),
+            std::path::PathBuf::from("audit.jsonl"),
+        );
+        {
+            let _g = sh.guard_op("s1", "drag");
+            assert!(sh.active_ops.lock().unwrap().contains_key("s1"));
+        }
+        assert!(!sh.active_ops.lock().unwrap().contains_key("s1"));
+    }
+
+    #[test]
+    fn control_lock_arbitration() {
+        let sh = Shared::new(
+            crate::config::Config::default(),
+            std::path::PathBuf::from("audit.jsonl"),
+        );
+        let t0 = Instant::now();
+        let exp = Duration::from_secs(120);
+        assert!(sh.control_acquire_at("a", "A@1", exp, t0).is_ok());
+        let err = sh.control_acquire_at("b", "B@1", exp, t0).unwrap_err();
+        assert_eq!(err, ("a".to_string(), "A@1".to_string()));
+        assert!(!sh.control_release("b"));
+        assert!(sh.control_release("a"));
+        assert!(sh.control_acquire_at("b", "B@1", exp, t0).is_ok());
+        // After idle expiry the lock can be taken by another.
+        let t1 = t0 + Duration::from_secs(121);
+        assert!(sh.control_acquire_at("a", "A@1", exp, t1).is_ok());
+    }
+}
 
 /// Start/stop control for the HTTP server, flipped from the tray
 /// menu and executed by the supervisor task in main.
 pub struct ServerControl {
     pub desired: AtomicBool,
     pub running: AtomicBool,
+    /// Operator override (A3): while true, input dispatch refuses.
+    pub suspended: AtomicBool,
 }
 
 impl Default for ServerControl {
@@ -145,8 +260,21 @@ impl Default for ServerControl {
         Self {
             desired: AtomicBool::new(true),
             running: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
         }
     }
+}
+
+/// One connected MCP client session, recorded on every tool
+/// call from the transport session id and the client_info
+/// label. The Peer clone lets background watchers push
+/// notifications to this client (C4).
+#[derive(Clone)]
+pub struct SessionInfo {
+    pub id: String,
+    pub label: String,
+    pub last_seen: Instant,
+    pub peer: Option<Peer<RoleServer>>,
 }
 
 pub struct Shared {
@@ -159,13 +287,112 @@ pub struct Shared {
     pub control: ServerControl,
     /// The address the server is currently bound to, for status.
     pub listen: RwLock<Option<String>>,
+    /// Layout signature of the last capture/report (B4).
+    pub last_layout_sig: Mutex<Option<String>>,
+    /// Most recent tool call (name + time) for the A3 tray display.
+    pub last_action: Mutex<Option<(String, Instant)>>,
+    /// Monotonic sequence for audit frame file names (A4).
+    pub audit_seq: AtomicU64,
     /// Persistent named shell sessions (fork spec section 4).
     pub shells: crate::exec::ShellMap,
+    /// Connected client sessions by transport session id.
+    pub sessions: Mutex<std::collections::HashMap<String, SessionInfo>>,
+    /// In-flight input operations by session (C1 failsafe).
+    pub active_ops: Mutex<std::collections::HashMap<String, ActiveOp>>,
+    /// Session holding the input lock, if any (C2).
+    pub control_lock: Mutex<Option<ControlHolder>>,
+    /// File-backed capture cache (C10).
+    pub captures: crate::captures::CaptureCache,
+    /// Most recent marked capture per session (C3).
+    pub last_marks: Mutex<std::collections::HashMap<String, MarksState>>,
+    /// Event subscriptions by session (C4).
+    pub subscriptions:
+        Mutex<std::collections::HashMap<String, crate::events::SubscriptionSet>>,
+    /// Last UI snapshot per session for diffing (C5).
+    pub snapshots:
+        Mutex<std::collections::HashMap<String, SnapshotState>>,
+    /// Tokio runtime handle for pushing notifications (C4).
+    pub tokio_handle: Mutex<Option<tokio::runtime::Handle>>,
+    /// In-flight chunked transfers (C8).
+    pub transfers: crate::transfers::TransferRegistry,
+    /// Scoped client token store (C7).
+    pub tokens: crate::tokens::TokenStore,
+    /// Fallback session counter when no transport id is visible.
+    pub anon_seq: AtomicU64,
+}
+
+/// One flattened snapshot node kept for diffing (C5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapNode {
+    pub ref_id: String,
+    pub name: String,
+    pub control_type: String,
+    pub automation_id: String,
+    pub rect: [i32; 4],
+    pub enabled: bool,
+    pub offscreen: bool,
+}
+
+/// A session's last UI snapshot for diffing (C5).
+#[derive(Clone, Debug)]
+pub struct SnapshotState {
+    pub base_id: String,
+    pub nodes: std::collections::HashMap<String, SnapNode>,
+}
+
+/// One numbered mark from a set-of-marks capture (C3).
+#[derive(Clone, Debug)]
+pub struct MarkEntry {
+    pub mark: usize,
+    pub ref_id: String,
+    pub name: String,
+    pub role: String,
+    pub rect: [i32; 4],
+}
+
+/// A session's most recent marked capture (C3).
+#[derive(Clone, Debug)]
+pub struct MarksState {
+    pub capture_id: String,
+    pub marks: Vec<MarkEntry>,
+}
+
+/// An input operation currently in flight for a session (C1).
+#[derive(Clone, Debug)]
+pub struct ActiveOp {
+    pub tool: String,
+    pub started: Instant,
+}
+
+/// Drop guard clearing a session's in-flight op record (C1).
+pub struct OpGuard<'a> {
+    shared: &'a Shared,
+    session: String,
+}
+
+impl Drop for OpGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.untrack_op(&self.session);
+    }
+}
+
+/// The session currently holding the input lock (C2).
+#[derive(Clone, Debug)]
+pub struct ControlHolder {
+    pub session: String,
+    pub label: String,
+    pub since: Instant,
+    pub last_input: Instant,
 }
 
 impl Shared {
     pub fn new(config: Config, audit_path: PathBuf) -> Self {
-        Self {
+        crate::capture::set_backend_pref(
+            crate::capture::BackendPref::parse(&config.capture_backend)
+                .unwrap_or(crate::capture::BackendPref::Auto),
+        );
+        let ttl_s = config.captures_ttl_s.max(1);
+        let sh = Self {
             scale: Mutex::new(ScaleState::default()),
             op: Mutex::new(OpState::default()),
             preview: Mutex::new(PreviewState::default()),
@@ -174,8 +401,28 @@ impl Shared {
             audit_path,
             control: ServerControl::default(),
             listen: RwLock::new(None),
+            last_layout_sig: Mutex::new(None),
+            last_action: Mutex::new(None),
+            audit_seq: AtomicU64::new(0),
             shells: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            sessions: Mutex::new(Default::default()),
+            active_ops: Mutex::new(Default::default()),
+            control_lock: Mutex::new(None),
+            captures: crate::captures::CaptureCache::new(crate::captures::cache_dir()),
+            last_marks: Mutex::new(Default::default()),
+            subscriptions: Mutex::new(Default::default()),
+            snapshots: Mutex::new(Default::default()),
+            tokio_handle: Mutex::new(None),
+            transfers: crate::transfers::TransferRegistry::new(),
+            tokens: crate::tokens::TokenStore::new(crate::tokens::store_path()),
+            anon_seq: AtomicU64::new(0),
+        };
+        let (kept, deleted) =
+            sh.captures.startup_sweep(std::time::Duration::from_secs(ttl_s));
+        if kept > 0 || deleted > 0 {
+            tracing::info!("capture cache startup sweep: kept {kept}, deleted {deleted} expired");
         }
+        sh
     }
 
     pub fn to_real(&self, x: i64, y: i64) -> (i32, i32) {
@@ -208,6 +455,343 @@ impl Shared {
         }
     }
 
+    /// Compare the current layout with the last capture/report
+    /// signature, store the new one, and report whether it changed
+    /// (supplement B4). The first call sets the baseline.
+    pub fn note_layout(&self, mons: &[crate::monitors::MonitorInfo]) -> bool {
+        crate::monitors::layout_changed(&self.last_layout_sig, mons)
+    }
+
+    /// Record the most recent tool call for the tray tooltip and
+    /// menu (A3). Best-effort: contention drops the note.
+    pub fn note_action(&self, name: &str) {
+        if let Ok(mut last) = self.last_action.try_lock() {
+            *last = Some((name.to_string(), Instant::now()));
+        }
+    }
+
+    /// Register/touch a client session and return its key.
+    /// Sessions idle longer than the prune age are dropped
+    /// lazily here; the C1 watchdog also prunes on a timer.
+    pub fn touch_session(
+        &self,
+        id: Option<String>,
+        label: String,
+        peer: Option<Peer<RoleServer>>,
+    ) -> String {
+        self.touch_session_at(id, label, peer, Instant::now())
+    }
+
+    pub fn touch_session_at(
+        &self,
+        id: Option<String>,
+        label: String,
+        peer: Option<Peer<RoleServer>>,
+        now: Instant,
+    ) -> String {
+        let key = match id {
+            Some(i) if !i.is_empty() => i,
+            _ => format!(
+                "anon-{}",
+                self.anon_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
+        };
+        if let Ok(mut map) = self.sessions.lock() {
+            map.retain(|_, s| now.duration_since(s.last_seen) < SESSION_PRUNE_AGE);
+            let entry = map.entry(key.clone()).or_insert(SessionInfo {
+                id: key.clone(),
+                label: label.clone(),
+                last_seen: now,
+                peer: None,
+            });
+            entry.label = label;
+            entry.last_seen = now;
+            if peer.is_some() {
+                entry.peer = peer;
+            }
+        }
+        if let Ok(mut snaps) = self.snapshots.lock() {
+            if let Ok(sessions) = self.sessions.lock() {
+                snaps.retain(|id, _| sessions.contains_key(id));
+            }
+        }
+        key
+    }
+
+    pub fn session_label(&self, id: &str) -> Option<String> {
+        self.sessions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(id).map(|s| s.label.clone()))
+    }
+
+    /// (id, label, idle seconds) for every live session,
+    /// least idle first.
+    pub fn sessions_snapshot(&self) -> Vec<(String, String, u64)> {
+        let now = Instant::now();
+        let mut out: Vec<(String, String, u64)> = match self.sessions.lock() {
+            Ok(m) => m
+                .values()
+                .filter(|s| now.duration_since(s.last_seen) < SESSION_PRUNE_AGE)
+                .map(|s| (
+                    s.id.clone(),
+                    s.label.clone(),
+                    now.duration_since(s.last_seen).as_secs(),
+                ))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        out.sort_by_key(|(_, _, idle)| *idle);
+        out
+    }
+
+    pub fn session_peer(&self, id: &str) -> Option<Peer<RoleServer>> {
+        self.sessions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(id).and_then(|s| s.peer.clone()))
+    }
+
+    pub fn set_marks(&self, session: &str, state: MarksState) {
+        if let Ok(mut m) = self.last_marks.lock() {
+            m.insert(session.to_string(), state);
+        }
+    }
+
+    pub fn mark_entry(&self, session: &str, mark: usize) -> Option<MarkEntry> {
+        self.last_marks
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session).cloned())
+            .and_then(|s| s.marks.into_iter().find(|e| e.mark == mark))
+    }
+
+    pub fn mark_ref(&self, session: &str, mark: usize) -> Option<String> {
+        self.mark_entry(session, mark).map(|e| e.ref_id)
+    }
+
+    /// Delete-on-acknowledge for a marked capture (C10/C3):
+    /// the file goes away once a mark action lands; the
+    /// in-memory map stays until the next marked capture.
+    pub fn ack_mark_capture(&self, session: &str) {
+        let cap_id = {
+            let mut m = match self.last_marks.lock() {
+                Ok(m) => m,
+                Err(_) => return,
+            };
+            match m.get_mut(session) {
+                Some(s) if !s.capture_id.is_empty() => std::mem::take(&mut s.capture_id),
+                _ => String::new(),
+            }
+        };
+        if !cap_id.is_empty() {
+            self.captures.discard(&cap_id);
+        }
+    }
+
+    /// Merge a subscription into the session's set (C4);
+    /// returns the resulting topics, sorted.
+    pub fn subscribe(
+        &self,
+        session: &str,
+        set: crate::events::SubscriptionSet,
+    ) -> Vec<String> {
+        if let Ok(mut m) = self.subscriptions.lock() {
+            let entry = m.entry(session.to_string()).or_insert(
+                crate::events::SubscriptionSet {
+                    topics: Default::default(),
+                    region: None,
+                    threshold: 0.05,
+                },
+            );
+            entry.topics.extend(set.topics);
+            if set.region.is_some() {
+                entry.region = set.region;
+            }
+            entry.threshold = set.threshold;
+            entry.topics_sorted()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Remove topics (all when None) from a session's
+    /// subscription; returns what remains.
+    pub fn unsubscribe(&self, session: &str, topics: Option<Vec<String>>) -> Vec<String> {
+        if let Ok(mut m) = self.subscriptions.lock() {
+            match topics {
+                None => {
+                    m.remove(session);
+                    Vec::new()
+                }
+                Some(ts) => {
+                    if let Some(s) = m.get_mut(session) {
+                        for t in &ts {
+                            s.topics.remove(t);
+                        }
+                        if s.topics.is_empty() {
+                            m.remove(session);
+                            return Vec::new();
+                        }
+                        return s.topics_sorted();
+                    }
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn drop_subscription(&self, session: &str) {
+        if let Ok(mut m) = self.subscriptions.lock() {
+            m.remove(session);
+        }
+    }
+
+    pub fn subscriptions_snapshot_sets(
+        &self,
+    ) -> Vec<(String, crate::events::SubscriptionSet)> {
+        match self.subscriptions.lock() {
+            Ok(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// (session, label, topics) for the health report.
+    pub fn subscriptions_snapshot(&self) -> Vec<(String, String, Vec<String>)> {
+        self.subscriptions_snapshot_sets()
+            .into_iter()
+            .map(|(id, s)| {
+                let label = self.session_label(&id).unwrap_or_else(|| id.clone());
+                (id, label, s.topics_sorted())
+            })
+            .collect()
+    }
+
+    pub fn get_snapshot(&self, session: &str) -> Option<SnapshotState> {
+        self.snapshots
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session).cloned())
+    }
+
+    pub fn set_snapshot(&self, session: &str, state: SnapshotState) {
+        if let Ok(mut m) = self.snapshots.lock() {
+            m.insert(session.to_string(), state);
+        }
+    }
+
+    pub fn set_tokio_handle(&self, h: tokio::runtime::Handle) {
+        if let Ok(mut g) = self.tokio_handle.lock() {
+            *g = Some(h);
+        }
+    }
+
+    pub fn tokio_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.tokio_handle
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Mark an input operation in flight for a session (C1);
+    /// the returned guard untracks it on drop.
+    pub fn guard_op<'a>(&'a self, session: &str, tool: &str) -> OpGuard<'a> {
+        self.track_op(session, tool);
+        OpGuard {
+            shared: self,
+            session: session.to_string(),
+        }
+    }
+
+    pub fn track_op(&self, session: &str, tool: &str) {
+        if let Ok(mut m) = self.active_ops.lock() {
+            m.insert(
+                session.to_string(),
+                ActiveOp {
+                    tool: tool.to_string(),
+                    started: Instant::now(),
+                },
+            );
+        }
+    }
+
+    pub fn untrack_op(&self, session: &str) {
+        if let Ok(mut m) = self.active_ops.lock() {
+            m.remove(session);
+        }
+    }
+
+    /// Try to acquire/refresh the input lock for a session (C2).
+    /// Ok(()) = caller holds it; Err((holder session, holder
+    /// label)) = another live session holds it. An expired
+    /// holder is replaced silently.
+    pub fn control_acquire(
+        &self,
+        session: &str,
+        label: &str,
+        expiry: Duration,
+    ) -> Result<(), (String, String)> {
+        self.control_acquire_at(session, label, expiry, Instant::now())
+    }
+
+    pub fn control_acquire_at(
+        &self,
+        session: &str,
+        label: &str,
+        expiry: Duration,
+        now: Instant,
+    ) -> Result<(), (String, String)> {
+        let mut lock = self.control_lock.lock().unwrap();
+        match &mut *lock {
+            Some(h) if h.session == session => {
+                h.last_input = now;
+                Ok(())
+            }
+            Some(h) if now.duration_since(h.last_input) <= expiry => {
+                Err((h.session.clone(), h.label.clone()))
+            }
+            _ => {
+                *lock = Some(ControlHolder {
+                    session: session.to_string(),
+                    label: label.to_string(),
+                    since: now,
+                    last_input: now,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Release the input lock if the caller holds it.
+    pub fn control_release(&self, session: &str) -> bool {
+        let mut lock = self.control_lock.lock().unwrap();
+        match &*lock {
+            Some(h) if h.session == session => {
+                *lock = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Current holder as (session, label, idle seconds); None
+    /// when free or expired.
+    pub fn control_holder(&self, expiry: Duration) -> Option<(String, String, u64)> {
+        let now = Instant::now();
+        let lock = self.control_lock.lock().unwrap();
+        match &*lock {
+            Some(h) if now.duration_since(h.last_input) <= expiry => Some((
+                h.session.clone(),
+                h.label.clone(),
+                now.duration_since(h.last_input).as_secs(),
+            )),
+            _ => None,
+        }
+    }
+
     /// Mark activity; auto-begin an operation on any tool call
     /// (unless the user has cancelled — only operation_begin
     /// re-arms — or local arming is required and has not happened).
@@ -215,7 +799,7 @@ impl Shared {
         let require_arm = self.config.read().unwrap().require_local_arm;
         let mut op = self.op.lock().unwrap();
         op.last_call = Some(Instant::now());
-        if !op.cancelled && (!require_arm || op.armed) {
+        if !op.cancelled && !op.ended && (!require_arm || op.armed) {
             op.active = true;
         }
     }
@@ -230,5 +814,47 @@ impl Shared {
         } else {
             None
         }
+    }
+}
+#[cfg(test)]
+mod op_tests {
+    use super::*;
+
+    fn shared() -> Shared {
+        let mut cfg = crate::config::Config::default();
+        cfg.require_local_arm = false;
+        Shared::new(cfg, std::path::PathBuf::from("audit-test.jsonl"))
+    }
+
+    #[test]
+    fn touch_autobegins_until_ended_latch() {
+        let s = shared();
+        s.op_touch();
+        assert!(s.op.lock().unwrap().active);
+        {
+            let mut op = s.op.lock().unwrap();
+            op.active = false;
+            op.ended = true;
+        }
+        s.op_touch();
+        assert!(!s.op.lock().unwrap().active);
+        {
+            let mut op = s.op.lock().unwrap();
+            op.ended = false;
+            op.cancelled = false;
+        }
+        s.op_touch();
+        assert!(s.op.lock().unwrap().active);
+    }
+
+    #[test]
+    fn touch_respects_cancelled_latch() {
+        let s = shared();
+        {
+            let mut op = s.op.lock().unwrap();
+            op.cancelled = true;
+        }
+        s.op_touch();
+        assert!(!s.op.lock().unwrap().active);
     }
 }

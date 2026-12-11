@@ -7,6 +7,7 @@
 //! rejected and the previous configuration stays in force.
 //! See the "Permission profiles" section of the README.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,6 +43,9 @@ pub enum GuiGate {
     Auto,
     /// Always refuse GUI actions.
     On,
+    /// Refuse unless the caller explicitly confirms takeover
+    /// (`confirm_takeover=true`).
+    AlwaysConfirm,
     /// Never refuse for presence reasons.
     Off,
 }
@@ -51,7 +55,27 @@ impl GuiGate {
         match self {
             GuiGate::Auto => "auto",
             GuiGate::On => "on",
+            GuiGate::AlwaysConfirm => "always_confirm",
             GuiGate::Off => "off",
+        }
+    }
+}
+
+/// Operator override scope (A3): what the suspend hotkey blocks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SuspendScope {
+    /// Only GUI input tools refuse while suspended; read-only
+    /// tools (capture, UIA, waits) keep working.
+    Input,
+    /// Every tool except the operation-state tools refuses.
+    AllActions
+}
+
+impl SuspendScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SuspendScope::Input => "input",
+            SuspendScope::AllActions => "all_actions",
         }
     }
 }
@@ -67,6 +91,11 @@ pub struct Config {
     pub block_win_keys: bool,
     pub require_local_arm: bool,
     pub audit_enabled: bool,
+    /// [audit] before/after JPEG frames on action entries (A4);
+    /// default true. Read-only calls never log frames.
+    pub audit_frames: bool,
+    /// [audit] retention cap: newest N frame pairs kept.
+    pub audit_frame_max: usize,
     /// Optional bearer token; when set, the HTTP server requires
     /// `Authorization: Bearer <token>` on every request.
     pub auth_token: Option<String>,
@@ -92,8 +121,46 @@ pub struct Config {
     /// Presence gate mode (`gui_gate`); default `auto`.
     pub gui_gate: GuiGate,
     /// Idle threshold in seconds for `gui_gate = "auto"`;
-    /// default 600.
+    /// default 60.
     pub gate_idle_seconds: u64,
+    /// [operator] global hotkey toggling suspension (A3);
+    /// "" disables the hotkey (the tray menu still works).
+    pub operator_hotkey: String,
+    /// [operator] what suspension blocks; default `input`.
+    pub suspend_scope: SuspendScope,
+    /// [input] default delivery method when neither the call nor
+    /// a per-app profile names one (B2): sendinput|uia|message.
+    pub default_input_method: String,
+    /// [input] per-app preferred method by lowercased process
+    /// name (B2). Explicit per-call method wins over this.
+    pub input_method_profiles: HashMap<String, String>,
+    /// [capture] backend preference (B6): auto|dxgi|gdi.
+    pub capture_backend: String,
+    /// [operator] stuck-input failsafe silence window (C1).
+    pub failsafe_silence_s: u64,
+    /// [operator] control-lock idle expiry (C2), seconds.
+    pub control_idle_s: u64,
+    /// [protected] walled-garden settings (C9).
+    pub protected_tier1_hard_deny: bool,
+    pub protected_quarantine: bool,
+    pub protected_operator_tier0: Vec<PathBuf>,
+    pub protected_operator_tier1: Vec<PathBuf>,
+    pub protected_mass_count: u64,
+    pub protected_mass_bytes: u64,
+    /// [captures] cache TTL and size cap (C10).
+    pub captures_ttl_s: u64,
+    pub captures_max_bytes: u64,
+    /// [transfer] default read chunk and resume window (C8).
+    pub transfer_chunk_bytes: u64,
+    pub transfer_resume_window_s: u64,
+    /// [vision] optional vision escalation (B8). The API key
+    /// is never stored here; it lives in Windows Credential
+    /// Manager (see vision.rs).
+    pub vision_enabled: bool,
+    pub vision_endpoint: String,
+    pub vision_model: String,
+    pub vision_region_only: bool,
+    pub vision_triggers: Vec<String>,
     /// Human-readable note about the config source, for status.
     pub source_note: String,
 }
@@ -107,6 +174,8 @@ impl Default for Config {
             block_win_keys: true,
             require_local_arm: false,
             audit_enabled: true,
+            audit_frames: true,
+            audit_frame_max: 400,
             auth_token: None,
             server_host: None,
             server_port: None,
@@ -121,7 +190,29 @@ impl Default for Config {
             overlay_sub: String::new(),
             file_roots: Vec::new(),
             gui_gate: GuiGate::Auto,
-            gate_idle_seconds: 600,
+            gate_idle_seconds: 60,
+            operator_hotkey: "ctrl+alt+f8".to_string(),
+            suspend_scope: SuspendScope::Input,
+            default_input_method: "sendinput".to_string(),
+            input_method_profiles: HashMap::new(),
+            capture_backend: "auto".to_string(),
+            failsafe_silence_s: 10,
+            control_idle_s: 120,
+            protected_tier1_hard_deny: false,
+            protected_quarantine: false,
+            protected_operator_tier0: Vec::new(),
+            protected_operator_tier1: Vec::new(),
+            protected_mass_count: 1000,
+            protected_mass_bytes: 1_073_741_824,
+            captures_ttl_s: 900,
+            captures_max_bytes: 536_870_912,
+            transfer_chunk_bytes: 4 * 1024 * 1024,
+            transfer_resume_window_s: 3600,
+            vision_enabled: false,
+            vision_endpoint: String::new(),
+            vision_model: String::new(),
+            vision_region_only: true,
+            vision_triggers: vec!["find_miss".to_string()],
             source_note: "no config file; running in observe".to_string(),
         }
     }
@@ -163,6 +254,13 @@ struct RawConfig {
     overlay: Option<RawOverlay>,
     preview: Option<RawPreview>,
     files: Option<RawFiles>,
+    operator: Option<RawOperator>,
+    input: Option<RawInput>,
+    capture: Option<RawCapture>,
+    protected: Option<RawProtected>,
+    captures: Option<RawCaptures>,
+    transfer: Option<RawTransfers>,
+    vision: Option<RawVision>,
 }
 
 #[derive(Deserialize, Default)]
@@ -204,6 +302,58 @@ struct RawConsent {
 #[derive(Deserialize, Default)]
 struct RawAudit {
     enabled: Option<bool>,
+    frames_enabled: Option<bool>,
+    frame_max_count: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawOperator {
+    hotkey: Option<String>,
+    suspend_scope: Option<String>,
+    failsafe_silence_seconds: Option<u64>,
+    control_idle_expiry_seconds: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawInput {
+    default_method: Option<String>,
+    methods: Option<HashMap<String, String>>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawCapture {
+    backend: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawProtected {
+    tier1_hard_deny: Option<bool>,
+    quarantine: Option<bool>,
+    operator_tier0: Option<Vec<String>>,
+    operator_tier1: Option<Vec<String>>,
+    mass_count: Option<u64>,
+    mass_bytes: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawCaptures {
+    ttl_seconds: Option<u64>,
+    max_bytes: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawTransfers {
+    chunk_bytes: Option<u64>,
+    resume_window_seconds: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawVision {
+    enabled: Option<bool>,
+    endpoint: Option<String>,
+    model: Option<String>,
+    region_only: Option<bool>,
+    triggers: Option<Vec<String>>,
 }
 
 /// The winmuse data directory: %LOCALAPPDATA%\winmuse.
@@ -289,6 +439,12 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
         if let Some(b) = a.enabled {
             cfg.audit_enabled = b;
         }
+        if let Some(b) = a.frames_enabled {
+            cfg.audit_frames = b;
+        }
+        if let Some(n) = a.frame_max_count {
+            cfg.audit_frame_max = n;
+        }
     }
     if let Some(t) = raw.auth_token {
         let t = t.trim().to_string();
@@ -339,6 +495,7 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
         None => {}
         Some("auto") => cfg.gui_gate = GuiGate::Auto,
         Some("on") => cfg.gui_gate = GuiGate::On,
+        Some("always_confirm") => cfg.gui_gate = GuiGate::AlwaysConfirm,
         Some("off") => cfg.gui_gate = GuiGate::Off,
         Some(other) => {
             return Err(format!(
@@ -349,6 +506,138 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
     }
     if let Some(n) = raw.gui_gate_idle_seconds {
         cfg.gate_idle_seconds = n;
+    }
+    if let Some(op) = raw.operator {
+        if let Some(h) = op.hotkey {
+            cfg.operator_hotkey = h.trim().to_string();
+        }
+        if let Some(n) = op.failsafe_silence_seconds {
+            cfg.failsafe_silence_s = n;
+        }
+        if let Some(n) = op.control_idle_expiry_seconds {
+            cfg.control_idle_s = n;
+        }
+        match op.suspend_scope.as_deref() {
+            None => {}
+            Some("input") => cfg.suspend_scope = SuspendScope::Input,
+            Some("all_actions") => cfg.suspend_scope = SuspendScope::AllActions,
+            Some(other) => {
+                return Err(format!(
+                    "unknown suspend_scope '{other}' in {} (expected input|all_actions)",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if let Some(inp) = raw.input {
+        if let Some(m) = inp.default_method {
+            let m = m.trim().to_lowercase();
+            match m.as_str() {
+                "sendinput" | "uia" | "message" => cfg.default_input_method = m,
+                other => {
+                    return Err(format!(
+                        "unknown input default_method '{other}' in {} (expected sendinput|uia|message)",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        if let Some(map) = inp.methods {
+            for (proc, m) in map {
+                let m = m.trim().to_lowercase();
+                match m.as_str() {
+                    "sendinput" | "uia" | "message" => {
+                        cfg.input_method_profiles
+                            .insert(proc.trim().to_lowercase(), m);
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown input method '{other}' for '{proc}' in {} (expected sendinput|uia|message)",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(cap) = raw.capture {
+        if let Some(b) = cap.backend {
+            let b = b.trim().to_lowercase();
+            match crate::capture::BackendPref::parse(&b) {
+                Some(_) => cfg.capture_backend = b,
+                None => {
+                    return Err(format!(
+                        "unknown capture backend '{b}' in {} (expected auto|dxgi|gdi)",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(p) = raw.protected {
+        if let Some(b) = p.tier1_hard_deny {
+            cfg.protected_tier1_hard_deny = b;
+        }
+        if let Some(b) = p.quarantine {
+            cfg.protected_quarantine = b;
+        }
+        if let Some(list) = p.operator_tier0 {
+            cfg.protected_operator_tier0 = list
+                .into_iter()
+                .map(|s| PathBuf::from(s.trim()))
+                .filter(|s| !s.as_os_str().is_empty())
+                .collect();
+        }
+        if let Some(list) = p.operator_tier1 {
+            cfg.protected_operator_tier1 = list
+                .into_iter()
+                .map(|s| PathBuf::from(s.trim()))
+                .filter(|s| !s.as_os_str().is_empty())
+                .collect();
+        }
+        if let Some(n) = p.mass_count {
+            cfg.protected_mass_count = n;
+        }
+        if let Some(n) = p.mass_bytes {
+            cfg.protected_mass_bytes = n;
+        }
+    }
+    if let Some(c) = raw.captures {
+        if let Some(n) = c.ttl_seconds {
+            cfg.captures_ttl_s = n;
+        }
+        if let Some(n) = c.max_bytes {
+            cfg.captures_max_bytes = n;
+        }
+    }
+    if let Some(t) = raw.transfer {
+        if let Some(n) = t.chunk_bytes {
+            cfg.transfer_chunk_bytes = n.clamp(64 * 1024, 16 * 1024 * 1024);
+        }
+        if let Some(n) = t.resume_window_seconds {
+            cfg.transfer_resume_window_s = n;
+        }
+    }
+    if let Some(v) = raw.vision {
+        if let Some(b) = v.enabled {
+            cfg.vision_enabled = b;
+        }
+        if let Some(s) = v.endpoint {
+            cfg.vision_endpoint = s;
+        }
+        if let Some(s) = v.model {
+            cfg.vision_model = s;
+        }
+        if let Some(b) = v.region_only {
+            cfg.vision_region_only = b;
+        }
+        if let Some(list) = v.triggers {
+            cfg.vision_triggers = list
+                .into_iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
     }
     Ok(cfg)
 }
@@ -400,6 +689,8 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     out.push_str(&format!("block_win_keys = {}\n", cfg.block_win_keys));
     out.push_str(&format!("\n[consent]\nrequire_local_arm = {}\n", cfg.require_local_arm));
     out.push_str(&format!("\n[audit]\nenabled = {}\n", cfg.audit_enabled));
+    out.push_str(&format!("frames_enabled = {}\n", cfg.audit_frames));
+    out.push_str(&format!("frame_max_count = {}\n", cfg.audit_frame_max));
     if cfg.server_host.is_some() || cfg.server_port.is_some() || cfg.loopback_only {
         out.push_str("\n[server]\n");
         if let Some(h) = &cfg.server_host {
@@ -425,6 +716,83 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     }
     out.push_str("\n[preview]\n");
     out.push_str(&format!("enabled = {}\n", cfg.preview_enabled));
+    out.push_str("\n[operator]\n");
+    out.push_str(&format!("hotkey = \"{}\"\n", esc(&cfg.operator_hotkey)));
+    out.push_str(&format!("suspend_scope = \"{}\"\n", cfg.suspend_scope.as_str()));
+    out.push_str(&format!(
+        "failsafe_silence_seconds = {}\n",
+        cfg.failsafe_silence_s
+    ));
+    out.push_str(&format!(
+        "control_idle_expiry_seconds = {}\n",
+        cfg.control_idle_s
+    ));
+    out.push_str("\n[input]\n");
+    out.push_str(&format!("default_method = \"{}\"\n", esc(&cfg.default_input_method)));
+    if !cfg.input_method_profiles.is_empty() {
+        let mut pairs: Vec<(String, String)> = cfg
+            .input_method_profiles
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        pairs.sort();
+        let inner = pairs
+            .iter()
+            .map(|(k, v)| format!("\"{}\" = \"{}\"", esc(k), esc(v)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("methods = {{ {inner} }}\n"));
+    }
+    out.push_str("\n[capture]\n");
+    out.push_str(&format!("backend = \"{}\"\n", esc(&cfg.capture_backend)));
+    out.push_str("\n[captures]\n");
+    out.push_str(&format!("ttl_seconds = {}\n", cfg.captures_ttl_s));
+    out.push_str(&format!("max_bytes = {}\n", cfg.captures_max_bytes));
+    out.push_str("\n[transfer]\n");
+    out.push_str(&format!("chunk_bytes = {}\n", cfg.transfer_chunk_bytes));
+    out.push_str(&format!("resume_window_seconds = {}\n", cfg.transfer_resume_window_s));
+    out.push_str("\n[vision]\n");
+    out.push_str(&format!("enabled = {}\n", cfg.vision_enabled));
+    out.push_str(&format!("endpoint = \"{}\"\n", esc(&cfg.vision_endpoint)));
+    out.push_str(&format!("model = \"{}\"\n", esc(&cfg.vision_model)));
+    out.push_str(&format!("region_only = {}\n", cfg.vision_region_only));
+    out.push_str(&format!(
+        "triggers = [{}]\n",
+        cfg.vision_triggers
+            .iter()
+            .map(|t| format!("\"{}\"", esc(t)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    out.push_str("\n[protected]\n");
+    out.push_str(&format!("tier1_hard_deny = {}\n", cfg.protected_tier1_hard_deny));
+    out.push_str(&format!("quarantine = {}\n", cfg.protected_quarantine));
+    out.push_str(&format!("mass_count = {}\n", cfg.protected_mass_count));
+    out.push_str(&format!("mass_bytes = {}\n", cfg.protected_mass_bytes));
+    if !cfg.protected_operator_tier0.is_empty() {
+        out.push_str("operator_tier0 = [");
+        out.push_str(
+            &cfg
+                .protected_operator_tier0
+                .iter()
+                .map(|p| format!("\"{}\"", esc(&p.to_string_lossy())))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        out.push_str("]\n");
+    }
+    if !cfg.protected_operator_tier1.is_empty() {
+        out.push_str("operator_tier1 = [");
+        out.push_str(
+            &cfg
+                .protected_operator_tier1
+                .iter()
+                .map(|p| format!("\"{}\"", esc(&p.to_string_lossy())))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        out.push_str("]\n");
+    }
     if !cfg.file_roots.is_empty() {
         out.push_str("\n[files]\nroots = [");
         out.push_str(
@@ -482,7 +850,10 @@ pub fn spawn_watcher(shared: Arc<Shared>, path: PathBuf) {
                             cfg.profile.as_str(),
                             cfg.source_note
                         );
+                        let pref = crate::capture::BackendPref::parse(&cfg.capture_backend)
+                            .unwrap_or(crate::capture::BackendPref::Auto);
                         *shared.config.write().unwrap() = cfg;
+                        crate::capture::set_backend_pref(pref);
                         last = now;
                         attempts = 0;
                     }

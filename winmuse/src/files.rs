@@ -47,7 +47,7 @@ pub fn jail_roots(cfg: &Config) -> Vec<PathBuf> {
 /// Lexical normalization of an absolute path (resolves `.`/`..`
 /// without touching the filesystem), so symlink-free parent
 /// resolution can still be jail-checked.
-fn normalize_lexical(p: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in p.components() {
         match comp {
@@ -133,13 +133,42 @@ pub struct ReadResult {
     pub eof: bool,
 }
 
+/// Streaming SHA-256 of a whole file (C8 completion proof).
+pub fn file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 1024 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
 pub fn read_file(cfg: &Config, raw: &str, offset: u64, length: Option<u64>) -> Result<ReadResult, String> {
     let path = resolve(cfg, raw, false)?;
     let meta = std::fs::metadata(&path).map_err(|e| format!("read_file {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("read_file: '{}' is not a file", path.display()));
     }
-    let len = length.unwrap_or(DEFAULT_READ_CHUNK).min(MAX_CHUNK);
+    let default_len = if cfg.transfer_chunk_bytes > 0 {
+        cfg.transfer_chunk_bytes
+    } else {
+        DEFAULT_READ_CHUNK
+    };
+    let len = length.unwrap_or(default_len).min(MAX_CHUNK);
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
     f.seek(SeekFrom::Start(offset)).map_err(|e| format!("seek: {e}"))?;
@@ -163,17 +192,34 @@ pub fn read_file(cfg: &Config, raw: &str, offset: u64, length: Option<u64>) -> R
     })
 }
 
-pub fn write_file(cfg: &Config, raw: &str, data_b64: &str, offset: u64) -> Result<(PathBuf, usize, u64), String> {
+pub fn write_file(
+    cfg: &Config,
+    raw: &str,
+    data_b64: &str,
+    offset: u64,
+    override_protected: bool,
+ ) -> Result<(PathBuf, usize, u64, String, String), String> {
     let path = resolve(cfg, raw, true)?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_b64)
+        .map_err(|e| format!("write_file: invalid base64 data: {e}"))?;
+    let chunk_sha256 = crate::tokens::hash_bytes(&bytes);
+    // Protected-paths wall (C9): checked before anything is
+    // created or written; reads are never walled.
+    let canon = crate::protected::canonicalize_for_wall(&path);
+    let detail = crate::protected::check_write_with_mass(
+        cfg,
+        &canon,
+        1,
+        bytes.len() as u64,
+        override_protected,
+    )?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
         // Re-check after creation (canonical parent may differ).
         let rechecked = resolve(cfg, &path.to_string_lossy(), true)?;
         let _ = rechecked;
     }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data_b64)
-        .map_err(|e| format!("write_file: invalid base64 data: {e}"))?;
     use std::io::{Seek, SeekFrom, Write};
     let mut f = std::fs::OpenOptions::new()
         .create(true)
@@ -184,7 +230,7 @@ pub fn write_file(cfg: &Config, raw: &str, data_b64: &str, offset: u64) -> Resul
     f.write_all(&bytes).map_err(|e| format!("write: {e}"))?;
     f.flush().map_err(|e| format!("flush: {e}"))?;
     let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    Ok((path, bytes.len(), total))
+    Ok((path, bytes.len(), total, detail, chunk_sha256))
 }
 
 pub fn list_dir(cfg: &Config, raw: Option<&str>) -> Result<(PathBuf, Vec<(String, bool, u64)>), String> {
@@ -205,4 +251,191 @@ pub fn list_dir(cfg: &Config, raw: Option<&str>) -> Result<(PathBuf, Vec<(String
     }
     entries.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
     Ok((path, entries))
+}
+
+pub struct DeleteOutcome {
+    pub path: PathBuf,
+    pub files_removed: u64,
+    pub quarantined_to: Option<PathBuf>,
+    pub detail: String,
+}
+
+fn walk_count(root: &Path) -> (u64, u64) {
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                if is_dir {
+                    stack.push(p);
+                } else {
+                    count += 1;
+                    bytes += ent.metadata().map(|m| m.len()).unwrap_or(0);
+                }
+            }
+        }
+    }
+    (count, bytes)
+}
+
+fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(src).map_err(|e| format!("stat {}: {e}", src.display()))?;
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)
+            .map_err(|e| format!("create dir {}: {e}", dst.display()))?;
+        let rd = std::fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+        for ent in rd.flatten() {
+            copy_recursive(&ent.path(), &dst.join(ent.file_name()))?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+        }
+        std::fs::copy(src, dst).map_err(|e| format!("copy {}: {e}", src.display()))?;
+        Ok(())
+    }
+}
+
+fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    copy_recursive(src, dst)?;
+    let meta = std::fs::metadata(src).map_err(|e| format!("stat {}: {e}", src.display()))?;
+    if meta.is_dir() {
+        std::fs::remove_dir_all(src).map_err(|e| format!("remove: {e}"))
+    } else {
+        std::fs::remove_file(src).map_err(|e| format!("remove: {e}"))
+    }
+}
+
+/// Delete a file or directory inside the jail (C9): walled
+/// like writes, mass-counted before recursive deletes, and
+/// quarantined instead of deleted for Tier 1 targets when
+/// quarantine mode is on.
+pub fn delete_file(
+    cfg: &Config,
+    raw: &str,
+    recursive: bool,
+    override_protected: bool,
+ ) -> Result<DeleteOutcome, String> {
+    let path = resolve(cfg, raw, false)?;
+    let canon = crate::protected::canonicalize_for_wall(&path);
+    let meta =
+        std::fs::metadata(&canon).map_err(|e| format!("delete_file {}: {e}", path.display()))?;
+    let (count, bytes) = if meta.is_dir() {
+        walk_count(&canon)
+    } else {
+        (1, meta.len())
+    };
+    if meta.is_dir() && !recursive {
+        let empty = std::fs::read_dir(&canon)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false);
+        if !empty {
+            return Err(format!(
+                "delete_file: '{}' is a non-empty directory (pass recursive=true)",
+                path.display()
+            ));
+        }
+    }
+    let detail = crate::protected::check_write_with_mass(
+        cfg,
+        &canon,
+        count,
+        bytes,
+        override_protected,
+    )?;
+    if cfg.protected_quarantine && !detail.is_empty() {
+        let qdir = crate::config::data_dir().join("quarantine");
+        std::fs::create_dir_all(&qdir)
+            .map_err(|e| format!("create quarantine dir: {e}"))?;
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let base = canon
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "item".to_string());
+        let safe: String = base
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let dest = qdir.join(format!("{secs}-{safe}"));
+        move_path(&canon, &dest)?;
+        return Ok(DeleteOutcome {
+            path,
+            files_removed: count,
+            quarantined_to: Some(dest),
+            detail,
+        });
+    }
+    if meta.is_dir() {
+        if recursive {
+            std::fs::remove_dir_all(&canon)
+        } else {
+            std::fs::remove_dir(&canon)
+        }
+        .map_err(|e| format!("delete dir {}: {e}", path.display()))?;
+    } else {
+        std::fs::remove_file(&canon)
+            .map_err(|e| format!("delete file {}: {e}", path.display()))?;
+    }
+    Ok(DeleteOutcome {
+        path,
+        files_removed: count,
+        quarantined_to: None,
+        detail,
+    })
+}
+
+/// Restore a quarantined item to a jailed destination (C9).
+pub fn restore_quarantined(
+    cfg: &Config,
+    quarantine_raw: &str,
+    dest_raw: &str,
+    override_protected: bool,
+ ) -> Result<PathBuf, String> {
+    let qroot = crate::config::data_dir().join("quarantine");
+    let src = resolve(cfg, quarantine_raw, false)?;
+    let src_canon = crate::protected::canonicalize_for_wall(&src);
+    let q_canon = crate::protected::canonicalize_for_wall(&qroot);
+    let src_norm = src_canon.to_string_lossy().to_lowercase();
+    let q_norm = q_canon.to_string_lossy().to_lowercase();
+    if !(src_norm == q_norm || src_norm.starts_with(&format!("{q_norm}\\"))) {
+        return Err(format!(
+            "REFUSED: quarantine_path must be inside the quarantine holding folder: {}",
+            src.display()
+        ));
+    }
+    let dest = resolve(cfg, dest_raw, true)?;
+    let dest_canon = crate::protected::canonicalize_for_wall(&dest);
+    let (_, bytes) = {
+        let m = std::fs::metadata(&src_canon)
+            .map_err(|e| format!("stat quarantine item: {e}"))?;
+        if m.is_dir() {
+            walk_count(&src_canon)
+        } else {
+            (1, m.len())
+        }
+    };
+    let _detail = crate::protected::check_write_with_mass(
+        cfg,
+        &dest_canon,
+        1,
+        bytes,
+        override_protected,
+    )?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    }
+    move_path(&src_canon, &dest)?;
+    Ok(dest)
 }

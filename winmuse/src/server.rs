@@ -25,6 +25,394 @@ pub struct CuServer {
     shared: Arc<Shared>,
 }
 
+fn foreground_json(p: &crate::presence::Presence) -> Value {
+    json!({
+        "hwnd": p.foreground_hwnd,
+        "title": p.foreground_title,
+        "process": p.foreground_process,
+    })
+}
+
+fn window_json(hwnd: isize) -> Value {
+    json!({
+        "hwnd": hwnd,
+        "title": win::window_title_of_hwnd(hwnd),
+        "process": win::process_name_of_hwnd_value(hwnd),
+    })
+}
+
+/// Resolve the delivery method for an input call (B2): explicit
+/// per-call `method` wins, then the per-app profile preference
+/// for the target process, then the configured default. The bool
+/// reports whether the choice was explicit (explicit failures
+/// error out; profile/default failures may fall back).
+fn resolve_method(
+    explicit: Option<&str>,
+    target_process: Option<&str>,
+    cfg: &crate::config::Config,
+ ) -> Result<(&'static str, bool), String> {
+    fn norm(m: &str) -> Option<&'static str> {
+        match m.trim().to_lowercase().as_str() {
+            "sendinput" => Some("sendinput"),
+            "uia" => Some("uia"),
+            "message" => Some("message"),
+            _ => None,
+        }
+    }
+    if let Some(m) = explicit {
+        return match norm(m) {
+            Some(n) => Ok((n, true)),
+            None => Err(format!(
+                "unknown method '{m}' (expected sendinput|uia|message)"
+            )),
+        };
+    }
+    if let Some(p) = target_process {
+        if let Some(m) = cfg.input_method_profiles.get(&p.to_lowercase()) {
+            if let Some(n) = norm(m) {
+                return Ok((n, false));
+            }
+        }
+    }
+    Ok((norm(&cfg.default_input_method).unwrap_or("sendinput"), false))
+}
+
+/// Overall health status (B6): degraded when capture or UIA is.
+/// One executed batch step outcome (C6).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepOutcome {
+    pub tool: String,
+    pub status: &'static str,
+    pub detail: String,
+}
+
+/// Tools allowed inside an input_batch (C6): input delivery,
+/// waits, and the synthetic `delay` step.
+pub fn batch_tool_allowed(tool: &str) -> bool {
+    matches!(
+        tool,
+        "mouse_move"
+            | "click"
+            | "drag"
+            | "scroll"
+            | "key_press"
+            | "type_text"
+            | "paste_text"
+            | "wait_for_window"
+            | "wait_for_text"
+            | "wait_for_change"
+            | "wait_for_process"
+            | "delay"
+    )
+}
+
+/// Run batch steps in order, stopping at the first failure
+/// (C6). Steps after a failure are reported `not_run` and
+/// are never executed.
+pub fn execute_steps<F>(
+    steps: &[(String, Option<Map<String, Value>>)],
+    cancel: &dyn Fn() -> bool,
+    mut exec: F,
+) -> Vec<StepOutcome>
+where
+    F: FnMut(&str, Option<&Map<String, Value>>) -> Result<String, String>,
+{
+    let mut out = Vec::with_capacity(steps.len());
+    let mut stopped = false;
+    for (tool, sargs) in steps {
+        if stopped {
+            out.push(StepOutcome {
+                tool: tool.clone(),
+                status: "not_run",
+                detail: String::new(),
+            });
+            continue;
+        }
+        if cancel() {
+            out.push(StepOutcome {
+                tool: tool.clone(),
+                status: "failed",
+                detail: "cancelled".to_string(),
+            });
+            stopped = true;
+            continue;
+        }
+        match exec(tool, sargs.as_ref()) {
+            Ok(detail) => out.push(StepOutcome {
+                tool: tool.clone(),
+                status: "ok",
+                detail,
+            }),
+            Err(detail) => {
+                out.push(StepOutcome {
+                    tool: tool.clone(),
+                    status: "failed",
+                    detail,
+                });
+                stopped = true;
+            }
+        }
+    }
+    out
+}
+
+/// Flatten a list_elements JSON tree into keyed nodes (C5).
+/// Key = control_type|automation_id (or |name when no id),
+/// with a #n suffix for duplicates within one snapshot.
+pub fn flatten_snapshot(
+    root: &Value,
+) -> std::collections::HashMap<String, crate::state::SnapNode> {
+    fn gs(v: &Value, k: &str) -> String {
+        v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+    }
+    fn gb(v: &Value, k: &str) -> bool {
+        v.get(k).and_then(|x| x.as_bool()).unwrap_or(false)
+    }
+    fn walk(
+        v: &Value,
+        out: &mut std::collections::HashMap<String, crate::state::SnapNode>,
+        seen: &mut std::collections::HashMap<String, usize>,
+    ) {
+        if let Some(arr) = v.get("rect").and_then(|r| r.as_array()) {
+            if arr.len() == 4 {
+                let ct = gs(v, "control_type");
+                let aid = gs(v, "automation_id");
+                let name = gs(v, "name");
+                let base = if !aid.is_empty() {
+                    format!("{ct}|{aid}")
+                } else {
+                    format!("{ct}|{name}")
+                };
+                let n = seen.entry(base.clone()).or_insert(0);
+                *n += 1;
+                let key = if *n > 1 { format!("{base}#{n}") } else { base };
+                let gi = |i: usize| arr[i].as_i64().unwrap_or(0) as i32;
+                out.insert(
+                    key,
+                    crate::state::SnapNode {
+                        ref_id: gs(v, "ref"),
+                        name,
+                        control_type: ct,
+                        automation_id: aid,
+                        rect: [gi(0), gi(1), gi(2), gi(3)],
+                        enabled: gb(v, "enabled"),
+                        offscreen: gb(v, "offscreen"),
+                    },
+                );
+            }
+        }
+        if let Some(children) = v.get("children").and_then(|c| c.as_array()) {
+            for c in children {
+                walk(c, out, seen);
+            }
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    let mut seen = std::collections::HashMap::new();
+    walk(root.get("tree").unwrap_or(root), &mut out, &mut seen);
+    out
+}
+
+/// Stable snapshot id from its sorted keys (C5).
+pub fn snapshot_base_id(
+    nodes: &std::collections::HashMap<String, crate::state::SnapNode>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut keys: Vec<&String> = nodes.keys().collect();
+    keys.sort();
+    let joined = keys
+        .iter()
+        .map(|k| k.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let digest = Sha256::digest(joined.as_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Diff two flattened snapshots (C5): (added, removed,
+/// changed-with-changes-object), each sorted by name, rect.
+pub fn diff_snapshots(
+    prev: &std::collections::HashMap<String, crate::state::SnapNode>,
+    cur: &std::collections::HashMap<String, crate::state::SnapNode>,
+ ) -> (
+    Vec<crate::state::SnapNode>,
+    Vec<crate::state::SnapNode>,
+    Vec<(crate::state::SnapNode, crate::state::SnapNode, Value)>,
+ ) {
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut changed = Vec::new();
+    for (k2, n2) in cur {
+        match prev.get(k2) {
+            None => added.push(n2.clone()),
+            Some(n1) => {
+                let mut changes = Map::new();
+                if n1.name != n2.name {
+                    changes.insert("name".into(), json!([n1.name, n2.name]));
+                }
+                if n1.rect != n2.rect {
+                    changes.insert("rect".into(), json!([n1.rect, n2.rect]));
+                }
+                if n1.enabled != n2.enabled {
+                    changes.insert("enabled".into(), json!([n1.enabled, n2.enabled]));
+                }
+                if n1.offscreen != n2.offscreen {
+                    changes.insert("offscreen".into(), json!([n1.offscreen, n2.offscreen]));
+                }
+                if !changes.is_empty() {
+                    changed.push((n1.clone(), n2.clone(), Value::Object(changes)));
+                }
+            }
+        }
+    }
+    for (k1, n1) in prev {
+        if !cur.contains_key(k1) {
+            removed.push(n1.clone());
+        }
+    }
+    let by_name = |a: &&crate::state::SnapNode, b: &&crate::state::SnapNode| {
+        a.name.cmp(&b.name).then(a.rect.cmp(&b.rect))
+    };
+    added.sort_by(|a, b| by_name(&a, &b));
+    removed.sort_by(|a, b| by_name(&a, &b));
+    changed.sort_by(|a, b| by_name(&&a.1, &&b.1));
+    (added, removed, changed)
+}
+
+/// Snapshot diffing (C5): snapshot with prune off, diff
+/// against this session's previous snapshot, store current.
+/// A missing base yields a full snapshot (base: null).
+pub fn diff_snapshot(
+    shared: &Shared,
+    session: &str,
+    hwnd: isize,
+    max_depth: usize,
+    max_items: usize,
+ ) -> Result<Value, String> {
+    let s = crate::uia::list_elements(hwnd, max_depth, max_items, false)?;
+    let v: Value = serde_json::from_str(&s).map_err(|e| format!("snapshot parse: {e}"))?;
+    let cur = flatten_snapshot(&v);
+    let cur_id = snapshot_base_id(&cur);
+    let prev = shared.get_snapshot(session);
+    let base_id = prev.as_ref().map(|p| p.base_id.clone());
+    let (added, removed, changed) = match &prev {
+        Some(p) => diff_snapshots(&p.nodes, &cur),
+        None => {
+            let mut all: Vec<crate::state::SnapNode> = cur.values().cloned().collect();
+            all.sort_by(|a, b| a.name.cmp(&b.name).then(a.rect.cmp(&b.rect)));
+            (all, Vec::new(), Vec::new())
+        }
+    };
+    shared.set_snapshot(
+        session,
+        crate::state::SnapshotState {
+            base_id: cur_id.clone(),
+            nodes: cur.clone(),
+        },
+    );
+    let node_json = |n: &crate::state::SnapNode| {
+        json!({"ref": n.ref_id, "name": n.name, "control_type": n.control_type, "automation_id": n.automation_id, "rect": n.rect, "enabled": n.enabled, "offscreen": n.offscreen})
+    };
+    let mut obj = json!({
+        "mode": "diff",
+        "hwnd": hwnd,
+        "base": base_id,
+        "snapshot_id": cur_id,
+        "added": added.iter().map(|n| node_json(n)).collect::<Vec<_>>(),
+        "removed": removed.iter().map(|n| node_json(n)).collect::<Vec<_>>(),
+        "changed": changed
+            .iter()
+            .map(|(_, n2, ch)| {
+                let mut o = node_json(n2);
+                o["changes"] = ch.clone();
+                o
+            })
+            .collect::<Vec<_>>(),
+        "counts": {"added": added.len(), "removed": removed.len(), "changed": changed.len(), "total": cur.len()},
+        "foreground": foreground_json(&crate::presence::sample()),
+    });
+    if base_id.is_none() {
+        obj["elements"] =
+            json!(cur.values().map(|n| node_json(n)).collect::<Vec<_>>());
+    }
+    Ok(obj)
+}
+
+fn overall_status(capture_degraded: bool, uia_degraded: bool) -> &'static str {
+    if capture_degraded || uia_degraded {
+        "degraded"
+    } else {
+        "ok"
+    }
+}
+
+fn fg_match(intended: Option<&Value>, fg: &crate::presence::Presence) -> Option<bool> {
+    let ih = intended?.get("hwnd")?.as_i64()?;
+    let fh = fg.foreground_hwnd? as i64;
+    Some(ih == fh)
+}
+
+fn intended_target(
+    name: &str,
+    args: Option<&Map<String, Value>>,
+    fg: &crate::presence::Presence,
+    shared: &crate::state::Shared,
+) -> Option<Value> {
+    let empty = Map::new();
+    let a = args.unwrap_or(&empty);
+    let gs = |k: &str, d: &str| a.get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
+    let gi = |k: &str, d: i64| a.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
+    let gb = |k: &str, d: bool| a.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+    let cap_win = {
+        let st = shared.scale.lock().unwrap();
+        st.target.strip_prefix("window:").and_then(|s| s.parse::<isize>().ok())
+    };
+    match name {
+        "mouse_move" | "click" if !gs("ref", "").trim().is_empty() => {
+            crate::uia::hwnd_of_ref(&gs("ref", "")).map(window_json)
+        }
+        "mouse_move" | "click" | "drag" | "scroll" if cap_win.is_some() => cap_win.map(window_json),
+        "mouse_move" | "click" => {
+            let (rx, ry) = shared.to_real_explicit(gi("x", 0), gi("y", 0), gb("real_coordinates", false));
+            win::window_at_point(rx, ry).map(window_json)
+        }
+        "drag" => {
+            let (rx, ry) = shared.to_real_explicit(gi("x1", 0), gi("y1", 0), gb("real_coordinates", false));
+            win::window_at_point(rx, ry).map(window_json)
+        }
+        "scroll" => {
+            let (x, y) = (gi("x", -1), gi("y", -1));
+            let (rx, ry) = if x >= 0 && y >= 0 {
+                shared.to_real_explicit(x, y, gb("real_coordinates", false))
+            } else {
+                win::cursor_pos()
+            };
+            win::window_at_point(rx, ry).map(window_json)
+        }
+        "key_press" | "type_text" | "paste_text" | "clipboard_set" => {
+            fg.foreground_hwnd.map(window_json)
+        }
+        "invoke_element" | "set_element_value" => {
+            crate::uia::hwnd_of_ref(&gs("ref", "")).map(window_json)
+        }
+        "focus_window" => {
+            let t = gs("title", "");
+            if t.trim().is_empty() {
+                None
+            } else {
+                win::resolve_window(None, Some(&t)).ok().map(|(h, _)| h).map(window_json)
+            }
+        }
+        "window_op" => {
+            let hwnd = a.get("hwnd").and_then(|v| v.as_i64()).filter(|h| *h != 0);
+            let t = gs("title", "");
+            let title = if t.trim().is_empty() { None } else { Some(t) };
+            win::resolve_window(hwnd, title.as_deref()).ok().map(|(h, _)| h).map(window_json)
+        }
+        _ => None,
+    }
+}
+
 impl CuServer {
     pub fn new(shared: Arc<Shared>) -> Self {
         Self { shared }
@@ -51,13 +439,25 @@ impl CuServer {
                 empty(),
             ),
             Tool::new(
+                "audit_export",
+                "Render the audit log as a single HTML replay file (frames inlined) next to the log. limit caps the newest entries rendered (default 500); path sets the output file name (default audit-export.html). Returns the written path, entry count, and inlined frame count.",
+                schema(json!({"type": "object", "properties": {
+                    "limit": {"type": "integer", "default": 500},
+                    "path": {"type": "string", "default": "audit-export.html"}}}))
+            ),
+            Tool::new(
+                "health",
+                "Capability health report (B6): capture backend in use (dxgi/gdi; force via the [capture] backend config), per-monitor capture probe results, UIA health, input methods available, server version, and config in effect. Degraded capabilities are reported as degraded, not hidden.",
+                empty(),
+            ),
+            Tool::new(
                 "screenshot",
-                "Capture a monitor, a window, or the full virtual desktop. Targets: `monitor` (0-based index from screen_info; default primary), `hwnd` (from list_windows; captured with PrintWindow, works on covered windows), or `virtual_desktop: true` (all monitors stitched). Returns a PNG plus a text line stating the target, its real-pixel origin in virtual-desktop coordinates, real and scaled sizes, and scale. A downscaled copy (at most 1280 px wide) is returned by default for token economy; set `scale_down: false` for full resolution. Give mouse coordinates in the returned image's pixel space; they map back via that capture's explicit target/origin/scale (or set `real_coordinates: true` on mouse tools to pass real virtual-desktop pixels directly).",
+                "Capture a monitor, a window, or the full virtual desktop. Targets: `monitor` (0-based index from screen_info; default primary), `hwnd` (from list_windows; captured with PrintWindow, works on covered windows), or `virtual_desktop: true` (all monitors stitched). Returns a PNG plus a text line stating the target, its real-pixel origin in virtual-desktop coordinates, real and scaled sizes, and scale. A downscaled copy (at most 1280 px wide) is returned by default for token economy; set `scale_down: false` for full resolution. Give mouse coordinates in the returned image's pixel space; they map back via that capture's explicit target/origin/scale (or set `real_coordinates: true` on mouse tools to pass real virtual-desktop pixels directly). A foreground JSON block also reports display_layout_changed (with the new layout) when monitors changed since the previous capture. Set `file_backed: true` to also store the PNG in the captures cache (C10) and receive a capture_id you can discard later. With `marks: true`, numbered boxes are drawn on the returned image over UIA elements and a mark map (number, name, role, bounds, ref) is returned; act by number with click {mark: N} or mouse_move {mark: N} (C3). Window and monitor captures enumerate only intersecting windows; virtual_desktop walks the desktop. Partial results carry marks_truncated and marks_scope.",
                 schema(json!({"type": "object", "properties": {
                     "monitor": {"type": "integer"},
                     "hwnd": {"type": "integer"},
                     "virtual_desktop": {"type": "boolean", "default": false},
-                    "scale_down": {"type": "boolean", "default": true}}})),
+                    "scale_down": {"type": "boolean", "default": true}, "file_backed": {"type": "boolean", "default": false}, "marks": {"type": "boolean", "default": false}}})),
             ),
             Tool::new(
                 "screen_info",
@@ -66,21 +466,23 @@ impl CuServer {
             ),
             Tool::new(
                 "mouse_move",
-                "Move the cursor to (x, y) in the most recent screenshot's pixel space (or real virtual-desktop pixels with `real_coordinates: true`).",
+                "Move the cursor to (x, y) in the most recent screenshot pixel space (or real virtual-desktop pixels with `real_coordinates: true`), or to an element center with `ref` from list_elements (B1: re-resolved live, so a moved element is found at its new position; a vanished one returns STALE_REF). x/y are not needed with ref.",
                 schema(json!({"type": "object", "properties": {
                     "x": {"type": "integer"}, "y": {"type": "integer"},
-                    "real_coordinates": {"type": "boolean", "default": false}},
-                    "required": ["x", "y"]})),
+                    "ref": {"type": "string"},
+                    "method": {"type": "string", "default": "sendinput"},
+                    "real_coordinates": {"type": "boolean", "default": false}}})),
             ),
             Tool::new(
                 "click",
-                "Click at (x, y) in the most recent screenshot's pixel space (or real virtual-desktop pixels with `real_coordinates: true`).",
+                "Click at (x, y) in the most recent screenshot pixel space (or real virtual-desktop pixels with `real_coordinates: true`), or on an element with `ref` from list_elements (B1: the element is re-resolved live and clicked at its current center; a vanished or changed element returns STALE_REF instead of clicking stale coordinates). x/y are not needed with ref. Delivery `method`: sendinput (default, real cursor click), uia (accessibility default action on the element at the point/ref, no cursor move), or message (posted window messages, no cursor move, works on background windows). The result names the method actually used; an [input] config profile can set the per-app preference.",
                 schema(json!({"type": "object", "properties": {
                     "x": {"type": "integer"}, "y": {"type": "integer"},
+                    "ref": {"type": "string"},
+                    "method": {"type": "string", "default": "sendinput"},
                     "button": {"type": "string", "default": "left"},
                     "clicks": {"type": "integer", "default": 1},
-                    "real_coordinates": {"type": "boolean", "default": false}},
-                    "required": ["x", "y"]})),
+                    "real_coordinates": {"type": "boolean", "default": false}}})),
             ),
             Tool::new(
                 "drag",
@@ -88,6 +490,7 @@ impl CuServer {
                 schema(json!({"type": "object", "properties": {
                     "x1": {"type": "integer"}, "y1": {"type": "integer"},
                     "x2": {"type": "integer"}, "y2": {"type": "integer"},
+                    "method": {"type": "string", "default": "sendinput"},
                     "duration": {"type": "number", "default": 0.5},
                     "real_coordinates": {"type": "boolean", "default": false}},
                     "required": ["x1", "y1", "x2", "y2"]})),
@@ -99,6 +502,7 @@ impl CuServer {
                     "amount": {"type": "integer"},
                     "x": {"type": "integer", "default": -1},
                     "y": {"type": "integer", "default": -1},
+                    "method": {"type": "string", "default": "sendinput"},
                     "real_coordinates": {"type": "boolean", "default": false}},
                     "required": ["amount"]})),
             ),
@@ -106,13 +510,56 @@ impl CuServer {
                 "key_press",
                 "Press a key or shortcut, e.g. 'enter', 'ctrl+c', 'alt+tab', 'win+r', 'ctrl+shift+esc'. Key names follow pyautogui conventions. Note: pressing ESC also triggers the user's cancel, by design.",
                 schema(json!({"type": "object", "properties": {
-                    "keys": {"type": "string"}}, "required": ["keys"]})),
+                    "keys": {"type": "string"},
+                    "method": {"type": "string", "default": "sendinput"}}, "required": ["keys"]})),
             ),
             Tool::new(
                 "type_text",
-                "Type text at the current focus. Pasted via the clipboard (Ctrl+V), so Japanese and other Unicode text works. Note: this replaces the clipboard contents.",
+                "Type text at the current focus keystroke by keystroke (SendInput Unicode events, so Japanese and emoji work). Best for short text and when the clipboard must not be disturbed; for long text (1,000+ characters) paste_text is one operation and faster. Shortcuts belong in key_press. With method=message it posts WM_CHAR keystrokes to the focused control instead.",
                 schema(json!({"type": "object", "properties": {
-                    "text": {"type": "string"}}, "required": ["text"]})),
+                    "text": {"type": "string"},
+                    "method": {"type": "string", "default": "sendinput"}}, "required": ["text"]})),
+            ),
+            Tool::new(
+                "subscribe",
+                "Subscribe this session to desktop events (C4). The server pushes `winmuse/event` notifications (params carry an `event` field) as they happen: window_opened, window_closed, foreground_changed, layout_changed, process_started, process_exited, region_changed (with `region` {x,y,width,height} in real pixels + `threshold` changed-fraction, default 0.05). No polling needed.",
+                schema(json!({"type": "object", "properties": {
+                    "topics": {"type": "array", "items": {"type": "string"}},
+                    "region": {"type": "object", "properties": {
+                        "x": {"type": "integer"}, "y": {"type": "integer"},
+                        "width": {"type": "integer"}, "height": {"type": "integer"}}},
+                    "threshold": {"type": "number", "default": 0.05}},
+                    "required": ["topics"]})),
+            ),
+            Tool::new(
+                "unsubscribe",
+                "Remove event subscriptions for this session (all topics when `topics` is omitted) (C4).",
+                schema(json!({"type": "object", "properties": {
+                    "topics": {"type": "array", "items": {"type": "string"}}}})),
+            ),
+            Tool::new(
+                "discard_capture",
+                "Delete a file-backed capture from the captures cache by capture_id, immediately (C10: delete-on-acknowledge). Unknown ids are a harmless no-op.",
+                schema(json!({"type": "object", "properties": {
+                    "capture_id": {"type": "string"}},
+                    "required": ["capture_id"]})),
+            ),
+            Tool::new(
+                "release_control",
+                "Release the input lock if this session holds it (C2), letting another client drive. Releasing a lock you do not hold is a harmless no-op.",
+                empty(),
+            ),
+            Tool::new(
+                "release_all_inputs",
+                "Release every physically held key and mouse button right now (stuck-input failsafe, C1). Always safe to call, including while suspended; the server also does this itself when a client goes silent mid-action.",
+                empty(),
+            ),
+            Tool::new(
+                "paste_text",
+                "Paste text at the current focus via the clipboard (one Ctrl+V operation, Unicode-safe) and restore the previous clipboard text afterward. Best for long text (1,000+ characters), which lands exactly once; for short text type_text (keystroke by keystroke) is gentler. Note: a prior clipboard holding non-text data (image, files) is replaced and not restored.",
+                schema(json!({"type": "object", "properties": {
+                    "text": {"type": "string"},
+                    "method": {"type": "string", "default": "sendinput"}}, "required": ["text"]})),
             ),
             Tool::new(
                 "list_windows",
@@ -127,13 +574,22 @@ impl CuServer {
             ),
             Tool::new(
                 "list_elements",
-                "Read a window's UI Automation control tree (no screenshot needed). Give `hwnd` from list_windows, or a `title` substring. Each element has a `ref` (valid ~2 minutes) usable with get_element_text / invoke_element / set_element_value, its name, control type, real-pixel rect, and the patterns it supports. Works on background windows. Large trees are capped by max_depth / max_items; prune drops anonymous non-actionable leaves.",
+                "Read a window's UI Automation control tree (no screenshot needed). Give `hwnd` from list_windows, or a `title` substring. Each element has a `ref` (valid ~2 minutes) usable with get_element_text / invoke_element / set_element_value, its name, control type, real-pixel rect, and the patterns it supports. Works on background windows. Large trees are capped by max_depth / max_items; prune drops anonymous non-actionable leaves. With `diff: true`, the result is the change since this session's previous snapshot of this window (added/removed/changed with per-field changes, base snapshot id stated; a full snapshot when there is no base) (C5).",
                 schema(json!({"type": "object", "properties": {
                     "hwnd": {"type": "integer"},
                     "title": {"type": "string"},
                     "max_depth": {"type": "integer", "default": 8},
                     "max_items": {"type": "integer", "default": 500},
-                    "prune": {"type": "boolean", "default": true}}})),
+                    "prune": {"type": "boolean", "default": true}, "diff": {"type": "boolean", "default": false}}})),
+            ),
+            Tool::new(
+                "read_window",
+                "Read a whole window through UIA: its element tree (with refs) plus aggregated text content (field values, document text, leaf names). Works even when the window is completely covered by another window; pixel capture is not involved. Give `hwnd` from list_windows or a `title` substring. The result reports whether the window center is covered and whether it is the foreground window.",
+                schema(json!({"type": "object", "properties": {
+                    "hwnd": {"type": "integer"},
+                    "title": {"type": "string"},
+                    "max_depth": {"type": "integer", "default": 8},
+                    "max_items": {"type": "integer", "default": 500}}})),
             ),
             Tool::new(
                 "get_element_text",
@@ -196,21 +652,43 @@ impl CuServer {
             ),
             Tool::new(
                 "read_file",
-                "Read a file inside the jail (user profile + [files] roots in config) as base64, chunked by offset+length (default chunk 4 MiB, max 16 MiB). Returns path, offset, data_b64, bytes_read, total_size, eof. Paths outside the jail are hard errors. Relative paths resolve under the user profile.",
+                "Read a file inside the jail (user profile + [files] roots in config) as base64, chunked by offset+length (default chunk 4 MiB, max 16 MiB). Returns path, offset, data_b64, bytes_read, total_size, eof, chunk_sha256 (per-chunk SHA-256; verify each chunk before requesting the next), transfer_id, acked_offset. The final chunk adds file_sha256, the SHA-256 of the whole file computed by the server. Pass a transfer_id to track progress; omit offset to resume from the last acknowledged chunk after an interruption. Paths outside the jail are hard errors. Relative paths resolve under the user profile.",
                 schema(json!({"type": "object", "properties": {
                     "path": {"type": "string"},
                     "offset": {"type": "integer", "default": 0},
-                    "length": {"type": "integer"}},
+                    "length": {"type": "integer"},
+                    "transfer_id": {"type": "string"}},
                     "required": ["path"]})),
             ),
             Tool::new(
                 "write_file",
-                "Write base64 data to a file inside the jail at byte offset (default 0), creating parent directories. Chunked writes at successive offsets transfer multi-MB files byte-exact. Paths outside the jail are hard errors.",
+                "Write base64 data to a file inside the jail at byte offset (default 0), creating parent directories. Chunked writes at successive offsets transfer multi-MB files byte-exact. Each response carries chunk_sha256 for the bytes just written; pass total_size and a transfer_id, and the completing chunk returns file_sha256 (SHA-256 of the assembled file) plus acked_offset for resume. Paths outside the jail are hard errors. Protected-paths wall (C9): Tier 0 locations are never writable; Tier 1 locations refuse unless confirm_protected=true is passed (and the result is audit-logged).",
                 schema(json!({"type": "object", "properties": {
                     "path": {"type": "string"},
                     "data": {"type": "string"},
-                    "offset": {"type": "integer", "default": 0}},
+                    "confirm_protected": {"type": "boolean", "default": false},
+                    "offset": {"type": "integer", "default": 0},
+                    "total_size": {"type": "integer"},
+                    "transfer_id": {"type": "string"}},
                     "required": ["path", "data"]})),
+            ),
+            Tool::new(
+                "delete_file",
+                "Delete a file or (with recursive=true) a directory tree inside the jail (C9). Non-empty directories need recursive=true. Protected-paths wall applies as for writes (Tier 0 never; Tier 1 needs confirm_protected=true); with quarantine mode on, Tier 1 deletes move to the holding folder instead and quarantined_to says where. Mass-destruction guardrail: recursive deletes over the configured count/size, drive roots, and profile roots count as Tier 1.",
+                schema(json!({"type": "object", "properties": {
+                    "path": {"type": "string"},
+                    "recursive": {"type": "boolean", "default": false},
+                    "confirm_protected": {"type": "boolean", "default": false}},
+                    "required": ["path"]})),
+            ),
+            Tool::new(
+                "restore_quarantined",
+                "Restore a quarantined item (from a Tier 1 delete in quarantine mode) to a jailed destination (C9). quarantine_path must name an item inside the holding folder.",
+                schema(json!({"type": "object", "properties": {
+                    "quarantine_path": {"type": "string"},
+                    "dest": {"type": "string"},
+                    "confirm_protected": {"type": "boolean", "default": false}},
+                    "required": ["quarantine_path", "dest"]})),
             ),
             Tool::new(
                 "list_dir",
@@ -219,19 +697,32 @@ impl CuServer {
                     "path": {"type": "string"}}})),
             ),
             Tool::new(
+                "input_batch",
+                "Execute an ordered list of input steps server-side as ONE input sequence (C6: one presence-gate, control-lock, and overlay pass for the whole batch). Each step is {\"tool\": \"<tool>\", \"args\": {...}} with tool one of mouse_move, click, drag, scroll, key_press, type_text, paste_text, the wait_* tools, or the synthetic delay step {\"tool\": \"delay\", \"args\": {\"seconds\": 1}}. Execution stops at the first failed step; the result reports per-step outcomes (ok/failed/not_run), and steps after a failure never run. Max 100 steps.",
+                schema(json!({"type": "object", "properties": {
+                    "steps": {"type": "array", "items": {"type": "object", "properties": {
+                        "tool": {"type": "string"},
+                        "args": {"type": "object"}},
+                        "required": ["tool"]}},
+                    "confirm_takeover": {"type": "boolean", "default": false}},
+                    "required": ["steps"]})),
+            ),
+            Tool::new(
                 "clipboard_get",
-                "Read the clipboard as text.",
+                "Read the clipboard in every supported format: the result reports which formats are present (text, image, files), returns the text and/or file list, and includes the image as a PNG block when one is present.",
                 empty(),
             ),
             Tool::new(
                 "clipboard_set",
-                "Set the clipboard text.",
+                "Set the clipboard to exactly one payload: `text`, or `image_png_base64` (PNG bytes), or `files` (array of path strings). Replaces the current contents.",
                 schema(json!({"type": "object", "properties": {
-                    "text": {"type": "string"}}, "required": ["text"]})),
+                    "text": {"type": "string"},
+                    "image_png_base64": {"type": "string"},
+                    "files": {"type": "array", "items": {"type": "string"}}}})),
             ),
             Tool::new(
                 "find_text",
-                "OCR search (Windows.Media.Ocr) for `text` over a screenshot or region. Targets as in screenshot (monitor/hwnd/virtual_desktop), plus optional `region` {x,y,width,height} in real virtual-desktop pixels. Returns matches with text and real-pixel rect/center coordinates.",
+                "OCR search (Windows.Media.Ocr) for `text` over a screenshot or region. Targets as in screenshot (monitor/hwnd/virtual_desktop), plus optional `region` {x,y,width,height} in real virtual-desktop pixels. Returns matches with text and real-pixel rect/center coordinates. Results carry source: local for OCR matches. With vision escalation enabled in settings (B8, default off), a miss may be escalated to the configured vision endpoint and the result is marked source: vision; pass escalate=true to request that explicitly.",
                 schema(json!({"type": "object", "properties": {
                     "text": {"type": "string"},
                     "monitor": {"type": "integer"},
@@ -239,13 +730,67 @@ impl CuServer {
                     "virtual_desktop": {"type": "boolean", "default": false},
                     "region": {"type": "object", "properties": {
                         "x": {"type": "integer"}, "y": {"type": "integer"},
-                        "width": {"type": "integer"}, "height": {"type": "integer"}}}},
+                        "width": {"type": "integer"}, "height": {"type": "integer"}}},
+                    "escalate": {"type": "boolean", "default": false}},
                     "required": ["text"]})),
             ),
             Tool::new(
                 "window_list",
                 "Alias of list_windows: visible windows with hwnd and title.",
                 empty(),
+            ),
+            Tool::new(
+                "wait_for_window",
+                "Wait server-side until a visible window matching `title` (case-insensitive substring) and/or `process` (exe name) appears (mode=appear, default) or is gone (mode=disappear; satisfied at once if already absent). Returns the matched window, or a timeout result with a fresh capture. Waits are cancellable by the client.",
+                schema(json!({"type": "object", "properties": {
+                    "title": {"type": "string"},
+                    "process": {"type": "string"},
+                    "mode": {"type": "string", "default": "appear"},
+                    "timeout_s": {"type": "number", "default": 30},
+                    "poll_ms": {"type": "integer", "default": 250}}})),
+            ),
+            Tool::new(
+                "wait_for_process",
+                "Wait server-side until a process with exe name `process` exists (mode=appear/start, default) or no longer exists (mode=disappear/exit; satisfied at once if already absent). Returns matching pids, or a timeout result with a fresh capture.",
+                schema(json!({"type": "object", "properties": {
+                    "process": {"type": "string"},
+                    "mode": {"type": "string", "default": "appear"},
+                    "timeout_s": {"type": "number", "default": 30},
+                    "poll_ms": {"type": "integer", "default": 250}},
+                    "required": ["process"]})),
+            ),
+            Tool::new(
+                "wait_for_text",
+                "Wait server-side until `text` appears or disappears (mode=appear|disappear) in a window (hwnd or title) or screen region. source: auto (default; UIA for window targets with OCR fallback, OCR else), uia, or ocr. Targets as in find_text, plus `region` {x,y,width,height} in real virtual-desktop pixels. OCR polls cost a capture plus OCR per poll, so prefer UIA or a small region. OCR matching is exact with a confusable-folding fallback (1/l/i are equivalent); timeouts include last_ocr_text saying what OCR saw. Returns evidence, or a timeout result with a fresh capture of the target.",
+                schema(json!({"type": "object", "properties": {
+                    "text": {"type": "string"},
+                    "mode": {"type": "string", "default": "appear"},
+                    "source": {"type": "string", "default": "auto"},
+                    "monitor": {"type": "integer"},
+                    "hwnd": {"type": "integer"},
+                    "title": {"type": "string"},
+                    "virtual_desktop": {"type": "boolean", "default": false},
+                    "region": {"type": "object", "properties": {
+                        "x": {"type": "integer"}, "y": {"type": "integer"},
+                        "width": {"type": "integer"}, "height": {"type": "integer"}}},
+                    "timeout_s": {"type": "number", "default": 30},
+                    "poll_ms": {"type": "integer", "default": 250}},
+                    "required": ["text"]})),
+            ),
+            Tool::new(
+                "wait_for_change",
+                "Wait server-side until a target pixels change (mode=change, default) or stop changing for settled_s seconds (mode=settled, default 2). Targets as in find_text, plus optional `region` {x,y,width,height} in real virtual-desktop pixels. Returns the measured mean pixel difference, or a timeout result with a fresh capture of the target.",
+                schema(json!({"type": "object", "properties": {
+                    "mode": {"type": "string", "default": "change"},
+                    "settled_s": {"type": "number", "default": 2},
+                    "monitor": {"type": "integer"},
+                    "hwnd": {"type": "integer"},
+                    "virtual_desktop": {"type": "boolean", "default": false},
+                    "region": {"type": "object", "properties": {
+                        "x": {"type": "integer"}, "y": {"type": "integer"},
+                        "width": {"type": "integer"}, "height": {"type": "integer"}}},
+                    "timeout_s": {"type": "number", "default": 30},
+                    "poll_ms": {"type": "integer", "default": 250}}})),
             ),
             Tool::new(
                 "window_op",
@@ -307,6 +852,63 @@ impl CuServer {
         result
     }
 
+    /// One downscaled JPEG frame of the primary display, overlay
+    /// suspended so the glow never lands in an audit frame (A4).
+    fn grab_frame_jpeg(&self) -> Option<Vec<u8>> {
+        {
+            let mut op = self.shared.op.lock().unwrap();
+            op.suspend += 1;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        let shot = capture::grab_fullres(&capture::CaptureTarget::Primary);
+        {
+            let mut op = self.shared.op.lock().unwrap();
+            op.suspend = op.suspend.saturating_sub(1);
+        }
+        let (img, _, _) = shot.ok()?;
+        crate::audit::encode_frame_jpeg(&img, 480)
+    }
+
+    /// Write a before/after frame pair next to the audit log and
+    /// prune to the configured retention cap (A4). Either write
+    /// failing logs the entry without frames.
+    fn store_frames(
+        &self,
+        before: Vec<u8>,
+        after: Vec<u8>,
+        cfg: &crate::config::Config,
+    ) -> Option<crate::audit::FrameRefs> {
+        let seq = self
+            .shared
+            .audit_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let stem = format!("{millis:013}-{seq:06}");
+        let dir = crate::audit::frames_dir(&self.shared.audit_path);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return None;
+        }
+        let before_name = format!("{stem}-before.jpg");
+        let after_name = format!("{stem}-after.jpg");
+        if std::fs::write(dir.join(&before_name), &before).is_err() {
+            return None;
+        }
+        if std::fs::write(dir.join(&after_name), &after).is_err() {
+            let _ = std::fs::remove_file(dir.join(&before_name));
+            return None;
+        }
+        crate::audit::prune_frames(&dir, cfg.audit_frame_max);
+        Some(crate::audit::FrameRefs {
+            seq,
+            before: before_name,
+            after: after_name,
+        })
+    }
+
     /// Resolve `screenshot`/`find_text` target arguments to a
     /// CaptureTarget. Precedence: virtual_desktop > hwnd > monitor
     /// > primary.
@@ -328,37 +930,101 @@ impl CuServer {
     }
 
     /// The decision pipeline every call passes through:
-    /// operation tools handle themselves; read-only tools just mark
-    /// activity; action tools face, in order, the ESC cancel
+    /// operation tools handle themselves; read-only tools run
+    /// without touching the overlay; other tools face, in order,
+    /// the operator suspension (SUSPENDED:, A3), the ESC cancel
     /// (CANCELLED:), the local-arm gate and the permission profile
     /// (REFUSED:). Every call is audit-logged with its decision.
-    fn dispatch(&self, name: &str, args: Option<&Map<String, Value>>) -> CallToolResult {
+    fn dispatch(
+        &self,
+        name: &str,
+        args: Option<&Map<String, Value>>,
+        cancel: &dyn Fn() -> bool,
+        session: &str,
+        cred: &crate::tokens::Credential,
+    ) -> CallToolResult {
         let cfg = self.shared.config.read().unwrap().clone();
+        let eff_profile = crate::tokens::effective_profile(cfg.profile, cred.profile);
+        let eff_allow = cred.allowlist.as_deref();
+        self.shared.note_action(name);
         let summary = audit::summarize_args(name, args);
-        let log = |decision: &str| {
+        let log_full = |decision: &str, frames: Option<&crate::audit::FrameRefs>, error: bool| {
             if cfg.audit_enabled {
-                audit::log(
+                audit::log_full(
                     &self.shared.audit_path,
                     name,
-                    cfg.profile.as_str(),
+                    eff_profile.as_str(),
                     decision,
                     &summary,
+                    frames,
+                    error,
                 );
             }
         };
-        const READ_ONLY: [&str; 13] = [
+        let log = |decision: &str| log_full(decision, None, false);
+        const READ_ONLY: [&str; 22] = [
             "screenshot", "screen_info", "list_windows", "window_list", "list_elements",
             "get_element_text", "read_file", "list_dir", "clipboard_get", "find_text",
-            "presence", "desktop_list", "shell_list",
+            "presence", "desktop_list", "shell_list", "wait_for_window", "wait_for_text",
+            "wait_for_change", "wait_for_process", "audit_export", "read_window", "health", "subscribe", "unsubscribe",
+        ];
+        const INPUT_TOOLS: [&str; 13] = [
+            "mouse_move", "click", "drag", "scroll", "key_press", "type_text", "paste_text",
+            "clipboard_set", "invoke_element", "set_element_value",
+            "focus_window", "window_op", "input_batch",
         ];
         if matches!(name, "operation_begin" | "operation_end" | "operation_status") {
-            let (result, decision) = self.dispatch_op(name, args, &cfg);
+            let (result, decision) = self.dispatch_op(name, args, &cfg, eff_profile);
             log(decision);
             return result;
         }
+        if name == "discard_capture" {
+            let id = args
+                .and_then(|a| a.get("capture_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let discarded = self.shared.captures.discard(id);
+            log("capture_discard");
+            return CallToolResult::success(vec![ContentBlock::text(
+                json!({"capture_id": id, "discarded": discarded}).to_string(),
+            )]);
+        }
+        if name == "release_control" {
+            let released = self.shared.control_release(session);
+            log("control_release");
+            return CallToolResult::success(vec![ContentBlock::text(
+                json!({"released": released}).to_string(),
+            )]);
+        }
+        if name == "release_all_inputs" {
+            let detail = input::release_all_physical();
+            self.shared.untrack_op(session);
+            log("release_all");
+            return CallToolResult::success(vec![ContentBlock::text(
+                json!({"released": true, "detail": detail}).to_string(),
+            )]);
+        }
+        // Operator override (A3): while suspended, input tools
+        // refuse at once; with suspend_scope = "all_actions" every
+        // tool except the operation-state tools above refuses.
+        // Read-only tools otherwise keep working.
+        if self.shared.control.suspended.load(std::sync::atomic::Ordering::Relaxed) {
+            let blocked = cfg.suspend_scope == crate::config::SuspendScope::AllActions
+                || INPUT_TOOLS.contains(&name);
+            if blocked {
+                log("suspended");
+                return CallToolResult::success(vec![ContentBlock::text(
+                    "SUSPENDED: agent input is suspended by the operator. Press the suspend hotkey again, or use Resume in the tray menu, to resume."
+                        .to_string(),
+                )]);
+            }
+        }
         if READ_ONLY.contains(&name) {
-            self.shared.op_touch();
-            let result = self.dispatch_body(name, args);
+            // Read-only calls never start or extend the overlay:
+            // the indicator is for input sequences (A6), and an
+            // agent polling screenshots must not keep it on screen
+            // forever by refreshing last_call on every poll.
+            let result = self.dispatch_body(name, args, cancel, session, cred);
             log("ok");
             return result;
         }
@@ -385,7 +1051,7 @@ impl CuServer {
         } else {
             None
         };
-        if let Some(reason) = self.profile_check(name, args, &cfg) {
+        if let Some(reason) = self.profile_check(name, args, &cfg, eff_profile, eff_allow) {
             log("refused");
             return CallToolResult::success(vec![ContentBlock::text(format!(
                 "REFUSED: {reason}"
@@ -394,30 +1060,110 @@ impl CuServer {
         // Presence gate (fork spec section 5): GUI actions only.
         // Non-GUI tools (exec, shells, files) stay available as the
         // fallback the spec intends; read tools never reach here.
-        const GATED_TOOLS: [&str; 13] = [
-            "mouse_move", "click", "drag", "scroll", "key_press", "type_text",
+        const GATED_TOOLS: [&str; 15] = [
+            "mouse_move", "click", "drag", "scroll", "key_press", "type_text", "paste_text",
             "focus_window", "invoke_element", "set_element_value",
-            "clipboard_set", "window_op", "desktop_switch", "desktop_move_window",
+            "clipboard_set", "window_op", "desktop_switch", "desktop_move_window", "input_batch",
         ];
         if GATED_TOOLS.contains(&name) {
             if let Some(reason) =
                 crate::presence::gate_reason(cfg.gui_gate, cfg.gate_idle_seconds)
             {
-                log("gated");
-                return CallToolResult::success(vec![ContentBlock::text(format!(
-                    "GATED: {reason} \u{2014} GUI actions are paused while the user may be present; non-GUI tools (exec, shell, files) still work"
-                ))]);
+                let confirmed = args
+                    .and_then(|a| a.get("confirm_takeover"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if confirmed && !crate::presence::session_locked() {
+                    // Explicit caller takeover (supplement A5): the
+                    // user may be present and the caller accepts
+                    // that. The decision is audit-logged distinctly.
+                    // A locked session is never taken over.
+                    log("takeover");
+                } else {
+                    log("gated");
+                    return CallToolResult::success(vec![ContentBlock::text(format!(
+                        "GATED: {reason} \u{2014} GUI actions are paused while the user may be present; non-GUI tools (exec, shell, files) still work; retry with confirm_takeover=true to take over"
+                    ))]);
+                }
             }
         }
-        let result = self.dispatch_body(name, args);
-        log("ok");
+        // Control arbitration (C2): one session drives input.
+        // Checked after the profile and presence gates;
+        // read-only tools never reach here and are never locked.
+        if INPUT_TOOLS.contains(&name) {
+            let label = self
+                .shared
+                .session_label(session)
+                .unwrap_or_else(|| session.to_string());
+            let expiry = std::time::Duration::from_secs(cfg.control_idle_s.max(1));
+            match self.shared.control_acquire(session, &label, expiry) {
+                Ok(()) => {
+                    let short: String = session.chars().take(8).collect();
+                    if let Ok(mut op) = self.shared.op.try_lock() {
+                        if op.active {
+                            op.label = format!("{label} ({short})");
+                        }
+                    }
+                }
+                Err((holder_id, holder_label)) => {
+                    log("controlled_by_other");
+                    return CallToolResult::success(vec![ContentBlock::text(format!(
+                        "CONTROLLED_BY_OTHER: input is controlled by session {} ({}); that session must call release_control, or wait for the idle expiry",
+                        holder_label, holder_id
+                    ))]);
+                }
+            }
+        }
+        let fg_before = crate::presence::sample();
+        let intended = if INPUT_TOOLS.contains(&name) {
+            intended_target(name, args, &fg_before, &self.shared)
+        } else {
+            None
+        };
+        // Visual audit (A4): frame the primary display around the
+        // action. Best-effort: a failed capture logs no frames.
+        let frames_on = cfg.audit_enabled && cfg.audit_frames;
+        let before = if frames_on { self.grab_frame_jpeg() } else { None };
+        let _op_guard = if INPUT_TOOLS.contains(&name) {
+            Some(self.shared.guard_op(session, name))
+        } else {
+            None
+        };
+        let mut result = self.dispatch_body(name, args, cancel, session, cred);
+        let frame_refs = if frames_on {
+            let after = self.grab_frame_jpeg();
+            match (before, after) {
+                (Some(b), Some(a)) => self.store_frames(b, a, &cfg),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        log_full("ok", frame_refs.as_ref(), result.is_error == Some(true));
         if result.is_error != Some(true) {
             crate::preview::queue_after_action(&self.shared, name, args);
+            if intended.is_some() {
+                let fg_after = crate::presence::sample();
+                let m = fg_match(intended.as_ref(), &fg_before);
+                result.content.push(ContentBlock::text(json!({
+                    "foreground_at_delivery": foreground_json(&fg_before),
+                    "foreground_after": foreground_json(&fg_after),
+                    "intended_target": intended,
+                    "foreground_match": m,
+                }).to_string()));
+            }
         }
         result
     }
 
-    fn dispatch_body(&self, name: &str, args: Option<&Map<String, Value>>) -> CallToolResult {
+    fn dispatch_body(
+        &self,
+        name: &str,
+        args: Option<&Map<String, Value>>,
+        cancel: &dyn Fn() -> bool,
+        session: &str,
+        cred: &crate::tokens::Credential,
+    ) -> CallToolResult {
         let empty_map = Map::new();
         let a = args.unwrap_or(&empty_map);
         let gi = |k: &str, dflt: i64| a.get(k).and_then(|v| v.as_i64()).unwrap_or(dflt);
@@ -428,8 +1174,195 @@ impl CuServer {
         let gb = |k: &str, dflt: bool| a.get(k).and_then(|v| v.as_bool()).unwrap_or(dflt);
         let text = |s: String| CallToolResult::success(vec![ContentBlock::text(s)]);
         let err = |s: String| CallToolResult::error(vec![ContentBlock::text(s)]);
+        let eff_profile = crate::tokens::effective_profile(
+            self.shared.config.read().unwrap().profile,
+            cred.profile,
+        );
+        let eff_allow = cred.allowlist.as_deref();
+        let timeout_capture =
+            |target: &capture::CaptureTarget, mut info: Map<String, Value>| -> CallToolResult {
+            info.insert("satisfied".to_string(), Value::Bool(false));
+            info.insert("outcome".to_string(), Value::String("timeout".to_string()));
+            match self.grab_clean(target, true) {
+                Ok(shot) => {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.png);
+                    info.insert(
+                        "capture".to_string(),
+                        json!({
+                            "target": shot.target,
+                            "origin_x": shot.origin_x,
+                            "origin_y": shot.origin_y,
+                            "real_width": shot.real_w,
+                            "real_height": shot.real_h,
+                            "scaled_width": shot.scaled_w,
+                            "scaled_height": shot.scaled_h,
+                            "scale": shot.scale,
+                        }),
+                    );
+                    CallToolResult::success(vec![
+                        ContentBlock::image(b64, "image/png"),
+                        ContentBlock::text(Value::Object(info).to_string()),
+                    ])
+                }
+                Err(e) => {
+                    info.insert("capture_error".to_string(), Value::String(e));
+                    CallToolResult::success(vec![ContentBlock::text(
+                        Value::Object(info).to_string(),
+                    )])
+                }
+            }
+        };
 
         match name {
+            "health" => {
+                let cfg = self.shared.config.read().unwrap().clone();
+                let probes = crate::capture::probe_monitors();
+                let last = crate::capture::last_backend();
+                let uia_health = crate::uia::ping();
+                let (uia_status, uia_detail) = match &uia_health {
+                    Ok(_) => ("ok", None),
+                    Err(e) => ("degraded", Some(e.clone())),
+                };
+                let capture_degraded = probes.iter().any(|p| !p.ok)
+                    || matches!(last.as_ref().map(|r| r.backend), Some("gdi"))
+                    || last.as_ref().map(|r| !r.ok).unwrap_or(false);
+                let monitors_json: Vec<Value> = probes
+                    .iter()
+                    .map(|p| {
+                        json!({
+                            "index": p.index,
+                            "device": p.device_name,
+                            "primary": p.primary,
+                            "rect": [p.left, p.top, p.width, p.height],
+                            "backend": p.backend,
+                            "ok": p.ok,
+                            "error": p.error,
+                        })
+                    })
+                    .collect();
+                let last_json = last.as_ref().map(|r| {
+                    json!({"backend": r.backend, "ok": r.ok, "error": r.error})
+                });
+                let control_holder = self
+                    .shared
+                    .control_holder(std::time::Duration::from_secs(
+                        cfg.control_idle_s.max(1),
+                    ));
+                let cache_stats = self.shared.captures.stats();
+                let status = overall_status(capture_degraded, uia_status == "degraded");
+                text(json!({
+                    "status": status,
+                    "suspended": self
+                        .shared
+                        .control
+                        .suspended
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "capture": {
+                        "mode": crate::capture::backend_pref().as_str(),
+                        "last_backend": last_json,
+                        "monitors": monitors_json,
+                        "monitor_count": probes.len(),
+                    },
+                    "uia": {"status": uia_status, "detail": uia_detail},
+                    "input_methods": {
+                        "sendinput": {"available": true},
+                        "message": {"available": true},
+                        "uia": {"available": uia_health.is_ok()},
+                    },
+                    "capture_cache": {
+                        "count": cache_stats.0,
+                        "total_bytes": cache_stats.1,
+                        "oldest_age_secs": cache_stats.2,
+                        "ttl_seconds": cfg.captures_ttl_s,
+                        "max_bytes": cfg.captures_max_bytes,
+                    },
+                    "control": {
+                        "holder_session": control_holder
+                            .as_ref()
+                            .map(|(id, _, _)| id.clone()),
+                        "holder_label": control_holder
+                            .as_ref()
+                            .map(|(_, l, _)| l.clone()),
+                        "holder_idle_secs": control_holder
+                            .as_ref()
+                            .map(|(_, _, s)| *s),
+                    },
+                    "subscriptions": self
+                        .shared
+                        .subscriptions_snapshot()
+                        .iter()
+                        .map(|(id, label, topics)| {
+                            json!({"session": id, "label": label, "topics": topics})
+                        })
+                        .collect::<Vec<_>>(),
+                    "sessions": self
+                        .shared
+                        .sessions_snapshot()
+                        .iter()
+                        .map(|(id, label, idle)| {
+                            json!({"id": id, "label": label, "idle_secs": idle})
+                        })
+                        .collect::<Vec<_>>(),
+                    "config": {
+                        "profile": cfg.profile.as_str(),
+                        "effective_profile": eff_profile.as_str(),
+                        "token": cred.name,
+                        "gui_gate": cfg.gui_gate.as_str(),
+                        "gui_gate_idle_seconds": cfg.gate_idle_seconds,
+                        "operator_hotkey": cfg.operator_hotkey,
+                        "suspend_scope": cfg.suspend_scope.as_str(),
+                        "audit_frames": cfg.audit_frames,
+                        "audit_frame_max": cfg.audit_frame_max,
+                        "default_input_method": cfg.default_input_method,
+                        "capture_backend": cfg.capture_backend,
+                        "failsafe_silence_s": cfg.failsafe_silence_s,
+                        "control_idle_s": cfg.control_idle_s,
+                        "transfer_chunk_bytes": cfg.transfer_chunk_bytes,
+                        "transfer_resume_window_s": cfg.transfer_resume_window_s,
+                        "transfers_active": self.shared.transfers.active_count(
+                            std::time::Duration::from_secs(cfg.transfer_resume_window_s.max(1)),
+                        ),
+                        "vision_enabled": cfg.vision_enabled,
+                        "vision_endpoint": cfg.vision_endpoint,
+                        "vision_model": cfg.vision_model,
+                        "vision_region_only": cfg.vision_region_only,
+                        "vision_triggers": cfg.vision_triggers,
+                        "vision_key_set": crate::vision::cred_get()
+                            .map(|k| !k.trim().is_empty())
+                            .unwrap_or(false),
+                        "protected_tier1_hard_deny": cfg.protected_tier1_hard_deny,
+                        "protected_quarantine": cfg.protected_quarantine,
+                        "protected_mass_count": cfg.protected_mass_count,
+                        "protected_mass_bytes": cfg.protected_mass_bytes,
+                        "overlay_enabled": cfg.overlay_enabled,
+                        "preview_enabled": cfg.preview_enabled,
+                    },
+                })
+                .to_string())
+            }
+            "audit_export" => {
+                let limit = gi("limit", 500).clamp(1, 5000) as usize;
+                let out_name = a
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(|s| {
+                        std::path::Path::new(s)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "audit-export.html".to_string())
+                    })
+                    .unwrap_or_else(|| "audit-export.html".to_string());
+                match crate::audit::export_html(&self.shared.audit_path, limit, &out_name) {
+                    Ok((path, entries, frames)) => CallToolResult::success(vec![
+                        ContentBlock::text(
+                            json!({"path": path.to_string_lossy(), "entries": entries, "frames_inlined": frames})
+                                .to_string(),
+                        ),
+                    ]),
+                    Err(e) => err(format!("audit export failed: {e}")),
+                }
+            }
             "screenshot" => {
                 let target = Self::capture_target(a);
                 let scale_down = gb("scale_down", true);
@@ -449,14 +1382,181 @@ impl CuServer {
                             shot.scaled_h,
                             shot.scale
                         );
+                        let mons_now = crate::monitors::list_monitors();
+                        let layout_changed = self.shared.note_layout(&mons_now);
+                        let mut fg_info = json!({"foreground": foreground_json(&crate::presence::sample()),
+                    "display_layout_changed": layout_changed, "display_layout_changed": layout_changed});
+                        if layout_changed {
+                            fg_info["displays"] = crate::monitors::layout_json(&mons_now);
+                        }
                         let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.png);
-                        CallToolResult::success(vec![ContentBlock::image(b64, "image/png"), ContentBlock::text(info)])
+                        let mut blocks = vec![ContentBlock::image(b64, "image/png"), ContentBlock::text(info), ContentBlock::text(fg_info.to_string())];
+                        if gb("file_backed", false) {
+                            match self.shared.captures.register(&shot.png, "screenshot") {
+                                Ok((id, path)) => blocks.push(ContentBlock::text(
+                                    json!({
+                                        "capture_id": id,
+                                        "path": path.display().to_string(),
+                                        "file_backed": true,
+                                        "bytes": shot.png.len(),
+                                    })
+                                    .to_string(),
+                                )),
+                                Err(e) => blocks.push(ContentBlock::text(
+                                    json!({"file_backed_error": e}).to_string(),
+                                )),
+                            }
+                        }
+                        if gb("marks", false) {
+                            let crect = [
+                                shot.origin_x,
+                                shot.origin_y,
+                                shot.origin_x + shot.real_w as i32,
+                                shot.origin_y + shot.real_h as i32,
+                            ];
+                            let scoped_hwnds: Option<Vec<isize>> = match target {
+                                capture::CaptureTarget::Window(h) => Some(vec![h]),
+                                capture::CaptureTarget::VirtualDesktop => None,
+                                _ => {
+                                    let v: Vec<isize> = crate::win::list_windows()
+                                        .into_iter()
+                                        .filter_map(|(h, _)| {
+                                            crate::capture::window_rect(h)
+                                                .filter(|(l, t, w, hh)| {
+                                                    *l + *w > crect[0]
+                                                        && *l < crect[2]
+                                                        && *t + *hh > crect[1]
+                                                        && *t < crect[3]
+                                                })
+                                                .map(|_| h)
+                                        })
+                                        .collect();
+                                    if v.is_empty() {
+                                        None
+                                    } else {
+                                        Some(v)
+                                    }
+                                }
+                            };
+                            let enum_out: Result<
+                                (Vec<crate::uia::MarkCandidate>, bool, &'static str),
+                                String,
+                            > = match &scoped_hwnds {
+                                Some(hwnds) => {
+                                    match crate::uia::enumerate_rect_scoped(
+                                        crect,
+                                        Some(hwnds.clone()),
+                                        5000,
+                                    ) {
+                                        Ok(r)
+                                            if !(r.candidates.is_empty() && !r.truncated) =>
+                                        {
+                                            Ok((r.candidates, r.truncated, r.scope))
+                                        }
+                                        Ok(_) => crate::uia::enumerate_rect(crect, 400).map(
+                                            |r| (r.candidates, r.truncated, "desktop-fallback"),
+                                        ),
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                None => crate::uia::enumerate_rect(crect, 400)
+                                    .map(|r| (r.candidates, r.truncated, r.scope)),
+                            };
+                            match enum_out {
+                                Ok((cands, marks_truncated, marks_scope)) => {
+                                    let cap_area = shot.real_w as f64 * shot.real_h as f64;
+                                    let mut marks: Vec<crate::uia::MarkCandidate> = cands
+                                        .into_iter()
+                                        .filter(|c| {
+                                            let w = (c.rect[2] - c.rect[0]).max(0) as f64;
+                                            let h = (c.rect[3] - c.rect[1]).max(0) as f64;
+                                            w * h > 0.0 && w * h < 0.9 * cap_area
+                                        })
+                                        .collect();
+                                    marks.sort_by_key(|c| {
+                                        let w = (c.rect[2] - c.rect[0]).max(0) as i64;
+                                        let h = (c.rect[3] - c.rect[1]).max(0) as i64;
+                                        w * h
+                                    });
+                                    marks.truncate(60);
+                                    let draws: Vec<(i32, i32, i32, i32, usize)> = marks
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, c)| {
+                                            let sx = |v: i32| {
+                                                ((v - shot.origin_x) as f64 * shot.scale).round() as i32
+                                            };
+                                            let sy = |v: i32| {
+                                                ((v - shot.origin_y) as f64 * shot.scale).round() as i32
+                                            };
+                                            (
+                                                sx(c.rect[0]),
+                                                sy(c.rect[1]),
+                                                sx(c.rect[2]),
+                                                sy(c.rect[3]),
+                                                i + 1,
+                                            )
+                                        })
+                                        .collect();
+                                    match crate::marks::draw_marks(&shot.png, &draws) {
+                                        Ok(marked_png) => {
+                                            blocks[0] = ContentBlock::image(
+                                                base64::engine::general_purpose::STANDARD
+                                                    .encode(&marked_png),
+                                                "image/png",
+                                            );
+                                            let (cap_id, _cap_path) = self
+                                                .shared
+                                                .captures
+                                                .register(&marked_png, "marks")
+                                                .unwrap_or_default();
+                                            let entries: Vec<crate::state::MarkEntry> = marks
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(i, c)| crate::state::MarkEntry {
+                                                    mark: i + 1,
+                                                    ref_id: c.ref_id.clone(),
+                                                    name: c.name.clone(),
+                                                    role: c.control_type.clone(),
+                                                    rect: c.rect,
+                                                })
+                                                .collect();
+                                            self.shared.set_marks(
+                                                session,
+                                                crate::state::MarksState {
+                                                    capture_id: cap_id.clone(),
+                                                    marks: entries.clone(),
+                                                },
+                                            );
+                                            let marks_json: Vec<Value> = entries
+                                                .iter()
+                                                .map(|e| {
+                                                    json!({"mark": e.mark, "name": e.name, "role": e.role, "bounds": e.rect, "ref": e.ref_id})
+                                                })
+                                                .collect();
+                                            blocks.push(ContentBlock::text(
+                                                json!({"marks": marks_json, "mark_count": entries.len(), "capture_id": cap_id, "marks_truncated": marks_truncated, "marks_scope": marks_scope})
+                                                    .to_string(),
+                                            ));
+                                        }
+                                        Err(e) => blocks.push(ContentBlock::text(
+                                            json!({"marks_error": e}).to_string(),
+                                        )),
+                                    }
+                                }
+                                Err(e) => blocks.push(ContentBlock::text(
+                                    json!({"marks_error": e}).to_string(),
+                                )),
+                            }
+                        }
+                        CallToolResult::success(blocks)
                     }
                     Err(e) => err(format!("screenshot failed: {e}")),
                 }
             }
             "screen_info" => {
                 let monitors = crate::monitors::list_monitors();
+                let layout_changed = self.shared.note_layout(&monitors);
                 let (vl, vt, vw, vh) = crate::monitors::virtual_desktop_rect(&monitors);
                 let primary = monitors.iter().find(|m| m.primary);
                 let st = self.shared.scale.lock().unwrap();
@@ -495,32 +1595,239 @@ impl CuServer {
                     "last_capture": last_capture,
                     "scale": if st.scale > 0.0 { st.scale } else { 1.0 },
                     "cursor_real": [cx, cy],
+                    "foreground": foreground_json(&crate::presence::sample()),
+                    "display_layout_changed": layout_changed,
                 })
                 .to_string())
             }
             "mouse_move" => {
-                let (rx, ry) = self.shared.to_real_explicit(gi("x", 0), gi("y", 0), gb("real_coordinates", false));
-                match input::move_to(rx, ry) {
-                    Ok(()) => text(format!("cursor at real ({rx}, {ry})")),
-                    Err(e) => err(e),
+                let mark_ref = match a.get("mark").and_then(|v| v.as_i64()) {
+                    Some(n) if n >= 1 => match self.shared.mark_ref(session, n as usize) {
+                        Some(r) => Some(r),
+                        None => {
+                            return err(format!(
+                                "STALE_REF: mark {n} is not in the most recent marked capture (take a fresh marks screenshot)",
+                            ));
+                        }
+                    },
+                    Some(_) => {
+                        return err("mark must be a positive integer".to_string());
+                    }
+                    None => None,
+                };
+                let ref_s = match &mark_ref {
+                    Some(r) => r.clone(),
+                    None => gs("ref", ""),
+                };
+                let has_ref = !ref_s.trim().is_empty();
+                let (rx, ry) = self.shared.to_real_explicit(
+                    gi("x", 0),
+                    gi("y", 0),
+                    gb("real_coordinates", false),
+                );
+                let target_proc = if has_ref {
+                    crate::uia::hwnd_of_ref(&ref_s).and_then(win::process_name_of_hwnd_value)
+                } else {
+                    win::process_name_at_point(rx, ry)
+                };
+                let cfg = self.shared.config.read().unwrap().clone();
+                let (method, is_explicit) = match resolve_method(
+                    a.get("method").and_then(|v| v.as_str()),
+                    target_proc.as_deref(),
+                    &cfg,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return err(e),
+                };
+                if method == "uia" && is_explicit {
+                    return err("method=uia is not supported for mouse_move".to_string());
+                }
+                let mut ref_note = String::new();
+                let (mut px, mut py) = (rx, ry);
+                if has_ref {
+                    match crate::uia::resolve_ref_point(&ref_s) {
+                        Ok(res) => {
+                            px = res.center.0;
+                            py = res.center.1;
+                            ref_note = format!(
+                                " [ref {ref_s} resolved{}]",
+                                if res.moved { ", element had moved" } else { "" }
+                            );
+                        }
+                        Err(e) => return err(e),
+                    }
+                }
+                match method {
+                    "message" => match input::client_at_point(px, py) {
+                        Some((hwnd, cx, cy)) => {
+                            input::move_message(hwnd, cx, cy);
+                            text(format!(
+                                "mouse_move posted at real ({px}, {py}) [method=message]{ref_note}"
+                            ))
+                        }
+                        None => err("method=message: no window at point".to_string()),
+                    },
+                    _ => {
+                        let suffix = if method == "uia" {
+                            " [method=sendinput (uia preferred but unsupported here)]"
+                        } else {
+                            " [method=sendinput]"
+                        };
+                        match input::move_to(px, py) {
+                            Ok(()) => text(format!(
+                                "cursor at real ({px}, {py}){suffix}{ref_note}"
+                            )),
+                            Err(e) => err(e),
+                        }
+                    }
                 }
             }
             "click" => {
-                let (rx, ry) = self.shared.to_real_explicit(gi("x", 0), gi("y", 0), gb("real_coordinates", false));
+                let mark_ref = match a.get("mark").and_then(|v| v.as_i64()) {
+                    Some(n) if n >= 1 => match self.shared.mark_ref(session, n as usize) {
+                        Some(r) => Some(r),
+                        None => {
+                            return err(format!(
+                                "STALE_REF: mark {n} is not in the most recent marked capture (take a fresh marks screenshot)",
+                            ));
+                        }
+                    },
+                    Some(_) => {
+                        return err("mark must be a positive integer".to_string());
+                    }
+                    None => None,
+                };
+                let ref_s = match &mark_ref {
+                    Some(r) => r.clone(),
+                    None => gs("ref", ""),
+                };
+                let has_ref = !ref_s.trim().is_empty();
+                let (rx, ry) = self.shared.to_real_explicit(
+                    gi("x", 0),
+                    gi("y", 0),
+                    gb("real_coordinates", false),
+                );
+                let target_proc = if has_ref {
+                    crate::uia::hwnd_of_ref(&ref_s).and_then(win::process_name_of_hwnd_value)
+                } else {
+                    win::process_name_at_point(rx, ry)
+                };
+                let cfg = self.shared.config.read().unwrap().clone();
+                let (method, is_explicit) = match resolve_method(
+                    a.get("method").and_then(|v| v.as_str()),
+                    target_proc.as_deref(),
+                    &cfg,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return err(e),
+                };
                 let button = gs("button", "left");
                 let clicks = gi("clicks", 1);
-                match input::click(rx, ry, &button, clicks) {
-                    Ok(()) => text(format!("clicked {button} x{clicks} at real ({rx}, {ry})")),
-                    Err(e) => err(e),
+                let mut ref_note = String::new();
+                let (mut px, mut py) = (rx, ry);
+                if has_ref {
+                    match crate::uia::resolve_ref_point(&ref_s) {
+                        Ok(res) => {
+                            px = res.center.0;
+                            py = res.center.1;
+                            ref_note = format!(
+                                " [ref {ref_s} resolved{}]",
+                                if res.moved { ", element had moved" } else { "" }
+                            );
+                        }
+                        Err(e) => return err(e),
+                    }
                 }
+                let click_result = match method {
+                    "uia" => {
+                        let uia_res = if has_ref {
+                            crate::uia::click_ref(&ref_s)
+                        } else {
+                            crate::uia::click_at_point(px, py)
+                        };
+                        match uia_res {
+                            Ok(desc) => text(format!(
+                                "clicked at real ({px}, {py}) [method=uia ({desc})]{ref_note}"
+                            )),
+                            Err(e) => {
+                                if is_explicit {
+                                    err(format!("method=uia failed: {e}"))
+                                } else {
+                                    match input::click(px, py, &button, clicks) {
+                                        Ok(()) => text(format!(
+                                            "clicked {button} x{clicks} at real ({px}, {py}) [method=sendinput (uia preferred but unavailable: {e})]{ref_note}"
+                                        )),
+                                        Err(e2) => err(e2),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "message" => match input::client_at_point(px, py) {
+                        Some((hwnd, cx, cy)) => {
+                            match input::click_message(hwnd, cx, cy, &button, clicks) {
+                                Ok(()) => text(format!(
+                                    "clicked {button} x{clicks} at real ({px}, {py}) [method=message]{ref_note}"
+                                )),
+                                Err(e) => err(e),
+                            }
+                        }
+                        None => err("method=message: no window at point".to_string()),
+                    },
+                    _ => match input::click(px, py, &button, clicks) {
+                        Ok(()) => text(format!(
+                            "clicked {button} x{clicks} at real ({px}, {py}) [method=sendinput]{ref_note}"
+                        )),
+                        Err(e) => err(e),
+                    },
+                };
+                if mark_ref.is_some() && click_result.is_error != Some(true) {
+                    self.shared.ack_mark_capture(session);
+                }
+                click_result
             }
             "drag" => {
                 let real = gb("real_coordinates", false);
                 let (rx1, ry1) = self.shared.to_real_explicit(gi("x1", 0), gi("y1", 0), real);
                 let (rx2, ry2) = self.shared.to_real_explicit(gi("x2", 0), gi("y2", 0), real);
-                match input::drag(rx1, ry1, rx2, ry2, gf("duration", 0.5)) {
-                    Ok(()) => text(format!("dragged real ({rx1}, {ry1}) -> ({rx2}, {ry2})")),
-                    Err(e) => err(e),
+                let cfg = self.shared.config.read().unwrap().clone();
+                let (method, is_explicit) = match resolve_method(
+                    a.get("method").and_then(|v| v.as_str()),
+                    win::process_name_at_point(rx1, ry1).as_deref(),
+                    &cfg,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return err(e),
+                };
+                if method == "uia" && is_explicit {
+                    return err("method=uia is not supported for drag".to_string());
+                }
+                let duration = gf("duration", 0.5);
+                match method {
+                    "message" => match input::client_at_point(rx1, ry1) {
+                        Some((hwnd, cx1, cy1)) => {
+                            let (cx2, cy2) =
+                                input::to_client(hwnd, rx2, ry2).unwrap_or((cx1, cy1));
+                            input::drag_message(hwnd, cx1, cy1, cx2, cy2, duration);
+                            text(format!(
+                                "dragged real ({rx1}, {ry1}) -> ({rx2}, {ry2}) [method=message]"
+                            ))
+                        }
+                        None => err("method=message: no window at drag start point".to_string()),
+                    },
+                    _ => {
+                        let suffix = if method == "uia" {
+                            " [method=sendinput (uia preferred but unsupported here)]"
+                        } else {
+                            " [method=sendinput]"
+                        };
+                        match input::drag(rx1, ry1, rx2, ry2, duration) {
+                            Ok(()) => text(format!(
+                                "dragged real ({rx1}, {ry1}) -> ({rx2}, {ry2}){suffix}"
+                            )),
+                            Err(e) => err(e),
+                        }
+                    }
                 }
             }
             "scroll" => {
@@ -531,18 +1838,175 @@ impl CuServer {
                     None
                 };
                 let amount = gi("amount", 0);
-                match input::scroll(amount, at) {
-                    Ok(()) => text(format!("scrolled {amount}")),
-                    Err(e) => err(e),
+                let cfg = self.shared.config.read().unwrap().clone();
+                let target_proc = match at {
+                    Some((px, py)) => win::process_name_at_point(px, py),
+                    None => win::foreground_process_name(),
+                };
+                let (method, is_explicit) = match resolve_method(
+                    a.get("method").and_then(|v| v.as_str()),
+                    target_proc.as_deref(),
+                    &cfg,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return err(e),
+                };
+                if method == "uia" && is_explicit {
+                    return err("method=uia is not supported for scroll".to_string());
+                }
+                match method {
+                    "message" => {
+                        let (hwnd, sx, sy) = match at {
+                            Some((px, py)) => match input::client_at_point(px, py) {
+                                Some((h, _, _)) => (h, px, py),
+                                None => {
+                                    return err(
+                                        "method=message: no window at point".to_string(),
+                                    )
+                                }
+                            },
+                            None => {
+                                let h = win::foreground_hwnd();
+                                if h == 0 {
+                                    return err(
+                                        "method=message: no foreground window".to_string(),
+                                    );
+                                }
+                                let (cx, cy) = win::cursor_pos();
+                                (h, cx, cy)
+                            }
+                        };
+                        input::scroll_message(hwnd, sx, sy, amount);
+                        text(format!("scrolled {amount} [method=message]"))
+                    }
+                    _ => {
+                        let suffix = if method == "uia" {
+                            " [method=sendinput (uia preferred but unsupported here)]"
+                        } else {
+                            " [method=sendinput]"
+                        };
+                        match input::scroll(amount, at) {
+                            Ok(()) => text(format!("scrolled {amount}{suffix}")),
+                            Err(e) => err(e),
+                        }
+                    }
                 }
             }
-            "key_press" => match input::key_press(&gs("keys", "")) {
-                Ok(joined) => text(format!("pressed {joined}")),
-                Err(e) => err(e),
+            "key_press" => {
+                let cfg = self.shared.config.read().unwrap().clone();
+                let (method, is_explicit) = match resolve_method(
+                    a.get("method").and_then(|v| v.as_str()),
+                    win::foreground_process_name().as_deref(),
+                    &cfg,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return err(e),
+                };
+                if method == "uia" && is_explicit {
+                    return err("method=uia is not supported for key_press".to_string());
+                }
+                match method {
+                    "message" => {
+                        let hwnd = crate::uia::focused_native_hwnd()
+                            .ok()
+                            .filter(|h| *h != 0)
+                            .unwrap_or_else(win::foreground_hwnd);
+                        if hwnd == 0 {
+                            return err("method=message: no foreground window".to_string());
+                        }
+                        match input::key_message(hwnd, &gs("keys", "")) {
+                            Ok(joined) => text(format!("pressed {joined} [method=message]")),
+                            Err(e) => err(e),
+                        }
+                    }
+                    _ => {
+                        let suffix = if method == "uia" {
+                            " [method=sendinput (uia preferred but unsupported here)]"
+                        } else {
+                            " [method=sendinput]"
+                        };
+                        match input::key_press(&gs("keys", "")) {
+                            Ok(joined) => text(format!("pressed {joined}{suffix}")),
+                            Err(e) => err(e),
+                        }
+                    }
+                }
             },
-            "type_text" => match input::type_text(&gs("text", "")) {
-                Ok(n) => text(format!("pasted {n} chars")),
-                Err(e) => err(e),
+            "type_text" => {
+                let cfg = self.shared.config.read().unwrap().clone();
+                let (method, is_explicit) = match resolve_method(
+                    a.get("method").and_then(|v| v.as_str()),
+                    win::foreground_process_name().as_deref(),
+                    &cfg,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return err(e),
+                };
+                if method == "uia" && is_explicit {
+                    return err("method=uia is not supported for type_text".to_string());
+                }
+                match method {
+                    "message" => {
+                        let hwnd = crate::uia::focused_native_hwnd()
+                            .ok()
+                            .filter(|h| *h != 0)
+                            .unwrap_or_else(win::foreground_hwnd);
+                        if hwnd == 0 {
+                            return err("method=message: no foreground window".to_string());
+                        }
+                        let n = input::type_message(hwnd, &gs("text", ""));
+                        text(format!("typed {n} chars [method=message]"))
+                    }
+                    _ => {
+                        let suffix = if method == "uia" {
+                            " [method=sendinput (uia preferred but unsupported here)]"
+                        } else {
+                            " [method=sendinput]"
+                        };
+                        match input::type_text(&gs("text", "")) {
+                            Ok(n) => text(format!("typed {n} chars{suffix}")),
+                            Err(e) => err(e),
+                        }
+                    }
+                }
+            },
+            "paste_text" => {
+                let cfg = self.shared.config.read().unwrap().clone();
+                let (method, is_explicit) = match resolve_method(
+                    a.get("method").and_then(|v| v.as_str()),
+                    win::foreground_process_name().as_deref(),
+                    &cfg,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return err(e),
+                };
+                if method == "uia" && is_explicit {
+                    return err("method=uia is not supported for paste_text".to_string());
+                }
+                match method {
+                    "message" => {
+                        let hwnd = crate::uia::focused_native_hwnd()
+                            .ok()
+                            .filter(|h| *h != 0)
+                            .unwrap_or_else(win::foreground_hwnd);
+                        if hwnd == 0 {
+                            return err("method=message: no foreground window".to_string());
+                        }
+                        let n = input::type_message(hwnd, &gs("text", ""));
+                        text(format!("typed {n} chars [method=message]"))
+                    }
+                    _ => {
+                        let suffix = if method == "uia" {
+                            " [method=sendinput (uia preferred but unsupported here)]"
+                        } else {
+                            " [method=sendinput]"
+                        };
+                        match input::paste_text(&gs("text", "")) {
+                            Ok(n) => text(format!("pasted {n} chars{suffix}")),
+                            Err(e) => err(e),
+                        }
+                    }
+                }
             },
             "list_windows" => {
                 let list: Vec<Value> = win::list_windows()
@@ -551,10 +2015,76 @@ impl CuServer {
                     .collect();
                 text(Value::Array(list).to_string())
             }
-            "focus_window" => match win::focus_window(&gs("title", "")) {
-                Ok(msg) => text(msg),
-                Err(e) => err(e),
+            "focus_window" => {
+                let hwnd = gi("hwnd", 0);
+                if hwnd != 0 {
+                    let title = win::list_windows()
+                        .into_iter()
+                        .find(|(h, _)| *h == hwnd as isize)
+                        .map(|(_, t)| t)
+                        .unwrap_or_default();
+                    if title.is_empty() {
+                        err(format!("no window with hwnd {hwnd}"))
+                    } else if win::raise_window(hwnd as isize) {
+                        text(format!("focused '{title}' (hwnd {hwnd})"))
+                    } else {
+                        err(format!(
+                            "SetForegroundWindow failed for '{title}' (Windows foreground lock); \
+                             clicking a visible area of the window raises it instead"
+                        ))
+                    }
+                } else {
+                    match win::focus_window(&gs("title", "")) {
+                        Ok(msg) => text(msg),
+                        Err(e) => err(e),
+                    }
+                }
             },
+            "read_window" => {
+                let hwnd = if a.get("hwnd").and_then(|v| v.as_i64()).is_some() {
+                    gi("hwnd", 0) as isize
+                } else if !gs("title", "").is_empty() {
+                    let title = gs("title", "");
+                    match win::list_windows()
+                        .into_iter()
+                        .find(|(_, t)| t.to_lowercase().contains(&title.to_lowercase()))
+                    {
+                        Some((h, _)) => h,
+                        None => {
+                            return err(format!(
+                                "no window with a title containing '{title}' (or pass hwnd from list_windows)"
+                            ))
+                        }
+                    }
+                } else {
+                    0
+                };
+                let max_depth = gi("max_depth", 8).clamp(1, 32) as usize;
+                let max_items = gi("max_items", 500).clamp(1, 5000) as usize;
+                match crate::uia::read_window(hwnd, max_depth, max_items) {
+                    Ok(s) => {
+                        let mut v: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
+                        let foreground = win::foreground_hwnd() == hwnd;
+                        let covered = match crate::capture::window_rect(hwnd) {
+                            Some((x, y, w, h)) => {
+                                let cx = x + w / 2;
+                                let cy = y + h / 2;
+                                win::window_at_point(cx, cy) != Some(hwnd)
+                            }
+                            None => false,
+                        };
+                        if let Value::Object(ref mut m) = v {
+                            m.insert("foreground".to_string(), Value::Bool(foreground));
+                            m.insert(
+                                "covered_at_center".to_string(),
+                                Value::Bool(covered),
+                            );
+                        }
+                        text(v.to_string())
+                    }
+                    Err(e) => err(e),
+                }
+            }
             "list_elements" => {
                 let hwnd = if a.get("hwnd").and_then(|v| v.as_i64()).is_some() {
                     gi("hwnd", 0) as isize
@@ -575,8 +2105,23 @@ impl CuServer {
                 let max_depth = gi("max_depth", 8).clamp(1, 32) as usize;
                 let max_items = gi("max_items", 500).clamp(1, 5000) as usize;
                 let prune = a.get("prune").and_then(|v| v.as_bool()).unwrap_or(true);
+                let diff = a.get("diff").and_then(|v| v.as_bool()).unwrap_or(false);
+                if diff {
+                    return match diff_snapshot(&self.shared, session, hwnd, max_depth, max_items) {
+                        Ok(v) => text(v.to_string()),
+                        Err(e) => err(e),
+                    };
+                }
                 match uia::list_elements(hwnd, max_depth, max_items, prune) {
-                    Ok(s) => text(s),
+                    Ok(s) => match serde_json::from_str::<Value>(&s) {
+                        Ok(mut v) => {
+                            if let Some(o) = v.as_object_mut() {
+                                o.insert("foreground".to_string(), foreground_json(&crate::presence::sample()));
+                            }
+                            text(v.to_string())
+                        }
+                        Err(_) => text(s),
+                    },
                     Err(e) => err(e),
                 }
             }
@@ -585,11 +2130,11 @@ impl CuServer {
                 Err(e) => err(e),
             },
             "invoke_element" => match uia::invoke_element(&gs("ref", ""), &gs("pattern", "invoke")) {
-                Ok(s) => text(s),
+                Ok(s) => text(format!("{s} [method=uia]")),
                 Err(e) => err(e),
             },
             "set_element_value" => match uia::set_element_value(&gs("ref", ""), &gs("value", "")) {
-                Ok(s) => text(s),
+                Ok(s) => text(format!("{s} [method=uia]")),
                 Err(e) => err(e),
             },
             "exec" => match crate::exec::exec_oneshot(
@@ -644,35 +2189,168 @@ impl CuServer {
                     .get("length")
                     .and_then(|v| v.as_i64())
                     .map(|l| l.max(0) as u64);
-                match crate::files::read_file(&cfg, &gs("path", ""), gi("offset", 0).max(0) as u64, length) {
-                    Ok(r) => text(json!({
-                        "path": r.path.display().to_string(),
-                        "offset": r.offset,
-                        "data_b64": base64::engine::general_purpose::STANDARD.encode(&r.data),
-                        "bytes_read": r.data.len(),
-                        "total_size": r.total_size,
-                        "eof": r.eof,
-                    })
-                    .to_string()),
+                let window =
+                    std::time::Duration::from_secs(cfg.transfer_resume_window_s.max(1));
+                let tid = {
+                    let raw_id = gs("transfer_id", "");
+                    if raw_id.trim().is_empty() {
+                        self.shared.transfers.fresh_id()
+                    } else {
+                        raw_id
+                    }
+                };
+                // No offset arg + known transfer id = resume from
+                // the last acknowledged chunk (C8).
+                let offset = match a.get("offset") {
+                    Some(_) => gi("offset", 0).max(0) as u64,
+                    None => self.shared.transfers.acked(&tid, window).unwrap_or(0),
+                };
+                match crate::files::read_file(&cfg, &gs("path", ""), offset, length) {
+                    Ok(r) => {
+                        let acked = self.shared.transfers.note(
+                            &tid,
+                            &r.path,
+                            r.offset,
+                            r.offset + r.data.len() as u64,
+                            r.total_size,
+                            window,
+                        );
+                        let mut obj = json!({
+                            "path": r.path.display().to_string(),
+                            "offset": r.offset,
+                            "data_b64": base64::engine::general_purpose::STANDARD.encode(&r.data),
+                            "bytes_read": r.data.len(),
+                            "total_size": r.total_size,
+                            "eof": r.eof,
+                            "chunk_sha256": crate::tokens::hash_bytes(&r.data),
+                            "transfer_id": tid,
+                            "acked_offset": acked,
+                        });
+                        if r.eof {
+                            match crate::files::file_sha256(&r.path) {
+                                Ok(h) => obj["file_sha256"] = json!(h),
+                                Err(e) => obj["file_sha256_error"] = json!(e),
+                            }
+                        }
+                        text(obj.to_string())
+                    }
                     Err(e) => err(e),
                 }
             }
             "write_file" => {
                 let cfg = self.shared.config.read().unwrap().clone();
+                let confirm_protected = a.get("confirm_protected")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let window =
+                    std::time::Duration::from_secs(cfg.transfer_resume_window_s.max(1));
+                let tid = {
+                    let raw_id = gs("transfer_id", "");
+                    if raw_id.trim().is_empty() {
+                        self.shared.transfers.fresh_id()
+                    } else {
+                        raw_id
+                    }
+                };
+                let expected_total = gi("total_size", 0).max(0) as u64;
+                // No offset arg + known transfer id = resume where
+                // the last acknowledged chunk ended (C8).
+                let off = match a.get("offset") {
+                    Some(_) => gi("offset", 0).max(0) as u64,
+                    None => self.shared.transfers.acked(&tid, window).unwrap_or(0),
+                };
                 match crate::files::write_file(
                     &cfg,
                     &gs("path", ""),
                     &gs("data", ""),
-                    gi("offset", 0).max(0) as u64,
+                    off,
+                    confirm_protected,
                 ) {
-                    Ok((path, wrote, total)) => text(json!({
-                        "path": path.display().to_string(),
-                        "wrote": wrote,
-                        "offset": gi("offset", 0).max(0),
-                        "total_size": total,
-                    })
-                    .to_string()),
+                    Ok((path, wrote, total, detail, chunk_hash)) => {
+                        let acked = self.shared.transfers.note(
+                            &tid,
+                            &path,
+                            off,
+                            off + wrote as u64,
+                            expected_total,
+                            window,
+                        );
+                        let mut obj = json!({
+                            "path": path.display().to_string(),
+                            "wrote": wrote,
+                            "offset": off,
+                            "total_size": total,
+                            "chunk_sha256": chunk_hash,
+                            "transfer_id": tid,
+                            "acked_offset": acked,
+                        });
+                        if expected_total > 0 && off + wrote as u64 >= expected_total {
+                            match crate::files::file_sha256(&path) {
+                                Ok(h) => obj["file_sha256"] = json!(h),
+                                Err(e) => obj["file_sha256_error"] = json!(e),
+                            }
+                        }
+                        if !detail.is_empty() {
+                            obj["detail"] = json!(detail);
+                        }
+                        text(obj.to_string())
+                    }
                     Err(e) => err(e),
+                }
+            }
+            "delete_file" => {
+                let cfg = self.shared.config.read().unwrap().clone();
+                if eff_profile == crate::config::Profile::Observe {
+                    err("REFUSED: profile 'observe' is read-only; delete_file is not allowed".to_string())
+                } else {
+                    let recursive = a.get("recursive")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let confirm_protected = a.get("confirm_protected")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    match crate::files::delete_file(
+                        &cfg,
+                        &gs("path", ""),
+                        recursive,
+                        confirm_protected,
+                    ) {
+                        Ok(out) => {
+                            let mut obj = json!({
+                                "deleted": out.path.display().to_string(),
+                                "files_removed": out.files_removed,
+                            });
+                            if let Some(q) = &out.quarantined_to {
+                                obj["quarantined_to"] = json!(q.display().to_string());
+                            }
+                            if !out.detail.is_empty() {
+                                obj["detail"] = json!(out.detail);
+                            }
+                            text(obj.to_string())
+                        }
+                        Err(e) => err(e),
+                    }
+                }
+            }
+            "restore_quarantined" => {
+                let cfg = self.shared.config.read().unwrap().clone();
+                if eff_profile == crate::config::Profile::Observe {
+                    err("REFUSED: profile 'observe' is read-only; restore_quarantined is not allowed".to_string())
+                } else {
+                    let confirm_protected = a.get("confirm_protected")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    match crate::files::restore_quarantined(
+                        &cfg,
+                        &gs("quarantine_path", ""),
+                        &gs("dest", ""),
+                        confirm_protected,
+                    ) {
+                        Ok(dest) => text(
+                            json!({"restored_to": dest.display().to_string()}).to_string(),
+                        ),
+                        Err(e) => err(e),
+                    }
                 }
             }
             "list_dir" => {
@@ -691,15 +2369,215 @@ impl CuServer {
                     Err(e) => err(e),
                 }
             }
-            "clipboard_get" => match input::clipboard_get_text() {
-                Ok(t) => text(json!({"text": t}).to_string()),
+            "input_batch" => {
+                let steps_raw = a.get("steps").and_then(|v| v.as_array());
+                let Some(raw_steps) = steps_raw else {
+                    return err("input_batch requires a steps array".to_string());
+                };
+                if raw_steps.is_empty() || raw_steps.len() > 100 {
+                    return err("input_batch steps must contain 1..=100 steps".to_string());
+                }
+                let mut steps: Vec<(String, Option<Map<String, Value>>)> = Vec::new();
+                for s in raw_steps {
+                    let tool = s
+                        .get("tool")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let sargs = s.get("args").and_then(|v| v.as_object()).cloned();
+                    steps.push((tool, sargs));
+                }
+                let cfg = self.shared.config.read().unwrap().clone();
+                let outcomes = execute_steps(&steps, cancel, |tool, sargs| {
+                    if !batch_tool_allowed(tool) {
+                        return Err(format!("tool '{tool}' is not allowed in input_batch"));
+                    }
+                    if tool == "delay" {
+                        let secs = sargs
+                            .and_then(|m| m.get("seconds"))
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0)
+                            .clamp(0.0, 60.0);
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_secs_f64(secs);
+                        while std::time::Instant::now() < deadline {
+                            if cancel() {
+                                return Err("cancelled".to_string());
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        return Ok(format!("delayed {secs:.2}s"));
+                    }
+                    if let Some(reason) = self.profile_check(tool, sargs, &cfg, eff_profile, eff_allow) {
+                        return Err(reason);
+                    }
+                    let result = self.dispatch_body(tool, sargs, cancel, session, cred);
+                    let detail: String = result
+                        .content
+                        .iter()
+                        .filter_map(|c| match c {
+                            ContentBlock::Text(t) => Some(t.text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    let detail: String = detail.chars().take(500).collect();
+                    if result.is_error == Some(true) {
+                        Err(detail)
+                    } else {
+                        Ok(detail)
+                    }
+                });
+                let failed_step = outcomes
+                    .iter()
+                    .position(|o| o.status == "failed")
+                    .map(|i| i as i64);
+                let completed = outcomes.iter().filter(|o| o.status == "ok").count();
+                let steps_json: Vec<Value> = outcomes
+                    .iter()
+                    .map(|o| json!({"tool": o.tool, "status": o.status, "detail": o.detail}))
+                    .collect();
+                text(json!({
+                    "steps": steps_json,
+                    "completed": completed,
+                    "failed_step": failed_step,
+                })
+                .to_string())
+            }
+            "subscribe" => {
+                let topics: Vec<String> = a
+                    .get("topics")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if topics.is_empty() {
+                    return err("subscribe requires a non-empty topics array".to_string());
+                }
+                let bad: Vec<&str> = topics
+                    .iter()
+                    .map(|s| s.as_str())
+                    .filter(|t| !crate::events::KNOWN_TOPICS.contains(t))
+                    .collect();
+                if !bad.is_empty() {
+                    return err(format!("unknown event topics: {bad:?}"));
+                }
+                let region = a.get("region").and_then(|v| v.as_object()).map(|o| {
+                    let gi = |k: &str| o.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    [gi("x"), gi("y"), gi("width"), gi("height")]
+                });
+                let threshold = a
+                    .get("threshold")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.05)
+                    .clamp(0.0, 1.0);
+                let subscribed = self.shared.subscribe(
+                    session,
+                    crate::events::SubscriptionSet {
+                        topics: topics.into_iter().collect(),
+                        region,
+                        threshold,
+                    },
+                );
+                text(json!({"subscribed": subscribed, "session": session}).to_string())
+            }
+            "unsubscribe" => {
+                let topics = a.get("topics").and_then(|v| v.as_array()).map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect::<Vec<_>>()
+                });
+                let remaining = self.shared.unsubscribe(session, topics);
+                text(json!({"subscribed": remaining, "session": session}).to_string())
+            }
+            "clipboard_get" => match crate::clipboard::get() {
+                Ok(snap) => {
+                    let mut obj = json!({
+                        "formats": {
+                            "text": snap.text.is_some(),
+                            "image": snap.image_png.is_some(),
+                            "files": snap.files.is_some(),
+                        },
+                        "format_names": snap
+                            .formats
+                            .iter()
+                            .map(|(_, n)| n.clone())
+                            .collect::<Vec<_>>(),
+                    });
+                    if let Some(t) = &snap.text {
+                        obj["text"] = json!(t);
+                    }
+                    if let Some(f) = &snap.files {
+                        obj["files"] = json!(f);
+                    }
+                    let mut blocks = vec![ContentBlock::text(obj.to_string())];
+                    if let Some(png) = &snap.image_png {
+                        blocks.push(ContentBlock::image(
+                            base64::engine::general_purpose::STANDARD.encode(png),
+                            "image/png",
+                        ));
+                    }
+                    CallToolResult::success(blocks)
+                }
                 Err(e) => err(e),
             },
             "clipboard_set" => {
-                let t = gs("text", "");
-                match input::clipboard_set_text(&t) {
-                    Ok(()) => text(format!("clipboard set ({} chars)", t.chars().count())),
-                    Err(e) => err(e),
+                use base64::Engine;
+                let has_text = a.get("text").is_some();
+                let has_image = a.get("image_png_base64").is_some();
+                let has_files = a.get("files").is_some();
+                match (has_text, has_image, has_files) {
+                    (true, false, false) => {
+                        let t = gs("text", "");
+                        match input::clipboard_set_text(&t) {
+                            Ok(()) => text(
+                                json!({"format": "text", "chars": t.chars().count()}).to_string(),
+                            ),
+                            Err(e) => err(e),
+                        }
+                    }
+                    (false, true, false) => {
+                        let b64 = gs("image_png_base64", "");
+                        let cleaned: String =
+                            b64.chars().filter(|c| !c.is_whitespace()).collect();
+                        match base64::engine::general_purpose::STANDARD.decode(&cleaned) {
+                            Ok(bytes) => match crate::clipboard::set_image_png(&bytes) {
+                                Ok((w, h)) => text(
+                                    json!({"format": "image", "width": w, "height": h}).to_string(),
+                                ),
+                                Err(e) => err(e),
+                            },
+                            Err(e) => err(format!("image_png_base64 decode: {e}")),
+                        }
+                    }
+                    (false, false, true) => {
+                        let paths: Vec<String> = a
+                            .get("files")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if paths.is_empty() {
+                            err("clipboard_set files must be a non-empty array of path strings".to_string())
+                        } else {
+                            match crate::clipboard::set_files(&paths) {
+                                Ok(()) => text(
+                                    json!({"format": "files", "count": paths.len(), "files": paths})
+                                        .to_string(),
+                                ),
+                                Err(e) => err(e),
+                            }
+                        }
+                    }
+                    _ => err(
+                        "clipboard_set needs exactly one of: text, image_png_base64, files".to_string(),
+                    ),
                 }
             }
             "find_text" => {
@@ -710,6 +2588,16 @@ impl CuServer {
                     let target = Self::capture_target(a);
                     match capture::grab_fullres(&target) {
                         Ok((img, ox, oy)) => {
+                            // Kept only for a non-region-only vision
+                            // escalation (B8); no clone otherwise.
+                            let full_img = {
+                                let c = self.shared.config.read().unwrap();
+                                if c.vision_enabled && !c.vision_region_only {
+                                    Some(img.clone())
+                                } else {
+                                    None
+                                }
+                            };
                             let (mut work, mut crop_ox, mut crop_oy) = (img, 0i32, 0i32);
                             if let Some(r) = a.get("region").and_then(|v| v.as_object()) {
                                 let ri = |obj: &Map<String, Value>, k: &str, d: i64| {
@@ -733,8 +2621,105 @@ impl CuServer {
                                 crop_ox = ix as i32;
                                 crop_oy = iy as i32;
                             }
-                            match crate::ocr::find_text(&work, &query) {
-                                Ok(matches) => {
+                            match crate::ocr::find_text_with_stats(&work, &query) {
+                                Ok((matches, total_words)) => {
+                                    let cfg_now =
+                                        self.shared.config.read().unwrap().clone();
+                                    let explicit = a
+                                        .get("escalate")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false);
+                                    if matches.is_empty()
+                                        && crate::vision::should_escalate(
+                                            &cfg_now,
+                                            explicit,
+                                            true,
+                                            total_words == 0,
+                                        )
+                                    {
+                                        let (send_img, off_x, off_y) =
+                                            if cfg_now.vision_region_only {
+                                                (
+                                                    &work,
+                                                    ox as f64 + crop_ox as f64,
+                                                    oy as f64 + crop_oy as f64,
+                                                )
+                                            } else {
+                                                match &full_img {
+                                                    Some(f) => (f, ox as f64, oy as f64),
+                                                    None => (
+                                                        &work,
+                                                        ox as f64 + crop_ox as f64,
+                                                        oy as f64 + crop_oy as f64,
+                                                    ),
+                                                }
+                                            };
+                                        match crate::vision::escalate(
+                                            &cfg_now, send_img, &query,
+                                        ) {
+                                            Ok(ans) => {
+                                                if cfg_now.audit_enabled {
+                                                    crate::audit::log_full(
+                                                        &self.shared.audit_path,
+                                                        "find_text",
+                                                        eff_profile.as_str(),
+                                                        "vision_escalation",
+                                                        &json!(format!(
+                                                            "query={query:?} region={}x{} endpoint={}",
+                                                            send_img.width(),
+                                                            send_img.height(),
+                                                            crate::vision::endpoint_host(
+                                                                &cfg_now.vision_endpoint,
+                                                            ),
+                                                        )),
+                                                        None,
+                                                        false,
+                                                    );
+                                                }
+                                                let r1 =
+                                                    |v: f64| (v * 10.0).round() / 10.0;
+                                                let list: Vec<Value> = if ans.found {
+                                                    let cx = off_x + ans.x.unwrap_or(0.0);
+                                                    let cy = off_y + ans.y.unwrap_or(0.0);
+                                                    vec![json!({
+                                                        "text": ans.text.unwrap_or_default(),
+                                                        "x": r1(cx),
+                                                        "y": r1(cy),
+                                                        "width": 0.0,
+                                                        "height": 0.0,
+                                                        "center_x": r1(cx),
+                                                        "center_y": r1(cy),
+                                                        "source": "vision",
+                                                    })]
+                                                } else {
+                                                    Vec::new()
+                                                };
+                                                return text(json!({
+                                                    "query": query,
+                                                    "target": target.describe(),
+                                                    "origin_x": ox,
+                                                    "origin_y": oy,
+                                                    "matches": list,
+                                                    "source": "vision",
+                                                    "escalated": true,
+                                                })
+                                                .to_string());
+                                            }
+                                            Err(e) => {
+                                                return text(json!({
+                                                    "query": query,
+                                                    "target": target.describe(),
+                                                    "origin_x": ox,
+                                                    "origin_y": oy,
+                                                    "matches": Vec::<Value>::new(),
+                                                    "source": "local",
+                                                    "escalated": false,
+                                                    "vision_error": e,
+                                                })
+                                                .to_string());
+                                            }
+                                        }
+                                    }
                                     let list: Vec<Value> = matches
                                         .iter()
                                         .map(|m| {
@@ -755,6 +2740,7 @@ impl CuServer {
                                         "target": target.describe(),
                                         "origin_x": ox, "origin_y": oy,
                                         "matches": list,
+                                        "source": "local",
                                     })
                                     .to_string())
                                 }
@@ -763,6 +2749,259 @@ impl CuServer {
                         }
                         Err(e) => err(format!("find_text capture failed: {e}")),
                     }
+                }
+            }
+            "wait_for_window" => {
+                let want_title = { let t = gs("title", ""); (!t.trim().is_empty()).then_some(t) };
+                let want_process = { let t = gs("process", ""); (!t.trim().is_empty()).then_some(t) };
+                if want_title.is_none() && want_process.is_none() {
+                    err("wait_for_window requires title and/or process".to_string())
+                } else {
+                    let disappear = gs("mode", "appear").eq_ignore_ascii_case("disappear");
+                    let timeout_s = gf("timeout_s", 30.0).clamp(0.0, 600.0);
+                    let poll_ms = gi("poll_ms", 250).clamp(50, 5000) as u64;
+                    let find = |want_title: &Option<String>, want_process: &Option<String>| -> Option<Value> {
+                        for (hwnd, title) in win::list_windows() {
+                            let proc = win::process_name_of_hwnd_value(hwnd);
+                            if crate::waits::window_matches(&title, proc.as_deref(), want_title.as_deref(), want_process.as_deref()) {
+                                return Some(json!({"hwnd": hwnd, "title": title, "process": proc}));
+                            }
+                        }
+                        None
+                    };
+                    let (outcome, stats) = crate::waits::poll_until(
+                        std::time::Duration::from_secs_f64(timeout_s),
+                        std::time::Duration::from_millis(poll_ms),
+                        cancel,
+                        || {
+                            let m = find(&want_title, &want_process);
+                            if disappear {
+                                if m.is_none() { Some(Value::Null) } else { None }
+                            } else { m }
+                        },
+                    );
+                    match outcome {
+                        crate::waits::WaitOutcome::Satisfied(w) => text(json!({
+                            "satisfied": true, "outcome": "matched",
+                            "mode": if disappear { "disappear" } else { "appear" },
+                            "polls": stats.polls, "elapsed_ms": stats.elapsed_ms, "window": w,
+                        }).to_string()),
+                        crate::waits::WaitOutcome::Cancelled => err(json!({
+                            "cancelled": true, "outcome": "cancelled",
+                            "polls": stats.polls, "elapsed_ms": stats.elapsed_ms,
+                        }).to_string()),
+                        crate::waits::WaitOutcome::Timeout => timeout_capture(
+                            &capture::CaptureTarget::Primary,
+                            json!({
+                                "mode": if disappear { "disappear" } else { "appear" },
+                                "polls": stats.polls, "elapsed_ms": stats.elapsed_ms,
+                                "title": want_title, "process": want_process,
+                            }).as_object().cloned().unwrap_or_default()),
+                    }
+                }
+            }
+            "wait_for_process" => {
+                let want = gs("process", "");
+                if want.trim().is_empty() {
+                    err("wait_for_process requires process".to_string())
+                } else {
+                    let mode_raw = gs("mode", "appear").to_lowercase();
+                    let disappear = matches!(mode_raw.as_str(), "disappear" | "exit");
+                    let timeout_s = gf("timeout_s", 30.0).clamp(0.0, 600.0);
+                    let poll_ms = gi("poll_ms", 250).clamp(50, 5000) as u64;
+                    let want_norm = crate::waits::normalize_process_name(&want);
+                    let (outcome, stats) = crate::waits::poll_until(
+                        std::time::Duration::from_secs_f64(timeout_s),
+                        std::time::Duration::from_millis(poll_ms),
+                        cancel,
+                        || {
+                            let pids: Vec<u32> = crate::waits::enum_processes()
+                                .into_iter()
+                                .filter(|(_, n)| crate::waits::normalize_process_name(n) == want_norm)
+                                .map(|(pid, _)| pid)
+                                .collect();
+                            let found = !pids.is_empty();
+                            if disappear != found {
+                                Some(json!({"process": want, "pids": pids}))
+                            } else { None }
+                        },
+                    );
+                    match outcome {
+                        crate::waits::WaitOutcome::Satisfied(v) => text(json!({
+                            "satisfied": true, "outcome": "matched",
+                            "mode": if disappear { "disappear" } else { "appear" },
+                            "polls": stats.polls, "elapsed_ms": stats.elapsed_ms, "match": v,
+                        }).to_string()),
+                        crate::waits::WaitOutcome::Cancelled => err(json!({
+                            "cancelled": true, "outcome": "cancelled",
+                            "polls": stats.polls, "elapsed_ms": stats.elapsed_ms,
+                        }).to_string()),
+                        crate::waits::WaitOutcome::Timeout => timeout_capture(
+                            &capture::CaptureTarget::Primary,
+                            json!({
+                                "mode": if disappear { "disappear" } else { "appear" },
+                                "polls": stats.polls, "elapsed_ms": stats.elapsed_ms,
+                                "process": want,
+                            }).as_object().cloned().unwrap_or_default()),
+                    }
+                }
+            }            "wait_for_text" => {
+                let query = gs("text", "");
+                if query.trim().is_empty() {
+                    err("wait_for_text requires non-empty text".to_string())
+                } else {
+                    let disappear = gs("mode", "appear").eq_ignore_ascii_case("disappear");
+                    let source = gs("source", "auto").to_lowercase();
+                    let timeout_s = gf("timeout_s", 30.0).clamp(0.0, 600.0);
+                    let poll_ms = gi("poll_ms", 250).clamp(50, 5000) as u64;
+                    let target = Self::capture_target(a);
+                    let region = a.get("region").cloned();
+                    let hwnd_opt = a.get("hwnd").and_then(|v| v.as_i64()).filter(|h| *h != 0).map(|h| h as isize);
+                    let want_title = { let t = gs("title", ""); (!t.trim().is_empty()).then_some(t) };
+                    if source == "uia" && hwnd_opt.is_none() && want_title.is_none() {
+                        err("wait_for_text with source=uia requires hwnd or title".to_string())
+                    } else {
+                        let last_ocr: std::sync::Arc<std::sync::Mutex<String>> =
+                            std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+                        let probe_text = |disappear: bool| -> Option<Value> {
+                            let mut evidence: Option<Value> = None;
+                            let use_uia = source == "uia" || (source == "auto" && (hwnd_opt.is_some() || want_title.is_some()));
+                            if use_uia {
+                                let h_now = hwnd_opt.or_else(|| want_title.as_deref().and_then(|t| win::resolve_window(None, Some(t)).ok().map(|(h, _)| h)));
+                                if let Some(h) = h_now {
+                                    if crate::waits::uia_contains(h, &query) {
+                                        evidence = Some(json!({"source": "uia", "query": query}));
+                                    }
+                                }
+                            }
+                            if evidence.is_none() && source != "uia" {
+                                if let Ok((img, ox, oy)) = capture::grab_fullres(&target) {
+                                    let work = match &region {
+                                        Some(Value::Object(rmap)) => crate::waits::crop_real_region(&img, ox, oy, rmap),
+                                        _ => Some((img, 0, 0)),
+                                    };
+                                    if let Some((work, cx, cy)) = work {
+                                        if let Ok((matches_found, _, ocr_lines)) =
+                                            crate::ocr::find_text_full(&work, &query)
+                                        {
+                                            if let Ok(mut g) = last_ocr.lock() {
+                                                *g = ocr_lines
+                                                    .join(" | ")
+                                                    .chars()
+                                                    .take(400)
+                                                    .collect();
+                                            }
+                                            if let Some(m) = matches_found.first() {
+                                                evidence = Some(json!({
+                                                    "source": "ocr", "query": query,
+                                                    "match_text": m.text,
+                                                    "center_x": m.center_x() + ox as f64 + cx as f64,
+                                                    "center_y": m.center_y() + oy as f64 + cy as f64,
+                                                }));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if disappear {
+                                if evidence.is_none() { Some(json!({"query": query})) } else { None }
+                            } else { evidence }
+                        };
+                        let (outcome, stats) = crate::waits::poll_until(
+                            std::time::Duration::from_secs_f64(timeout_s),
+                            std::time::Duration::from_millis(poll_ms),
+                            cancel,
+                            || probe_text(disappear),
+                        );
+                        match outcome {
+                            crate::waits::WaitOutcome::Satisfied(v) => text(json!({
+                                "satisfied": true, "outcome": "matched",
+                                "mode": if disappear { "disappear" } else { "appear" },
+                                "polls": stats.polls, "elapsed_ms": stats.elapsed_ms, "evidence": v,
+                            }).to_string()),
+                            crate::waits::WaitOutcome::Cancelled => err(json!({
+                                "cancelled": true, "outcome": "cancelled",
+                                "polls": stats.polls, "elapsed_ms": stats.elapsed_ms,
+                            }).to_string()),
+                            crate::waits::WaitOutcome::Timeout => timeout_capture(
+                                &target,
+                                json!({
+                                    "mode": if disappear { "disappear" } else { "appear" },
+                                    "polls": stats.polls, "elapsed_ms": stats.elapsed_ms,
+                                    "query": query, "source": source,
+                                    "last_ocr_text": last_ocr
+                                        .lock()
+                                        .map(|g| g.clone())
+                                        .unwrap_or_default(),
+                                }).as_object().cloned().unwrap_or_default()),
+                        }
+                    }
+                }
+            }
+            "wait_for_change" => {
+                let mode_raw = gs("mode", "change").to_lowercase();
+                let settled = mode_raw == "settled";
+                let settled_s = gf("settled_s", 2.0).clamp(0.1, 600.0);
+                let timeout_s = gf("timeout_s", 30.0).clamp(0.0, 600.0);
+                let poll_ms = gi("poll_ms", 250).clamp(50, 5000) as u64;
+                let target = Self::capture_target(a);
+                let region = a.get("region").cloned();
+                let mut prev: Option<Vec<u8>> = None;
+                let mut last_change = std::time::Instant::now();
+                let mut last_diff: f64 = 0.0;
+                let (outcome, stats) = crate::waits::poll_until(
+                    std::time::Duration::from_secs_f64(timeout_s),
+                    std::time::Duration::from_millis(poll_ms),
+                    cancel,
+                    || {
+                        let Ok((img, ox, oy)) = capture::grab_fullres(&target) else { return None };
+                        let work = match &region {
+                            Some(Value::Object(rmap)) => match crate::waits::crop_real_region(&img, ox, oy, rmap) {
+                                Some((w, _, _)) => w,
+                                None => return None,
+                            },
+                            _ => img,
+                        };
+                        let cur = crate::waits::downsample_rgba(&work);
+                        let now = std::time::Instant::now();
+                        let Some(p) = &prev else {
+                            prev = Some(cur);
+                            last_change = now;
+                            return None;
+                        };
+                        let diff = crate::waits::mean_abs_diff(p, &cur);
+                        last_diff = diff;
+                        let changed = diff > 1.0;
+                        if changed {
+                            last_change = now;
+                        }
+                        prev = Some(cur);
+                        if settled {
+                            if now.duration_since(last_change).as_secs_f64() >= settled_s {
+                                Some(json!({"diff": diff}))
+                            } else { None }
+                        } else if changed {
+                            Some(json!({"diff": diff}))
+                        } else { None }
+                    },
+                );
+                match outcome {
+                    crate::waits::WaitOutcome::Satisfied(v) => text(json!({
+                        "satisfied": true, "outcome": "matched",
+                        "mode": if settled { "settled" } else { "change" },
+                        "polls": stats.polls, "elapsed_ms": stats.elapsed_ms,
+                        "evidence": v, "last_diff": last_diff,
+                    }).to_string()),
+                    crate::waits::WaitOutcome::Cancelled => err(json!({
+                        "cancelled": true, "outcome": "cancelled",
+                        "polls": stats.polls, "elapsed_ms": stats.elapsed_ms, "last_diff": last_diff,
+                    }).to_string()),
+                    crate::waits::WaitOutcome::Timeout => timeout_capture(
+                        &target,
+                        json!({
+                            "mode": if settled { "settled" } else { "change" },
+                            "polls": stats.polls, "elapsed_ms": stats.elapsed_ms, "last_diff": last_diff,
+                        }).as_object().cloned().unwrap_or_default()),
                 }
             }
             "window_list" => {
@@ -892,17 +3131,28 @@ impl CuServer {
     }
 }
 
+/// Guided-mode allowlist check against the effective allowlist
+/// (C7): a per-token list when the credential carries one, else
+/// the server list.
+fn eff_allows(cfg: &Config, eff_allow: Option<&[String]>, p: &str) -> bool {
+    match eff_allow {
+        Some(list) => list.iter().any(|x| x.eq_ignore_ascii_case(p)),
+        None => cfg.allows(p),
+    }
+}
+
 impl CuServer {
     fn dispatch_op(
         &self,
         name: &str,
         args: Option<&Map<String, Value>>,
         cfg: &Config,
+        eff_profile: Profile,
     ) -> (CallToolResult, &'static str) {
         let text = |s: String| CallToolResult::success(vec![ContentBlock::text(s)]);
         match name {
             "operation_begin" => {
-                if cfg.profile == Profile::Observe {
+                if eff_profile == Profile::Observe {
                     return (
                         text("REFUSED: profile 'observe' is read-only; operation_begin is not allowed".to_string()),
                         "refused",
@@ -916,6 +3166,7 @@ impl CuServer {
                 if cfg.require_local_arm {
                     let mut op = self.shared.op.lock().unwrap();
                     op.cancelled = false;
+                    op.ended = false;
                     op.active = false;
                     op.armed = false;
                     op.awaiting_arm = true;
@@ -929,6 +3180,7 @@ impl CuServer {
                 } else {
                     let mut op = self.shared.op.lock().unwrap();
                     op.cancelled = false;
+                    op.ended = false;
                     op.active = true;
                     op.flash_until = None;
                     op.last_call = Some(std::time::Instant::now());
@@ -946,6 +3198,7 @@ impl CuServer {
                     op.active = false;
                     op.awaiting_arm = false;
                     op.armed = false;
+                    op.ended = true;
                     op.cancelled
                 };
                 {
@@ -971,6 +3224,7 @@ impl CuServer {
                 (
                     text(json!({
                         "active": op.active,
+                        "ended": op.ended,
                         "cancelled": op.cancelled,
                         "armed": op.armed,
                         "awaiting_arm": op.awaiting_arm,
@@ -1001,8 +3255,10 @@ impl CuServer {
         name: &str,
         args: Option<&Map<String, Value>>,
         cfg: &Config,
+        eff_profile: Profile,
+        eff_allow: Option<&[String]>,
     ) -> Option<String> {
-        match cfg.profile {
+        match eff_profile {
             Profile::Full => None,
             Profile::Observe => Some(format!(
                 "profile 'observe' is read-only; input tool '{name}' is not allowed"
@@ -1045,22 +3301,39 @@ impl CuServer {
                 }
                 match name {
                     "mouse_move" => None,
-                    "click" => self.check_point(gi("x", 0), gi("y", 0), cfg, "click"),
+                    "click" => {
+                        let ref_s = a.get("ref").and_then(|v| v.as_str()).unwrap_or("");
+                        if !ref_s.trim().is_empty() {
+                            match crate::uia::hwnd_of_ref(ref_s) {
+                                Some(h) => match win::process_name_of_hwnd_value(h) {
+                                    Some(p) if eff_allows(cfg, eff_allow, &p) => None,
+                                    Some(p) => Some(format!(
+                                        "click ref target process '{p}' is not in the guided allowlist"
+                                    )),
+                                    None => Some("click ref window is gone".to_string()),
+                                },
+                                None => Some("click ref is malformed".to_string()),
+                            }
+                        } else {
+                            self.check_point(gi("x", 0), gi("y", 0), cfg, eff_allow, "click")
+                        }
+                    },
                     "drag" => self
-                        .check_point(gi("x1", 0), gi("y1", 0), cfg, "drag start")
+                        .check_point(gi("x1", 0), gi("y1", 0), cfg, eff_allow, "drag start")
                         .or_else(|| {
-                            self.check_point(gi("x2", 0), gi("y2", 0), cfg, "drag end")
+                            self.check_point(gi("x2", 0), gi("y2", 0), cfg, eff_allow, "drag end")
                         }),
                     "scroll" => {
                         let (x, y) = (gi("x", -1), gi("y", -1));
                         if x >= 0 && y >= 0 {
-                            self.check_point(x, y, cfg, "scroll")
+                            self.check_point(x, y, cfg, eff_allow, "scroll")
                         } else {
-                            self.check_foreground(cfg, "scroll")
+                            self.check_foreground(cfg, eff_allow, "scroll")
                         }
                     }
-                    "key_press" | "type_text" | "clipboard_set" | "desktop_switch" => {
-                        self.check_foreground(cfg, name)
+                    "key_press" | "type_text" | "paste_text" | "clipboard_set"
+                    | "desktop_switch" => {
+                        self.check_foreground(cfg, eff_allow, name)
                     }
                     // Command execution is full-profile only: in
                     // guided mode it would bypass the allowlist
@@ -1080,7 +3353,7 @@ impl CuServer {
                                 .and_then(|t| win::process_name_of_window_title(t)),
                         };
                         match proc {
-                            Some(p) if cfg.allows(&p) => None,
+                            Some(p) if eff_allows(cfg, eff_allow, &p) => None,
                             Some(p) => Some(format!(
                                 "target window belongs to '{p}', which is not in the guided allowlist"
                             )),
@@ -1093,7 +3366,7 @@ impl CuServer {
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
                         match win::process_name_of_window_title(title) {
-                            Some(p) if cfg.allows(&p) => None,
+                            Some(p) if eff_allows(cfg, eff_allow, &p) => None,
                             Some(p) => Some(format!(
                                 "window '{title}' belongs to '{p}', which is not in the guided allowlist"
                             )),
@@ -1108,7 +3381,7 @@ impl CuServer {
                         match uia::hwnd_of_ref(r)
                             .and_then(|h| win::process_name_of_hwnd_value(h))
                         {
-                            Some(p) if cfg.allows(&p) => None,
+                            Some(p) if eff_allows(cfg, eff_allow, &p) => None,
                             Some(p) => Some(format!(
                                 "element belongs to '{p}', which is not in the guided allowlist"
                             )),
@@ -1123,10 +3396,10 @@ impl CuServer {
         }
     }
 
-    fn check_point(&self, x: i64, y: i64, cfg: &Config, what: &str) -> Option<String> {
+    fn check_point(&self, x: i64, y: i64, cfg: &Config, eff_allow: Option<&[String]>, what: &str) -> Option<String> {
         let (rx, ry) = self.shared.to_real(x, y);
         match win::process_name_at_point(rx, ry) {
-            Some(p) if cfg.allows(&p) => None,
+            Some(p) if eff_allows(cfg, eff_allow, &p) => None,
             Some(p) => Some(format!(
                 "{what} would land in '{p}', which is not in the guided allowlist"
             )),
@@ -1136,9 +3409,9 @@ impl CuServer {
         }
     }
 
-    fn check_foreground(&self, cfg: &Config, what: &str) -> Option<String> {
+    fn check_foreground(&self, cfg: &Config, eff_allow: Option<&[String]>, what: &str) -> Option<String> {
         match win::foreground_process_name() {
-            Some(p) if cfg.allows(&p) => None,
+            Some(p) if eff_allows(cfg, eff_allow, &p) => None,
             Some(p) => Some(format!(
                 "{what} would go to the foreground app '{p}', which is not in the guided allowlist"
             )),
@@ -1179,16 +3452,45 @@ impl ServerHandler for CuServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         // dispatch performs blocking Win32 work (input injection,
         // captures, UIA round-trips with multi-second timeouts), so
         // run it on the blocking pool instead of an async worker.
         let server = self.clone();
+        let ct = context.ct.clone();
         let name = request.name.to_string();
         let arguments = request.arguments.clone();
+        let session_id = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|p| p.headers.get("mcp-session-id"))
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let client_label = context
+            .peer
+            .peer_info()
+            .map(|info| format!("{}@{}", info.client_info.name, info.client_info.version))
+            .unwrap_or_else(|| "unknown-client".to_string());
+        let session_key = self.shared.touch_session(
+            session_id,
+            client_label,
+            Some(context.peer.clone()),
+        );
+        let presented = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|p| p.headers.get("authorization"))
+            .and_then(|v| v.to_str().ok())
+            .map(|h| h.strip_prefix("Bearer ").unwrap_or(h).trim().to_string())
+            .unwrap_or_default();
+        let cred = self
+            .shared
+            .tokens
+            .resolve(&presented)
+            .unwrap_or_else(crate::tokens::Credential::legacy);
         let result = tokio::task::spawn_blocking(move || {
-            server.dispatch(&name, arguments.as_ref())
+            server.dispatch(&name, arguments.as_ref(), &move || ct.is_cancelled(), &session_key, &cred)
         })
         .await
         .map_err(|e| McpError::internal_error(format!("dispatch task failed: {e}"), None))?;
@@ -1349,23 +3651,30 @@ async fn auth(
         )
     };
     if required {
-        let Some(t) = token.as_deref() else {
-            return (
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                "server misconfigured: no auth_token is set (refusing unauthenticated requests)\n",
-            )
-                .into_response();
-        };
-        let expected = format!("Bearer {t}");
-        let ok = req
+        let presented = req
             .headers()
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .map_or(false, |v| ct_eq(v.as_bytes(), expected.as_bytes()));
-        if !ok {
+            .map(|h| h.strip_prefix("Bearer ").unwrap_or(h).trim())
+            .unwrap_or("");
+        let legacy_ok = token
+            .as_deref()
+            .map_or(false, |t| ct_eq(presented.as_bytes(), t.as_bytes()));
+        let scoped_ok = shared.tokens.resolve(presented).is_some();
+        if !legacy_ok && !scoped_ok {
+            let none_configured =
+                token.is_none() && shared.tokens.records().is_empty();
             return (
-                axum::http::StatusCode::UNAUTHORIZED,
-                "unauthorized: a bearer token is required\n",
+                if none_configured {
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    axum::http::StatusCode::UNAUTHORIZED
+                },
+                if none_configured {
+                    "server misconfigured: no auth_token is set and no scoped tokens are issued (refusing unauthenticated requests)\n"
+                } else {
+                    "unauthorized: a bearer token is required\n"
+                },
             )
                 .into_response();
         }
@@ -1387,6 +3696,14 @@ pub fn build_router(shared: Arc<Shared>, host: &str, port: u16) -> axum::Router 
         "127.0.0.1".to_string(),
         format!("127.0.0.1:{port}"),
     ];
+    // File-transfer chunks (C8) ride inside JSON: a 16 MiB write
+    // chunk is ~22 MiB of base64. The transport default (4 MiB)
+    // would cap writes near 3 MiB; reads already allow 16 MiB
+    // chunks, so raise the request cap to match with headroom.
+    http_config.max_request_body_bytes = 32 * 1024 * 1024;
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+        shared.set_tokio_handle(h);
+    }
     let factory_shared = shared.clone();
     let service = StreamableHttpService::new(
         move || Ok(CuServer::new(factory_shared.clone())),
@@ -1396,4 +3713,130 @@ pub fn build_router(shared: Arc<Shared>, host: &str, port: u16) -> axum::Router 
     axum::Router::new()
         .nest_service("/mcp", service)
         .layer(axum::middleware::from_fn_with_state(shared, auth))
+}
+#[cfg(test)]
+mod fg_tests {
+    use super::*;
+
+    fn pres(hwnd: Option<isize>) -> crate::presence::Presence {
+        crate::presence::Presence {
+            idle_seconds: 1.0,
+            session_locked: false,
+            foreground_hwnd: hwnd,
+            foreground_title: hwnd.map(|_| "T".to_string()),
+            foreground_process: hwnd.map(|_| "a.exe".to_string()),
+        }
+    }
+
+    #[test]
+    fn foreground_json_shape() {
+        let v = foreground_json(&pres(Some(7)));
+        assert_eq!(v["hwnd"], 7);
+        assert_eq!(v["title"], "T");
+        assert_eq!(v["process"], "a.exe");
+        let n = foreground_json(&pres(None));
+        assert!(n["hwnd"].is_null());
+        assert!(n["title"].is_null());
+    }
+
+    #[test]
+    fn resolve_method_cases() {
+        let mut cfg = crate::config::Config::default();
+        assert_eq!(resolve_method(None, None, &cfg), Ok(("sendinput", false)));
+        assert_eq!(
+            resolve_method(Some("UIA"), Some("x.exe"), &cfg),
+            Ok(("uia", true))
+        );
+        assert!(resolve_method(Some("bogus"), None, &cfg).is_err());
+        cfg.input_method_profiles
+            .insert("app.exe".to_string(), "message".to_string());
+        assert_eq!(
+            resolve_method(None, Some("APP.EXE"), &cfg),
+            Ok(("message", false))
+        );
+        assert_eq!(
+            resolve_method(Some("sendinput"), Some("app.exe"), &cfg),
+            Ok(("sendinput", true))
+        );
+        cfg.default_input_method = "uia".to_string();
+        assert_eq!(
+            resolve_method(None, Some("other.exe"), &cfg),
+            Ok(("uia", false))
+        );
+    }
+
+    #[test]
+    fn execute_steps_cases() {
+        let steps: Vec<(String, Option<Map<String, Value>>)> =
+            (0..5).map(|i| (format!("t{i}"), None)).collect();
+        let mut calls = 0;
+        let out = execute_steps(&steps, &|| false, |_, _| {
+            calls += 1;
+            if calls == 3 {
+                Err("boom".to_string())
+            } else {
+                Ok("fine".to_string())
+            }
+        });
+        let statuses: Vec<&str> = out.iter().map(|o| o.status).collect();
+        assert_eq!(statuses, ["ok", "ok", "failed", "not_run", "not_run"]);
+        assert_eq!(calls, 3);
+        assert!(batch_tool_allowed("click"));
+        assert!(batch_tool_allowed("delay"));
+        assert!(!batch_tool_allowed("exec"));
+        assert!(!batch_tool_allowed("input_batch"));
+    }
+
+    #[test]
+    fn snapshot_diff_cases() {
+        let node = |r: &str, name: &str, aid: &str, rect: [i64; 4]| {
+            json!({"ref": r, "name": name, "automation_id": aid, "control_type": "Button", "rect": rect, "enabled": true, "offscreen": false, "children": []})
+        };
+        let prev = json!({"name": "root", "children": [
+            node("uia:1:1", "OK", "btn-ok", [0, 0, 10, 10]),
+            node("uia:1:2", "Old", "btn-old", [20, 0, 30, 10]),
+            node("uia:1:3", "Before", "btn-ren", [60, 0, 70, 10]),
+        ]});
+        let cur = json!({"name": "root", "children": [
+            node("uia:1:9", "OK", "btn-ok", [5, 0, 15, 10]),
+            node("uia:1:10", "New", "btn-new", [40, 0, 50, 10]),
+            node("uia:1:11", "Renamed", "btn-ren", [60, 0, 70, 10]),
+        ]});
+        let pm = flatten_snapshot(&prev);
+        let cm = flatten_snapshot(&cur);
+        let (added, removed, changed) = diff_snapshots(&pm, &cm);
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].name, "New");
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].name, "Old");
+        assert_eq!(changed.len(), 2);
+        let ren = changed
+            .iter()
+            .find(|(_, n, _)| n.automation_id == "btn-ren")
+            .unwrap();
+        assert!(ren.2.get("name").is_some());
+        let moved = changed
+            .iter()
+            .find(|(_, n, _)| n.automation_id == "btn-ok")
+            .unwrap();
+        assert!(moved.2.get("rect").is_some());
+        assert_ne!(snapshot_base_id(&pm), snapshot_base_id(&cm));
+    }
+
+    #[test]
+    fn overall_status_cases() {
+        assert_eq!(overall_status(false, false), "ok");
+        assert_eq!(overall_status(true, false), "degraded");
+        assert_eq!(overall_status(false, true), "degraded");
+        assert_eq!(overall_status(true, true), "degraded");
+    }
+
+    #[test]
+    fn fg_match_cases() {
+        let intended = json!({"hwnd": 5});
+        assert_eq!(fg_match(Some(&intended), &pres(Some(5))), Some(true));
+        assert_eq!(fg_match(Some(&intended), &pres(Some(6))), Some(false));
+        assert_eq!(fg_match(Some(&intended), &pres(None)), None);
+        assert_eq!(fg_match(None, &pres(Some(5))), None);
+    }
 }

@@ -5,7 +5,7 @@
 | Version | Supported |
 |---|---|
 | 1.x | Yes |
-| < 1.0 (the Python bridge in `server/`) | No — reference code only, do not deploy |
+| < 1.0 (the Python server in `server/`) | No — reference code only, do not deploy |
 
 ## Reporting a vulnerability
 

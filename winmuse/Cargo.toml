@@ -13,7 +13,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 sha2 = "0.10"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 base64 = "0.22"
 arboard = "3"
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
@@ -36,6 +36,10 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_Accessibility",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
     "Win32_System_LibraryLoader",
     "Win32_NetworkManagement_IpHelper",
@@ -47,6 +51,10 @@ windows = { version = "0.62", features = [
     "Media_Ocr",
     "Graphics_Imaging",
     "Storage_Streams",
+    "Globalization",
+    "Web_Http",
+    "Web_Http_Headers",
+    "Win32_Security_Credentials",
     "Win32_System_WinRT",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",

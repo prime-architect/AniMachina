@@ -94,13 +94,16 @@ pub fn gate_reason(
     match mode {
         GuiGate::Off => None,
         GuiGate::On => Some("gui_gate is on".to_string()),
+        GuiGate::AlwaysConfirm => Some(
+            "always_confirm: explicit takeover confirmation required".to_string(),
+        ),
         GuiGate::Auto => {
             if session_locked() {
                 return Some("session is locked".to_string());
             }
             match idle_seconds() {
                 Some(idle) if idle < idle_threshold_seconds as f64 => Some(format!(
-                    "user active {idle:.0}s ago (idle threshold {idle_threshold_seconds}s)"
+                    "user_active: user active {idle:.0}s ago (idle threshold {idle_threshold_seconds}s)"
                 )),
                 Some(_) => None,
                 None => Some("last-input state unavailable".to_string()),
@@ -128,5 +131,19 @@ pub fn sample() -> Presence {
         foreground_hwnd: hwnd,
         foreground_title: title,
         foreground_process: process,
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GuiGate;
+
+    #[test]
+    fn gate_modes_deterministic() {
+        assert!(gate_reason(GuiGate::Off, 60).is_none());
+        assert!(gate_reason(GuiGate::On, 60).unwrap().contains("gui_gate is on"));
+        assert!(gate_reason(GuiGate::AlwaysConfirm, 60)
+            .unwrap()
+            .contains("always_confirm"));
     }
 }
