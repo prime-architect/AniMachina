@@ -53,10 +53,18 @@ any Windows machine that can run it, installed fresh by a stranger.
   It shows in the tray/taskbar and opens its window only when the operator
   opens it.
 - **MCP server** over a local endpoint (the tailnet address and
-  loopback are bound at the same time by default, so local clients and
-  `tailscale serve` work alongside direct tailnet access; LAN/0.0.0.0
-  binding is an explicit operator choice in Settings/config, never an
-  auto-detected one), authenticated by bearer
+  loopback are bound at the same time by default (auto primary:
+  the tailnet address, loopback added second), so local clients and
+  `tailscale serve` work alongside direct tailnet access.
+  `[server] serve_loopback = false` drops the second bind;
+  `[server] loopback_only = true` binds loopback only and makes the
+  token optional there. The Settings Bind host / Port fields write
+  `[server] host` / `[server] port`; LAN/0.0.0.0 binding is an
+  explicit operator choice in Settings/config, never an
+  auto-detected one, is logged with a warning, and the token still
+  applies. The status heartbeat lists every bound address. Bind
+  changes apply on a server Stop/Start or restart, not by hot
+  reload), authenticated by bearer
   token (§6.3). The server is **client-agnostic**: any MCP client — any
   model, any harness that can invoke MCP tools — can drive it, and
   nothing in the tool surface, protocol behavior, or results assumes a
@@ -358,7 +366,10 @@ method (§8.2). No application is hardcoded anywhere in the server.
   observe-scoped token's input calls are refused by the server as a
   permissions failure, regardless of what the client attempts.
 - Tokens are issued, listed, and revoked in the tray settings; values are
-  shown once at issue and stored hashed.
+  shown once at issue and stored hashed. The legacy token field in
+  Settings carries a Copy button, so a token reaches a client by
+  clipboard from the operator's own machine and is never printed
+  into a chat transcript or a log by the server or its tooling.
 - MCP clients can also negotiate a token instead of being
   pre-loaded with one: the server is its own OAuth 2.1
   authorization server. Unauthenticated `/mcp` requests answer
@@ -369,12 +380,28 @@ method (§8.2). No application is hardcoded anywhere in the server.
   dynamically (public clients, no secret), the operator approves
   the client and one profile scope (observe/guided/full) on a
   browser consent page, and the code exchange is PKCE S256 only.
-  Access tokens live one hour with a rotating 30-day refresh
-  token; only hashes are stored (`oauth.toml`). The canonical
-  issuer/resource base URL is `[server] public_url` when set,
-  else the Tailscale DNS name over HTTPS, else the primary bind.
-  Static legacy and scoped tokens remain accepted as a fallback.
-- The legacy `Authorization` scheme match is case-insensitive. An
+  The endpoints are `/oauth/register`, `/oauth/authorize`,
+  `/oauth/token`, and `/oauth/revoke` (`200` always, per RFC 7009).
+  Redirect URIs must be HTTPS, or HTTP on a loopback host, with no
+  fragment. Authorization errors are redirected to the client
+  only after the client and redirect URI have been validated;
+  before that they are plain `400` responses. A code is
+  single-use and lives 120 seconds; any exchange attempt consumes
+  it, including a failed PKCE check. The consent page offers at
+  most the scope the client requested, so the operator can
+  approve a lower profile than asked for, never a higher one.
+  The token endpoint accepts an RFC 8707 `resource` value only
+  when it matches the canonical MCP resource. Access tokens live
+  one hour with a rotating 30-day refresh token; only hashes are
+  stored (`oauth.toml`). The canonical issuer/resource base URL
+  is `[server] public_url` when set (the Settings Public URL
+  field writes it), else the Tailscale DNS name over HTTPS, else
+  the primary bind. The `401` challenge also carries
+  `error="invalid_token"` when a presented token is rejected.
+  Static legacy and scoped tokens remain accepted as a fallback,
+  and carry the same profile caps as granted scopes.
+- The legacy `Authorization` scheme match is case-insensitive, and
+  a bare token with no scheme is also accepted. An
   unauthenticated `GET /health` liveness route reports only serving
   state and version; the detailed `health` tool stays on `/mcp`
   behind the token. The MCP host allowlist includes the machine's
@@ -492,16 +519,24 @@ receives input, and clears with the frame when the sequence ends.
   operation (overlay + preview) has exactly one owner session: the
   one that began it or most recently drove it with an acting call
   (acting tools implicitly begin one). Only the owner can end it
-  with `operation_end`. The server ends it on its own -- overlay
-  and preview hidden, task-scoped grants and the control lock
-  released, audit-logged with the reason -- when the owning session
-  closes (`session_closed`), when no acting call arrives for
-  `control_idle_expiry_seconds` (`idle_timeout`), after ESC
-  cancellation (`esc_cancelled`), or when the operator suspends
-  input (`operator_suspend`). A one-shot client that acts once and
-  disconnects therefore leaves nothing behind. Auto-ended
-  operations re-arm implicitly on the next acting call; explicit
-  ends and ESC latch until the next `operation_begin`.
+  with `operation_end`; an end attempt from any other session is
+  refused. `operation_status` reports the owner (`owner_session`)
+  and, after an end, why (`end_reason`). The server ends it on its
+  own -- overlay and preview hidden and cleared, task-scoped
+  grants and the control lock released, audit-logged with the
+  reason -- when the owning session closes (`session_closed`;
+  transport DELETE, disconnect, and session expiry all count),
+  when no acting call arrives for `control_idle_expiry_seconds`
+  (`idle_timeout`; the name and key now cover operation auto-off
+  as well as lock expiry, the reaper runs on the watchdog tick
+  and lazily on status reads, and read-only polls do not extend
+  the idle clock), after ESC cancellation (`esc_cancelled`), or
+  when the operator suspends input (`operator_suspend`). A
+  one-shot client that acts once and disconnects therefore leaves
+  nothing behind. Session-scoped browser grants survive an idle
+  end but not a session close. Auto-ended operations re-arm
+  implicitly on the next acting call; explicit ends and ESC latch
+  until the next `operation_begin`.
 - **Focus is a lease, never a possession.** Every function that takes
   focus or control — acquiring the input lock, a `confirm_takeover`
   (§7.1), focusing a window for input — must complete the loop and

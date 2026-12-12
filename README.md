@@ -19,9 +19,10 @@ Design principles:
   There is no silent default: with no configuration, winmuse starts
   in the read-only `observe` profile and says so.
 - **Local.** One tray-resident Rust process with a native MCP server
-  (no proxy). By default it binds only to the machine's Tailscale
-  address (100.64.0.0/10), never to the LAN. An optional bearer token
-  adds a second factor.
+  (no proxy). By default it binds the machine's Tailscale address
+  (100.64.0.0/10) and loopback at the same time, never the LAN. A
+  bearer token is required outside loopback-only mode, and
+  OAuth-capable clients can negotiate one instead (step 4).
 
 The original Python implementation is kept under `server/` as the
 reference the Rust version was ported from; a dependency-light Python
@@ -100,24 +101,101 @@ The task matters: winmuse must run in your **interactive session**.
 A session-0 service cannot see or drive the desktop. To remove it
 later: `scripts\uninstall-task.ps1`.
 
-### 4. Connect from the agent machine
+### 4. Connect an LLM or harness to the MCP server
 
-Find the PC's tailnet address on the PC with `tailscale ip -4`
-(it is also the `addr` field in `%LOCALAPPDATA%\winmuse\status.json`
-on the PC). Then:
+Any MCP client that speaks Streamable HTTP (protocol version
+2025-03-26) can drive winmuse. There are two ways to authenticate,
+and the URL you choose decides which one fits.
+
+**First, confirm the server is up and pick a URL.** On the PC,
+`%LOCALAPPDATA%\winmuse\status.json` lists every bound address.
+On any tailnet machine, this should answer `200`:
+
+```bash
+curl http://<tailscale-ip-of-the-pc>:18081/health
+# {"serving":true,"status":"ok","version":"1.2.1"}
+```
+
+| Where the client runs | URL to configure |
+|---|---|
+| Same PC as winmuse | `http://127.0.0.1:18081/mcp` |
+| Another machine on your tailnet | `http://<tailscale-ip>:18081/mcp` (`tailscale ip -4` on the PC) |
+| A client that needs HTTPS (required for OAuth) | `https://<pc-name>.<tailnet>.ts.net/mcp`, after running `tailscale serve --bg http://127.0.0.1:18081` on the PC |
+
+Loopback stays bound alongside the tailnet address by default
+(`serve_loopback`), which is what `tailscale serve` needs. If you
+set `loopback_only`, the direct tailnet address stops answering.
+
+#### Path A — an OAuth-capable harness (preferred, no token to paste)
+
+If your harness supports MCP authorization (OAuth), configure
+**only the HTTPS URL** — no token anywhere:
+
+```json
+{
+  "mcpServers": {
+    "winmuse": { "url": "https://<pc-name>.<tailnet>.ts.net/mcp" }
+  }
+}
+```
+
+(Some harnesses spell the key `servers` or ask for a
+"streamable HTTP" server type; the URL is the same.) On first
+connect the harness discovers winmuse's authorization server,
+registers itself, and opens a browser consent page on the PC's
+winmuse server. Approve there and pick the lowest access level
+that fits: `observe` (look only), `guided` (act in allowed apps),
+or `full`. The page never offers more than the harness requested.
+winmuse then issues the harness a token automatically; a
+compliant client refreshes it on its own. If a client cannot
+complete the browser flow, use Path B for that client instead.
+
+#### Path B — a harness without OAuth (static token)
+
+Issue one scoped token per client in **Settings → Server →
+Tokens**: name it after the harness, choose its maximum profile
+(`observe`/`guided`/`full`, plus a per-token app allowlist for
+`guided`), and copy the shown-once value with the Copy button.
+Then give it to the harness as a header, for example:
+
+```json
+{
+  "mcpServers": {
+    "winmuse": {
+      "url": "http://<tailscale-ip>:18081/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
+    }
+  }
+}
+```
+
+The legacy token in Settings (Generate → Copy → Save) works the
+same way and is simpler for a single client. Copy tokens
+clipboard-to-clipboard from Settings into the harness's own
+settings — never paste a token into an LLM chat.
+
+For the bundled Python client:
 
 ```bash
 python client/client.py --host <tailscale-ip-of-the-pc> list-tools
 python client/client.py --host <tailscale-ip-of-the-pc> screenshot --out shot.png
-# if a token is set in the config:
 python client/client.py --host <tailscale-ip-of-the-pc> --token <token> list-tools
 ```
 
 `--host` / `--port` / `--token` can also come from the
-`WINMUSE_HOST` / `WINMUSE_PORT` / `WINMUSE_TOKEN`
-environment variables. Or point any MCP client at
-`http://<tailscale-ip>:18081/mcp` (Streamable HTTP, protocol
-version 2025-03-26).
+`WINMUSE_HOST` / `WINMUSE_PORT` / `WINMUSE_TOKEN` environment
+variables.
+
+**Verify the connection.** From the harness, list tools (70) or
+call the `health` tool: it reports the effective profile actually
+in force. Remember that profile is the *more restrictive* of the
+server profile and the token's approved scope, so a perfectly
+connected client still cannot act until both sides allow it
+(`observe` is read-only). A bare `401` with a `WWW-Authenticate`
+header means the harness found the server but has not completed
+authorization yet — finish Path A, or send a token on Path B.
+Connection refused means the chosen address is not bound: check
+`status.json` on the PC and see [Troubleshooting](#troubleshooting).
 
 ## Tools (70)
 
@@ -394,9 +472,11 @@ can stand in for it.
   reach — start Tailscale and restart winmuse, or pin the address
   with `[server] host` in the config. Also make sure no other
   program is holding port 18081.
-- **`401` on every request.** That is correct without a token:
-  send `Authorization: Bearer <token>` (the token from Settings,
-  saved with Save, or `client.py --token ...`). `GET /health`
+- **`401` on every request.** That is correct without a token.
+  Either complete the OAuth browser approval (Path A in step 4),
+  or send `Authorization: Bearer <token>` (the token from
+  Settings, saved with Save, or `client.py --token ...`).
+  `GET /health`
   needs no token and returns `{"status":"ok",...}`; the detailed
   health report is the `health` MCP tool on `/mcp`.
 - **`403` over the `https://*.ts.net` Serve address.** Fixed by
