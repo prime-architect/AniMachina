@@ -159,11 +159,23 @@ pub fn log(path: &PathBuf, tool: &str, profile: &str, decision: &str, args: &Val
     log_full(path, tool, profile, decision, args, None, false);
 }
 
-/// Append one dispatch entry with caller/session ownership.
-/// Review reads only entries with the same session reference,
-/// so one client's session_review cannot surface another
-/// client's activity (spec 5.4).
+/// `log` with caller/session ownership (specialized entries
+/// written inside tool bodies: browser channel, verify_state,
+/// vision gate). They join the calling session's review set.
 pub fn log_scoped(
+    path: &PathBuf,
+    tool: &str,
+    profile: &str,
+    decision: &str,
+    args: &Value,
+    caller: &str,
+    session: &str,
+) {
+    log_scoped_full(path, tool, profile, decision, args, None, false, caller, session)
+}
+
+/// `log_full` with caller/session ownership.
+pub fn log_scoped_full(
     path: &PathBuf,
     tool: &str,
     profile: &str,
@@ -500,9 +512,9 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("audit.jsonl");
         let args = json!({"target": "invoice"});
-        log_scoped(&path, "click", "full", "ok", &args, None, false, "token-a", "session-one");
-        log_scoped(&path, "click", "full", "refused", &args, None, true, "token-a", "session-one");
-        log_scoped(&path, "click", "full", "refused", &args, None, true, "token-b", "session-two");
+        log_scoped_full(&path, "click", "full", "ok", &args, None, false, "token-a", "session-one");
+        log_scoped_full(&path, "click", "full", "refused", &args, None, true, "token-a", "session-one");
+        log_scoped_full(&path, "click", "full", "refused", &args, None, true, "token-b", "session-two");
         let review = review_session(&path, "session-one", "click", "failure", "invoice", 10);
         assert_eq!(review["entry_count"], json!(2));
         assert_eq!(review["failure_count"], json!(1));

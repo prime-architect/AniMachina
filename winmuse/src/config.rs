@@ -278,7 +278,7 @@ impl Default for Config {
             audit_enabled: true,
             audit_frames: true,
             audit_frame_max: 400,
-            audit_max_bytes: 52_428_800,
+            audit_max_bytes: 104_857_600,
             auth_token: None,
             server_host: None,
             server_port: None,

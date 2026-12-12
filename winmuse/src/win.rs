@@ -3,8 +3,8 @@
 use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
-    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetAncestor, GetCursorPos, GetForegroundWindow,
@@ -143,6 +143,75 @@ fn process_name(pid: u32) -> Option<String> {
         ok.ok()?;
         let path = String::from_utf16_lossy(&buf[..size as usize]);
         path.rsplit('\\').next().map(|s| s.to_string())
+    }
+}
+
+/// Mandatory integrity RID of a process (0x1000 low,
+/// 0x2000 medium, 0x3000 high, 0x4000 system), or None when
+/// it cannot be read. Windows silently drops SendInput and
+/// window messages addressed to a higher-integrity window
+/// (UIPI), so callers compare levels to surface that failure
+/// instead of reporting a silent miss (spec 9.2).
+pub fn integrity_of_pid(pid: u32) -> Option<u32> {
+    use windows::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+        TokenIntegrityLevel, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    };
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token).is_ok();
+        let _ = CloseHandle(process);
+        if !opened {
+            return None;
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            needed,
+            &mut needed,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        let count = *GetSidSubAuthorityCount(label.Label.Sid);
+        if count == 0 {
+            return None;
+        }
+        Some(*GetSidSubAuthority(label.Label.Sid, (count - 1) as u32))
+    }
+}
+
+/// This process's integrity RID, read once.
+pub fn self_integrity() -> u32 {
+    static CACHE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| integrity_of_pid(std::process::id()).unwrap_or(0x2000))
+}
+
+/// Integrity RID of the process owning a window, from the
+/// raw handle value used in listings and UIA refs.
+pub fn integrity_of_hwnd_value(hwnd: isize) -> Option<u32> {
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(
+            HWND(hwnd as *mut core::ffi::c_void),
+            Some(&mut pid),
+        );
+        integrity_of_pid(pid)
     }
 }
 

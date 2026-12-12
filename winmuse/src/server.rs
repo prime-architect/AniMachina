@@ -1456,7 +1456,7 @@ impl CuServer {
         let summary = audit::summarize_args(name, args);
         let log_full = |decision: &str, frames: Option<&crate::audit::FrameRefs>, error: bool| {
             if cfg.audit_enabled {
-                audit::log_scoped(
+                audit::log_scoped_full(
                     &self.shared.audit_path,
                     name,
                     eff_profile.as_str(),
@@ -1679,6 +1679,41 @@ const INPUT_TOOLS: [&str; 14] = [
         } else {
             None
         };
+        // Elevated targets (spec 9.2): Windows drops input to
+        // a higher-integrity window without telling the sender,
+        // so when the target outranks this process the call
+        // fails loudly here instead of missing silently. Only
+        // delivering tools are checked; mouse_move (a pure
+        // cursor report) is not input to the window.
+        if matches!(
+            name,
+            "click" | "drag" | "scroll" | "key_press" | "type_text" | "paste_text"
+        ) {
+            if let Some(hwnd) = intended
+                .as_ref()
+                .and_then(|v| v.get("hwnd"))
+                .and_then(|v| v.as_i64())
+            {
+                let ours = crate::win::self_integrity();
+                if let Some(theirs) = crate::win::integrity_of_hwnd_value(hwnd as isize) {
+                    if theirs > ours {
+                        let proc_name = intended
+                            .as_ref()
+                            .and_then(|v| v.get("process"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown");
+                        log("elevated_target");
+                        self.shared.control_release(session);
+                        return with_code_block(
+                            CallToolResult::success(vec![ContentBlock::text(format!(
+                                "ELEVATED_TARGET: '{proc_name}' runs at a higher Windows integrity level than winmuse; Windows would silently drop this input. Run winmuse elevated to drive it, or use a non-input read instead."
+                            ))]),
+                            "error",
+                        );
+                    }
+                }
+            }
+        }
         // Visual audit (A4): frame the primary display around the
         // action. Best-effort: a failed capture logs no frames.
         let frames_on = cfg.audit_enabled && cfg.audit_frames;
@@ -2014,12 +2049,14 @@ const INPUT_TOOLS: [&str; 14] = [
                     "deleted_count": deleted.len(),
                     "failed_count": failed.len(),
                 });
-                crate::audit::log(
+                crate::audit::log_scoped(
                     &self.shared.audit_path,
                     "delete_my_data",
                     eff_profile.as_str(),
                     "ok",
                     &summary,
+                &cred.name,
+                session,
                 );
                 text(json!({
                     "deleted": deleted,
@@ -3060,12 +3097,14 @@ const INPUT_TOOLS: [&str; 14] = [
                     }
                 };
                 let audit_grant = |decision: &str, summary: Value| {
-                    crate::audit::log(
+                    crate::audit::log_scoped(
                         &self.shared.audit_path,
                         "browser_authorize",
                         eff_profile.as_str(),
                         decision,
                         &summary,
+                    &cred.name,
+                    session,
                     );
                 };
                 if !cfg_now.browser_cdp_enabled {
@@ -3195,7 +3234,7 @@ const INPUT_TOOLS: [&str; 14] = [
                 match crate::browser::open_tab(port, &url) {
                     Ok(tab) => {
                         if cfg_now.audit_enabled {
-                            crate::audit::log_full(
+                            crate::audit::log_scoped_full(
                                 &self.shared.audit_path,
                                 "browser_open",
                                 eff_profile.as_str(),
@@ -3203,6 +3242,8 @@ const INPUT_TOOLS: [&str; 14] = [
                                 &json!(format!("url={url:?} tab={}", tab.id)),
                                 None,
                                 false,
+                            &cred.name,
+                            session,
                             );
                         }
                         text(json!({
@@ -3252,7 +3293,7 @@ const INPUT_TOOLS: [&str; 14] = [
                 match crate::browser::close_tab(port, &tab.id) {
                     Ok(()) => {
                         if cfg_now.audit_enabled {
-                            crate::audit::log_full(
+                            crate::audit::log_scoped_full(
                                 &self.shared.audit_path,
                                 "browser_close",
                                 eff_profile.as_str(),
@@ -3260,6 +3301,8 @@ const INPUT_TOOLS: [&str; 14] = [
                                 &json!(format!("tab={} url={:?}", tab.id, tab.url)),
                                 None,
                                 false,
+                            &cred.name,
+                            session,
                             );
                         }
                         text(json!({"available": true, "closed": tab.id}).to_string())
@@ -3312,7 +3355,7 @@ const INPUT_TOOLS: [&str; 14] = [
                     }
                 };
                 if cfg_now.audit_enabled {
-                    crate::audit::log_full(
+                    crate::audit::log_scoped_full(
                         &self.shared.audit_path,
                         "browser_navigate",
                         eff_profile.as_str(),
@@ -3320,6 +3363,8 @@ const INPUT_TOOLS: [&str; 14] = [
                         &json!(format!("tab={} {what}", tab.id)),
                         None,
                         false,
+                    &cred.name,
+                    session,
                     );
                 }
                 text(json!({
@@ -3397,7 +3442,7 @@ const INPUT_TOOLS: [&str; 14] = [
                 match crate::browser::click_backend(&mut cdp, backend) {
                     Ok(()) => {
                         if cfg_now.audit_enabled {
-                            crate::audit::log_full(
+                            crate::audit::log_scoped_full(
                                 &self.shared.audit_path,
                                 "browser_click",
                                 eff_profile.as_str(),
@@ -3405,6 +3450,8 @@ const INPUT_TOOLS: [&str; 14] = [
                                 &json!(format!("ref={ref_id} tab={target_id} backend={backend}")),
                                 None,
                                 false,
+                            &cred.name,
+                            session,
                             );
                         }
                         text(json!({"available": true, "clicked_ref": ref_id, "tab": target_id}).to_string())
@@ -3446,7 +3493,7 @@ const INPUT_TOOLS: [&str; 14] = [
                 match crate::browser::type_backend(&mut cdp, backend, &text_arg, submit) {
                     Ok(()) => {
                         if cfg_now.audit_enabled {
-                            crate::audit::log_full(
+                            crate::audit::log_scoped_full(
                                 &self.shared.audit_path,
                                 "browser_type",
                                 eff_profile.as_str(),
@@ -3454,6 +3501,8 @@ const INPUT_TOOLS: [&str; 14] = [
                                 &json!(format!("ref={ref_id} tab={target_id} chars={} submit={submit}", text_arg.chars().count())),
                                 None,
                                 false,
+                            &cred.name,
+                            session,
                             );
                         }
                         text(json!({"available": true, "typed_ref": ref_id, "tab": target_id, "chars": text_arg.chars().count()}).to_string())
@@ -3691,7 +3740,7 @@ const INPUT_TOOLS: [&str; 14] = [
                                 let low = conf < 0.6;
                                 let source = if low { "fallthrough" } else { slot_kind.as_str() };
                                 if cfg_now.audit_enabled {
-                                    crate::audit::log_full(
+                                    crate::audit::log_scoped_full(
                                         &self.shared.audit_path,
                                         "verify_state",
                                         eff_profile.as_str(),
@@ -3701,6 +3750,8 @@ const INPUT_TOOLS: [&str; 14] = [
                                         )),
                                         None,
                                         false,
+                                    &cred.name,
+                                    session,
                                     );
                                 }
                                 let mut out = json!({
@@ -4404,7 +4455,7 @@ const INPUT_TOOLS: [&str; 14] = [
                                         )
                                     {
                                         if cfg_now.audit_enabled {
-                                            crate::audit::log_full(
+                                            crate::audit::log_scoped_full(
                                                 &self.shared.audit_path,
                                                 "find_text",
                                                 eff_profile.as_str(),
@@ -4417,6 +4468,8 @@ const INPUT_TOOLS: [&str; 14] = [
                                                 )),
                                                 None,
                                                 false,
+                                            &cred.name,
+                                            session,
                                             );
                                         }
                                         let (send_img, off_x, off_y) =
@@ -4441,7 +4494,7 @@ const INPUT_TOOLS: [&str; 14] = [
                                         ) {
                                             Ok((ans, adaptations)) => {
                                                 if cfg_now.audit_enabled {
-                                                    crate::audit::log_full(
+                                                    crate::audit::log_scoped_full(
                                                         &self.shared.audit_path,
                                                         "find_text",
                                                         eff_profile.as_str(),
@@ -4458,6 +4511,8 @@ const INPUT_TOOLS: [&str; 14] = [
                                                         )),
                                                         None,
                                                         false,
+                                                    &cred.name,
+                                                    session,
                                                     );
                                                 }
                                                 let r1 =
@@ -4513,7 +4568,7 @@ const INPUT_TOOLS: [&str; 14] = [
                                                 | crate::escalation::GateSignal::Disagreement
                                         ) {
                                             if cfg_now.audit_enabled {
-                                                crate::audit::log_full(
+                                                crate::audit::log_scoped_full(
                                                     &self.shared.audit_path,
                                                     "find_text",
                                                     eff_profile.as_str(),
@@ -4526,6 +4581,8 @@ const INPUT_TOOLS: [&str; 14] = [
                                                     )),
                                                     None,
                                                     false,
+                                                &cred.name,
+                                                session,
                                                 );
                                             }
                                             let r1 = |v: f64| (v * 10.0).round() / 10.0;
@@ -4636,7 +4693,7 @@ const INPUT_TOOLS: [&str; 14] = [
                                         ) {
                                             Ok(b) => {
                                                 if cfg_now.audit_enabled {
-                                                    crate::audit::log_full(
+                                                    crate::audit::log_scoped_full(
                                                         &self.shared.audit_path,
                                                         "find_text",
                                                         eff_profile.as_str(),
@@ -4653,6 +4710,8 @@ const INPUT_TOOLS: [&str; 14] = [
                                                         )),
                                                         None,
                                                         false,
+                                                    &cred.name,
+                                                    session,
                                                     );
                                                 }
                                                 let r1 = |v: f64| (v * 10.0).round() / 10.0;
