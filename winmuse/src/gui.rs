@@ -109,6 +109,10 @@ struct Txt {
     not_tested_label: &'static str,
     override_label: &'static str,
     loopback_only: &'static str,
+    serve_loopback: &'static str,
+    server_host_label: &'static str,
+    server_port_label: &'static str,
+    server_bind_note: &'static str,
     overlay_heading: &'static str,
     overlay_enable: &'static str,
     operating_popup: &'static str,
@@ -196,6 +200,10 @@ const JA: Txt = Txt {
     not_tested_label: "未テスト",
     override_label: "警告を承知して保存する",
     loopback_only: "ループバックのみ（127.0.0.1；トークン不要）",
+    serve_loopback: "Also serve on loopback (127.0.0.1) for local clients / Tailscale Serve",
+    server_host_label: "Bind host (empty = auto Tailscale):",
+    server_port_label: "Port (empty = 18081):",
+    server_bind_note: "Host may be 127.0.0.1, a Tailscale 100.x address, or 0.0.0.0 (all interfaces; bearer token still required outside loopback-only). Bind changes apply after Stop/Start server in the tray, or a restart.",
     overlay_heading: "オーバーレイ",
     overlay_enable: "操作中オーバーレイ（発光フレームのみ）を表示する",
     operating_popup: "タスク実行中に動作ポップアップを表示",
@@ -283,6 +291,10 @@ const EN: Txt = Txt {
     not_tested_label: "Not tested",
     override_label: "Save anyway despite the warning",
     loopback_only: "Loopback only (127.0.0.1; no token required)",
+    serve_loopback: "Also serve on loopback (127.0.0.1) for local clients / Tailscale Serve",
+    server_host_label: "Bind host (empty = auto Tailscale):",
+    server_port_label: "Port (empty = 18081):",
+    server_bind_note: "Host may be 127.0.0.1, a Tailscale 100.x address, or 0.0.0.0 (all interfaces; bearer token still required outside loopback-only). Bind changes apply after Stop/Start server in the tray, or a restart.",
     overlay_heading: "Overlay",
     overlay_enable: "Show the operation overlay (glow frame)",
     operating_popup: "Operating popup while a task runs",
@@ -412,6 +424,9 @@ struct SettingsApp {
     audit_enabled: bool,
     token: String,
     loopback_only: bool,
+    serve_loopback: bool,
+    server_host: String,
+    server_port: String,
     overlay_enabled: bool,
     operating_popup_enabled: bool,
     preview_enabled: bool,
@@ -703,6 +718,9 @@ impl SettingsApp {
             audit_enabled: cfg.audit_enabled,
             token: cfg.auth_token.clone().unwrap_or_default(),
             loopback_only: cfg.loopback_only,
+            serve_loopback: cfg.serve_loopback,
+            server_host: cfg.server_host.clone().unwrap_or_default(),
+            server_port: cfg.server_port.map(|p| p.to_string()).unwrap_or_default(),
             overlay_enabled: cfg.overlay_enabled,
             operating_popup_enabled: cfg.operating_popup_enabled,
             preview_enabled: cfg.preview_enabled,
@@ -945,6 +963,10 @@ impl SettingsApp {
         let token = self.token.trim().to_string();
         cfg.auth_token = if token.is_empty() { None } else { Some(token) };
         cfg.loopback_only = self.loopback_only;
+        cfg.serve_loopback = self.serve_loopback;
+        let sh = self.server_host.trim().to_string();
+        cfg.server_host = if sh.is_empty() { None } else { Some(sh) };
+        cfg.server_port = self.server_port.trim().parse::<u16>().ok().filter(|p| *p != 0);
         cfg.overlay_enabled = self.overlay_enabled;
         cfg.operating_popup_enabled = self.operating_popup_enabled;
         cfg.preview_enabled = self.preview_enabled;
@@ -1647,6 +1669,16 @@ impl eframe::App for SettingsApp {
                     ui.label(t.token_client);
                 }
                 ui.checkbox(&mut self.loopback_only, t.loopback_only);
+                ui.add_enabled(!self.loopback_only, egui::Checkbox::new(&mut self.serve_loopback, t.serve_loopback));
+                ui.horizontal(|ui| {
+                    ui.label(t.server_host_label);
+                    ui.add(egui::TextEdit::singleline(&mut self.server_host).desired_width(160.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t.server_port_label);
+                    ui.add(egui::TextEdit::singleline(&mut self.server_port).desired_width(80.0));
+                });
+                ui.label(t.server_bind_note);
 
                 ui.add_space(10.0);
                 ui.separator();

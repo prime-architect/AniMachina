@@ -52,8 +52,11 @@ any Windows machine that can run it, installed fresh by a stranger.
 - **One process:** a single Rust executable, resident in the system tray.
   It shows in the tray/taskbar and opens its window only when the operator
   opens it.
-- **MCP server** over a local endpoint (loopback by default; LAN/Tailscale
-  binding is an operator configuration choice), authenticated by bearer
+- **MCP server** over a local endpoint (the tailnet address and
+  loopback are bound at the same time by default, so local clients and
+  `tailscale serve` work alongside direct tailnet access; LAN/0.0.0.0
+  binding is an explicit operator choice in Settings/config, never an
+  auto-detected one), authenticated by bearer
   token (§6.3). The server is **client-agnostic**: any MCP client — any
   model, any harness that can invoke MCP tools — can drive it, and
   nothing in the tool surface, protocol behavior, or results assumes a

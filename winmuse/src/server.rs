@@ -5739,20 +5739,30 @@ pub fn tailnet_ipv4() -> Option<String> {
     }
 }
 
-/// Fork spec section 6: only loopback and the Tailscale CGNAT
-/// range (100.64.0.0/10) may ever be bound. Never 0.0.0.0, never
-/// a LAN address, whatever env/config asks for.
-fn bind_allowed(host: &str) -> bool {
+/// Fork spec section 6 (amended): auto-detection may only ever pick
+/// loopback or the Tailscale CGNAT range (100.64.0.0/10). An address
+/// the operator explicitly typed (env/config/Settings) may also be
+/// 0.0.0.0 or a LAN address: that is a deliberate local choice, and
+/// the bearer token (mandatory outside loopback-only) still gates it.
+/// A warning is logged for the wide binds so the choice is visible.
+fn bind_allowed(host: &str, explicit: bool) -> bool {
     if matches!(host, "127.0.0.1" | "localhost" | "::1") {
         return true;
     }
     match host.parse::<std::net::Ipv4Addr>() {
         Ok(ip) => {
             let o = ip.octets();
-            o[0] == 100 && (64..=127).contains(&o[1])
+            if o[0] == 100 && (64..=127).contains(&o[1]) {
+                return true;
+            }
+            explicit
         }
         Err(_) => false,
     }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 /// Where to bind: WINMUSE_HOST/WINMUSE_PORT env, then the config's
@@ -5762,28 +5772,51 @@ fn bind_allowed(host: &str) -> bool {
 /// (LAN, 0.0.0.0) are refused with a warning and fall back to the
 /// tailnet address or loopback.
 pub fn detect_bind(cfg: &Config) -> (String, u16) {
+    detect_binds(cfg).into_iter().next().unwrap()
+}
+
+/// Every address to bind, primary first. Loopback-only binds only
+/// 127.0.0.1. Otherwise the primary is WINMUSE_HOST, then the config
+/// host, then the auto tailnet address (loopback if none), and --
+/// unless serve_loopback is off or the primary already covers it --
+/// 127.0.0.1 is added second so local clients and `tailscale serve`
+/// work at the same time as direct tailnet access. Binding 0.0.0.0
+/// already covers loopback, so no second entry is added for it.
+pub fn detect_binds(cfg: &Config) -> Vec<(String, u16)> {
     let port = std::env::var("WINMUSE_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .or(cfg.server_port)
         .unwrap_or(18081);
     if cfg.loopback_only {
-        return ("127.0.0.1".to_string(), port);
+        return vec![("127.0.0.1".to_string(), port)];
     }
-    let mut host = std::env::var("WINMUSE_HOST")
-        .ok()
-        .filter(|h| !h.is_empty())
+    let env_host = std::env::var("WINMUSE_HOST").ok().filter(|h| !h.is_empty());
+    let explicit = env_host.is_some() || cfg.server_host.is_some();
+    let mut host = env_host
         .or_else(|| cfg.server_host.clone())
         .or_else(|| tailnet_ipv4())
         .unwrap_or_else(|| "127.0.0.1".to_string());
-    if !bind_allowed(&host) {
+    if !bind_allowed(&host, explicit) {
         tracing::warn!(
-            "refusing disallowed bind host '{host}': only loopback and the Tailscale \
-             100.64.0.0/10 range are permitted; falling back"
+            "refusing disallowed bind host '{host}': auto bind is only loopback and the Tailscale \
+             100.64.0.0/10 range; falling back"
         );
         host = tailnet_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
+    } else if explicit && !is_loopback_host(&host) {
+        let o = host.parse::<std::net::Ipv4Addr>().map(|ip| ip.octets());
+        let is_tailnet = matches!(o, Ok(o) if o[0] == 100 && (64..=127).contains(&o[1]));
+        if !is_tailnet {
+            tracing::warn!(
+                "binding explicitly requested host '{host}': this exposes winmuse beyond the tailnet; the bearer token still applies"
+            );
+        }
     }
-    (host, port)
+    let mut binds = vec![(host.clone(), port)];
+    if cfg.serve_loopback && !is_loopback_host(&host) && host != "0.0.0.0" {
+        binds.push(("127.0.0.1".to_string(), port));
+    }
+    binds
 }
 
 /// Constant-time byte comparison for the bearer token, so the
@@ -5856,7 +5889,7 @@ pub fn build_router(shared: Arc<Shared>, host: &str, port: u16) -> axum::Router 
     let mut http_config = StreamableHttpServerConfig::default();
     // rmcp defaults Host validation to loopback only; winmuse is
     // meant to be reachable at the tailnet address.
-    http_config.allowed_hosts = vec![
+    let mut allowed_hosts = vec![
         host.to_string(),
         format!("{host}:{port}"),
         "localhost".to_string(),
@@ -5864,6 +5897,13 @@ pub fn build_router(shared: Arc<Shared>, host: &str, port: u16) -> axum::Router 
         "127.0.0.1".to_string(),
         format!("127.0.0.1:{port}"),
     ];
+    if host == "0.0.0.0" {
+        if let Some(t) = tailnet_ipv4() {
+            allowed_hosts.push(t.clone());
+            allowed_hosts.push(format!("{t}:{port}"));
+        }
+    }
+    http_config.allowed_hosts = allowed_hosts;
     // File-transfer chunks (C8) ride inside JSON: a 16 MiB write
     // chunk is ~22 MiB of base64. The transport default (4 MiB)
     // would cap writes near 3 MiB; reads already allow 16 MiB
@@ -5894,6 +5934,30 @@ mod fg_tests {
             foreground_title: hwnd.map(|_| "T".to_string()),
             foreground_process: hwnd.map(|_| "a.exe".to_string()),
         }
+    }
+
+    #[test]
+    fn detect_binds_dual_and_explicit() {
+        // Explicit tailnet host + serve_loopback (default) = both.
+        let mut cfg = crate::config::Config::default();
+        cfg.server_host = Some("100.97.244.83".to_string());
+        cfg.server_port = Some(18081);
+        assert_eq!(detect_binds(&cfg), vec![("100.97.244.83".to_string(), 18081), ("127.0.0.1".to_string(), 18081)]);
+        // serve_loopback off = primary only.
+        cfg.serve_loopback = false;
+        assert_eq!(detect_binds(&cfg), vec![("100.97.244.83".to_string(), 18081)]);
+        // loopback_only wins over everything.
+        cfg.serve_loopback = true;
+        cfg.loopback_only = true;
+        assert_eq!(detect_binds(&cfg), vec![("127.0.0.1".to_string(), 18081)]);
+        // Explicit 0.0.0.0 is allowed and needs no second loopback entry.
+        cfg.loopback_only = false;
+        cfg.server_host = Some("0.0.0.0".to_string());
+        assert_eq!(detect_binds(&cfg), vec![("0.0.0.0".to_string(), 18081)]);
+        assert!(bind_allowed("0.0.0.0", true));
+        assert!(!bind_allowed("0.0.0.0", false));
+        assert!(!bind_allowed("192.168.1.5", false));
+        assert!(bind_allowed("192.168.1.5", true));
     }
 
     #[test]

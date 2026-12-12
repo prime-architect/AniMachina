@@ -67,13 +67,21 @@ default_method = "sendinput"
 
 [server]
 # Bind address and port. Default: the machine's Tailscale address
-# (100.64.0.0/10) on port 18081, falling back to 127.0.0.1 when no
-# tailnet address exists. The WINMUSE_HOST / WINMUSE_PORT
-# environment variables override these. Only loopback and
-# 100.64.0.0/10 hosts are ever bound; anything else (0.0.0.0, LAN
-# addresses) is refused.
+# (100.64.0.0/10) on port 18081, plus 127.0.0.1 at the same time
+# (serve_loopback), falling back to 127.0.0.1 when no tailnet
+# address exists. The dual bind lets local clients and
+# `tailscale serve` (which needs a loopback backend, e.g.
+# `tailscale serve --bg http://127.0.0.1:18081`) work without
+# giving up direct tailnet access. The WINMUSE_HOST / WINMUSE_PORT
+# environment variables override these, as do the Bind host / Port
+# fields in Settings (bind changes apply after Stop/Start server
+# in the tray, or a restart). Auto-detection only ever picks
+# loopback or a 100.64.0.0/10 host; an explicitly set host may also
+# be 0.0.0.0 or a LAN address, with a warning logged (the bearer
+# token still applies outside loopback-only mode).
 # host = "100.x.x.x"
 # port = 18081
+# serve_loopback = false  (set to stop also binding 127.0.0.1)
 # loopback_only = true  (explicit opt-in: bind 127.0.0.1 only and
 # make the bearer token optional)
 

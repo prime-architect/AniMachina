@@ -362,7 +362,10 @@ can stand in for it.
 - **Anything that can reach the endpoint can operate the PC** —
   mouse, keyboard, clipboard — within the active profile. That is
   the point of the tool, and why the default bind is the tailnet
-  address only. Never bind `0.0.0.0`, never port-forward it.
+  address plus loopback (`127.0.0.1`) at the same time, so local
+  clients and `tailscale serve` work. Binding `0.0.0.0` is possible
+  only when you type it yourself in Settings/config (a warning is
+  logged and the bearer token still applies); never port-forward it.
 - `full` profile + no token + a non-tailnet bind is effectively
   remote desktop control for the network. Don't.
 - If no tailnet address exists at startup, the server falls back
@@ -378,6 +381,11 @@ can stand in for it.
 
 ## Troubleshooting
 
+- **A local client cannot connect, but the tailnet address works.**
+  winmuse binds both by default; check that `serve_loopback` is not
+  set to false in `[server]`, then Stop/Start the server from the
+  tray so the bind is re-read. `curl.exe -i -X POST http://127.0.0.1:18081/mcp -H "Content-Type: application/json" --data "{}"`
+  should return `401` (token required), not connection refused.
 - **The client cannot connect.** On the PC, check the `addr` field
   of `%LOCALAPPDATA%\winmuse\status.json`. If it says `127.0.0.1`,
   no tailnet address was found when winmuse started (Tailscale was

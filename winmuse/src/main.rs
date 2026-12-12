@@ -129,10 +129,10 @@ fn spawn_open_settings_listener() {
 /// state. Each start re-reads the live config for the bind address
 /// and builds a fresh router (fresh MCP sessions).
 async fn supervise(shared: Arc<state::Shared>) {
-    let mut handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     loop {
         let want = shared.control.desired.load(Ordering::Relaxed);
-        match (want, handle.is_some()) {
+        match (want, !handles.is_empty()) {
             (true, false) => {
                 let cfg = shared.config.read().unwrap().clone();
                 // Fork spec section 6: a bearer token is mandatory
@@ -147,35 +147,44 @@ async fn supervise(shared: Arc<state::Shared>) {
                     );
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 } else {
-                    let (host, port) = server::detect_bind(&cfg);
+                    let binds = server::detect_binds(&cfg);
                     if !cfg.loopback_only
-                        && host == "127.0.0.1"
+                        && binds.iter().all(|(h, _)| h == "127.0.0.1")
                         && server::tailnet_ipv4().is_none()
                     {
                         tracing::warn!(
                             "no Tailscale address found; serving on loopback only"
                         );
                     }
-                    match tokio::net::TcpListener::bind(format!("{host}:{port}")).await {
-                        Ok(listener) => {
-                            let app = server::build_router(shared.clone(), &host, port);
-                            *shared.listen.write().unwrap() =
-                                Some(format!("http://{host}:{port}/mcp"));
-                            shared.control.running.store(true, Ordering::Relaxed);
-                            tracing::info!("winmuse serving on http://{host}:{port}/mcp");
-                            handle = Some(tokio::spawn(async move {
-                                let _ = axum::serve(listener, app).await;
-                            }));
+                    // Bind every address (tailnet + loopback by
+                    // default): one failing bind must not take down
+                    // the others, but if none succeed we retry.
+                    let mut addrs: Vec<String> = Vec::new();
+                    for (host, port) in &binds {
+                        match tokio::net::TcpListener::bind(format!("{host}:{port}")).await {
+                            Ok(listener) => {
+                                let app = server::build_router(shared.clone(), host, *port);
+                                tracing::info!("winmuse serving on http://{host}:{port}/mcp");
+                                addrs.push(format!("http://{host}:{port}/mcp"));
+                                handles.push(tokio::spawn(async move {
+                                    let _ = axum::serve(listener, app).await;
+                                }));
+                            }
+                            Err(e) => {
+                                tracing::error!("bind {host}:{port} failed: {e}");
+                            }
                         }
-                        Err(e) => {
-                            tracing::error!("bind {host}:{port} failed: {e} (retrying)");
-                            tokio::time::sleep(Duration::from_secs(3)).await;
-                        }
+                    }
+                    if addrs.is_empty() {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    } else {
+                        *shared.listen.write().unwrap() = Some(addrs.join(", "));
+                        shared.control.running.store(true, Ordering::Relaxed);
                     }
                 }
             }
             (false, true) => {
-                if let Some(h) = handle.take() {
+                for h in handles.drain(..) {
                     h.abort();
                 }
                 shared.control.running.store(false, Ordering::Relaxed);
