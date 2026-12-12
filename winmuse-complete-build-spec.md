@@ -316,7 +316,11 @@ session's** entries in machine-readable form, in two shapes:
   context — tool, target, code, and the legitimate next step Appendix
   A defines for that code.
 - **Filtered query:** the session's entries filtered by code, tool, or
-  time window, for inspecting a pattern the digest surfaces.
+  time window, for inspecting a pattern the digest surfaces. As built,
+  the query takes `tool`, `outcome` (`failure` or `success`), `contains`
+  (case-insensitive text), and `limit` arguments; audit entries are
+  recorded with the caller identity and a hashed session reference,
+  and scoping matches on that reference.
 
 Guardrails: review is **scoped by token** — a client sees its own
 session's entries only, never another client's and never the
@@ -455,7 +459,11 @@ receives input, and clears with the frame when the sequence ends.
 - Non-holders' input calls return `controlled_by_other`, naming the
   holder — input is never interleaved between clients.
 - The lock releases explicitly, on disconnect (with §7.4), or on a
-  configurable idle expiry. Read-only tools are never locked.
+  configurable idle expiry. In this build it also releases when the
+  holding call completes — a finished action never holds the lock
+  against the next session — and the idle expiry remains only as a
+  backstop for sessions that never complete a call. Read-only tools
+  are never locked.
 - **Focus is a lease, never a possession.** Every function that takes
   focus or control — acquiring the input lock, a `confirm_takeover`
   (§7.1), focusing a window for input — must complete the loop and
@@ -566,6 +574,12 @@ capture is flagged `display_layout_changed` with the new layout included.
 `read_window` (§4.5) returns a covered window's UIA tree and text. Pixel
 capture of a covered window is out of scope by nature: it can only show
 the covering application.
+
+**Elevated targets.** Before delivering click, drag, scroll, or
+keyboard input, the server compares the target window's process
+integrity level with its own. When the target outranks the server,
+the call fails with an `ELEVATED_TARGET` message (result code `error`)
+instead of letting Windows silently drop the input (UIPI).
 
 ### 9.3 Capability health report
 
@@ -970,7 +984,9 @@ configured cloud endpoint; the index is stored locally beside the audit
 log. Results are ranked matches with timestamps and live references
 (raise the window, open the audit segment), returned with their source
 entries so the agent verifies before acting — retrieval, not fact. The
-index is derived data: deletable and rebuildable from the audit log,
+index is derived data: deletable (`recall_delete_index`, confirm-gated
+and refused under observe, with the same delete offered beside the
+recall warning in Settings) and rebuildable from the audit log,
 inheriting its retention, and inside the §6.4 wall. Off by default;
 the settings page states plainly, next to the toggle, that indexing
 sends window titles and audit text to the embedding endpoint.
@@ -986,6 +1002,9 @@ sends window titles and audit text to the embedding endpoint.
   configurable retention cap; read-only calls log no frames by default.
 - Export renders the log as a single self-contained HTML file with frames
   inline — a visual replay of everything the agent did.
+- The log file itself is capped (`[audit] max_bytes`, default
+  100 MiB): below the cap nothing is touched; past it, the oldest
+  lines are removed first, keeping the newest 80%.
 - The operator's own input is never logged.
 
 ## 11. Transfer integrity
@@ -994,7 +1013,10 @@ sends window titles and audit text to the embedding endpoint.
   (SHA-256) for client verification.
 - Transfers above a configurable size are chunked with per-chunk
   acknowledgement; an interrupted transfer resumes from the last
-  acknowledged chunk within a configurable window.
+  acknowledged chunk within a configurable window. On write, the
+  client may state the expected `chunk_sha256`: the server verifies
+  it before writing and acknowledges progress only for the verified
+  chunk — a mismatch is refused and records no progress.
 
 ## 12. Acceptance suite
 
