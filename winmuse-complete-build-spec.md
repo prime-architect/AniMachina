@@ -298,7 +298,11 @@ report, and dropped on disconnect. Each subscription has a bounded
 event queue: if events outpace a slow consumer, the oldest queued
 events are dropped and the client receives a dropped-events notice
 with the count — events are never allowed to accumulate without
-bound, and a lagging client is told it lagged.
+bound, and a lagging client is told it lagged. **Sessions age out:**
+a client session idle beyond a bounded lifetime (default 600 seconds)
+is pruned, and its event queues and subscription state are dropped
+with it; dropping a subscription likewise evicts its session. Dead
+sessions never accumulate.
 
 ### 5.4 Session review — the feedback loop
 
@@ -687,10 +691,10 @@ Settings common to all four:
   ordinary fallthrough (§9.5, decision-slot behavior) apply. Every
   attempt is audit-logged, and results name the model that actually
   answered, never just the slot. Entries can be reordered and removed;
-  a chain of one is the primary alone, exactly as before. *Known
-  limitation:* fallback API keys are stored by row position, so
-  reordering rows can misalign a key with its entry — a retained
-  weakness, recorded here rather than hidden.
+  a chain of one is the primary alone, exactly as before. **Blank rows
+  are preserved on save:** a fallback row left empty stays in place as
+  an empty row, so a stored key can never shift onto a different model
+  silently; an empty row sends nothing and harms nothing.
 - `escalation.region_only` — default on: the relevant **region** is
   sent, never the full screen unless configured.
 
@@ -905,9 +909,9 @@ results, with the View Results popup beside it), **Uptime** (the
 provider percentage per the uptime rules), **Latency** and
 **Throughput**, **Cost per million** (including cache-read pricing),
 and cumulative **Tokens used**. Token counters accumulate from tests,
-batteries, and live vision and embedding calls, persisted across runs
-in a usage file beside the configuration; live decision calls are
-not counted.
+batteries, and live calls of every slot — vision, decision, and
+embedding alike — persisted across runs in a usage file beside the
+configuration.
 
 **Settings layout.** Every settings section uses a uniform bordered
 box. Each model category gets its own bordered box; fallback rows
