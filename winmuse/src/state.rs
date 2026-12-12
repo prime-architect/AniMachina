@@ -474,7 +474,7 @@ impl Shared {
         let (kept, deleted) =
             sh.captures.startup_sweep(std::time::Duration::from_secs(ttl_s));
         if kept > 0 || deleted > 0 {
-            tracing::info!("capture cache startup sweep: kept {kept}, deleted {deleted} expired");
+            tracing::info!("capture cache startup sweep: cleared {deleted} crash leftovers");
         }
         sh
     }

@@ -64,10 +64,18 @@ pub(crate) fn normalize_lexical(p: &Path) -> PathBuf {
 }
 
 fn is_inside(path: &Path, root: &Path) -> bool {
-    // Windows paths compare case-insensitively.
+    // Windows paths compare case-insensitively. A root that
+    // itself ends in a separator (a drive root like C:\,
+    // canonicalized to \\?\C:\) must match as a prefix
+    // without doubling the separator, or the root matches
+    // nothing beneath it.
     let p = normalize_lexical(path).to_string_lossy().to_lowercase();
     let r = normalize_lexical(root).to_string_lossy().to_lowercase();
-    p == r || p.starts_with(&format!("{r}\\"))
+    if p == r {
+        return true;
+    }
+    let prefix = if r.ends_with('\\') { r } else { format!("{r}\\") };
+    p.starts_with(&prefix)
 }
 
 /// Resolve a tool path to an absolute jailed path or a hard error.
@@ -198,12 +206,27 @@ pub fn write_file(
     data_b64: &str,
     offset: u64,
     override_protected: bool,
+    expected_chunk_sha256: Option<&str>,
  ) -> Result<(PathBuf, usize, u64, String, String), String> {
     let path = resolve(cfg, raw, true)?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data_b64)
         .map_err(|e| format!("write_file: invalid base64 data: {e}"))?;
     let chunk_sha256 = crate::tokens::hash_bytes(&bytes);
+    // Client-verified acknowledgement (spec 11): when the
+    // client states the hash it believes it sent, the chunk
+    // is verified before anything is written and a mismatch
+    // is refused, so progress can only be acknowledged for a
+    // chunk whose bytes are proven, not merely received.
+    if let Some(expected) = expected_chunk_sha256 {
+        if !expected.trim().is_empty()
+            && !chunk_sha256.eq_ignore_ascii_case(expected.trim())
+        {
+            return Err(format!(
+                "chunk_sha256 mismatch: client expected {expected}, server computed {chunk_sha256}; chunk refused and not acknowledged"
+            ));
+        }
+    }
     // Protected-paths wall (C9): checked before anything is
     // created or written; reads are never walled.
     let canon = crate::protected::canonicalize_for_wall(&path);
@@ -438,4 +461,32 @@ pub fn restore_quarantined(
     }
     move_path(&src_canon, &dest)?;
     Ok(dest)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jail_root_includes_drive_root_children() {
+        // Windows path semantics; the strings are only compared.
+        assert!(is_inside(
+            Path::new(r"\\?\C:\Windows\System32\config\SAM"),
+            Path::new(r"\\?\C:\")
+        ));
+        assert!(is_inside(
+            Path::new(r"C:\ProgramData\probe\f.txt"),
+            Path::new("C:\\")
+        ));
+        assert!(is_inside(
+            Path::new(r"C:\Users\Denve\x.txt"),
+            Path::new(r"C:\Users\Denve")
+        ));
+        assert!(!is_inside(
+            Path::new(r"C:\Users\Denve2\x.txt"),
+            Path::new(r"C:\Users\Denve")
+        ));
+        assert!(!is_inside(Path::new(r"D:\x.txt"), Path::new("C:\\")));
+    }
 }

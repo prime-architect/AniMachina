@@ -52,10 +52,6 @@ impl CaptureCache {
         }
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     /// Write bytes into the cache and register the capture.
     pub fn register(&self, bytes: &[u8], kind: &str) -> Result<(String, PathBuf), String> {
         self.register_at(bytes, kind, SystemTime::now())
@@ -174,48 +170,21 @@ impl CaptureCache {
         n
     }
 
-    /// Startup sweep: register surviving files, delete expired
-    /// ones, so a crashed server leaves no permanent archive.
-    /// Returns (kept, deleted).
-    pub fn startup_sweep(&self, ttl: Duration) -> (usize, usize) {
-        let now = SystemTime::now();
-        let mut kept = 0;
+    /// Startup sweep: delete every leftover file. Anything
+    /// in the cache at startup is a crash leftover - the IDs
+    /// that could acknowledge it died with the process, so
+    /// nothing is kept (spec 9.6). Returns (kept, deleted),
+    /// with kept always 0.
+    pub fn startup_sweep(&self, _ttl: Duration) -> (usize, usize) {
         let mut deleted = 0;
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
             for ent in rd.flatten() {
-                let path = ent.path();
-                let meta = match ent.metadata() {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                let created = meta.modified().unwrap_or(now);
-                if now.duration_since(created).unwrap_or_default() > ttl {
-                    if std::fs::remove_file(&path).is_ok() {
-                        deleted += 1;
-                    }
-                    continue;
+                if std::fs::remove_file(ent.path()).is_ok() {
+                    deleted += 1;
                 }
-                let id = path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if id.is_empty() {
-                    continue;
-                }
-                self.entries.lock().unwrap().insert(
-                    id.clone(),
-                    CaptureEntry {
-                        id,
-                        path,
-                        created,
-                        bytes: meta.len(),
-                        kind: "unknown".to_string(),
-                    },
-                );
-                kept += 1;
             }
         }
-        (kept, deleted)
+        (0, deleted)
     }
 }
 
@@ -264,6 +233,19 @@ mod tests {
         assert_eq!(deleted, 1);
         assert!(!p2.exists());
         assert_eq!(cache.stats().0, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_sweep_clears_all_leftovers() {
+        let (cache, dir) = temp_cache("startup");
+        let (_a, pa) = cache.register(b"aaaa", "screenshot").unwrap();
+        let (_b, pb) = cache.register(b"bbbb", "screenshot").unwrap();
+        let fresh = CaptureCache::new(dir.clone());
+        let (kept, deleted) = fresh.startup_sweep(Duration::from_secs(900));
+        assert_eq!(kept, 0);
+        assert_eq!(deleted, 2);
+        assert!(!pa.exists() && !pb.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -66,14 +66,6 @@ impl MonitorInfo {
     pub fn scale_factor(&self) -> f64 {
         (self.dpi_x as f64) / 96.0
     }
-    pub fn rect(&self) -> RECT {
-        RECT {
-            left: self.left,
-            top: self.top,
-            right: self.right(),
-            bottom: self.bottom(),
-        }
-    }
 }
 
 /// Parse a stable identity from an EDID block: manufacturer

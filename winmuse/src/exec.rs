@@ -53,12 +53,6 @@ pub struct ShellSession {
     pub started: Instant,
 }
 
-impl ShellSession {
-    fn drain(&self) -> String {
-        let mut b = self.buffer.lock().unwrap();
-        std::mem::take(&mut b.data)
-    }
-}
 
 pub type ShellMap = Arc<Mutex<HashMap<String, ShellSession>>>;
 

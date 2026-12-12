@@ -86,7 +86,6 @@ pub fn draw_marks(png_bytes: &[u8], boxes: &[(i32, i32, i32, i32, usize)]) -> Re
         }
     }
     let mut out = std::io::Cursor::new(Vec::new());
-    use image::ImageEncoder;
     let encoder = image::codecs::png::PngEncoder::new(&mut out);
     img.write_with_encoder(encoder)
         .map_err(|e| format!("marks encode: {e}"))?;

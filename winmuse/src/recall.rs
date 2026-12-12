@@ -19,16 +19,6 @@ pub fn index_path() -> std::path::PathBuf {
     crate::config::data_dir().join("recall-index.jsonl")
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct RecallEntry {
-    pub id: u64,
-    pub at: String,
-    pub kind: String,
-    pub text: String,
-    pub hwnd: Option<i64>,
-    pub title: Option<String>,
-}
-
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StoredEntry {
     pub id: u64,

@@ -1034,14 +1034,6 @@ pub fn tab_json(tab: &TabInfo, index: usize) -> Value {
     })
 }
 
-/// Metadata object for health/status style results.
-pub fn describe(tab: &TabInfo) -> Map<String, Value> {
-    let mut m = Map::new();
-    m.insert("id".to_string(), json!(tab.id));
-    m.insert("title".to_string(), json!(tab.title));
-    m.insert("url".to_string(), json!(tab.url));
-    m
-}
 
 #[cfg(test)]
 mod tests {

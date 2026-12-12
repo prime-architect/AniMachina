@@ -1143,6 +1143,7 @@ impl CuServer {
                     "confirm_protected": {"type": "boolean", "default": false},
                     "offset": {"type": "integer", "default": 0},
                     "total_size": {"type": "integer"},
+                    "chunk_sha256": {"type": "string"},
                     "transfer_id": {"type": "string"}},
                     "required": ["path", "data"]})),
             ),
@@ -3877,6 +3878,10 @@ const INPUT_TOOLS: [&str; 14] = [
                 };
                 match crate::files::read_file(&cfg, &gs("path", ""), offset, length) {
                     Ok(r) => {
+                        // Read side: the chunk hash goes back to
+                        // the client, which acknowledges by hash;
+                        // server progress is recorded on serve
+                        // and the client verifies the bytes.
                         let acked = self.shared.transfers.note(
                             &tid,
                             &r.path,
@@ -3929,12 +3934,17 @@ const INPUT_TOOLS: [&str; 14] = [
                     Some(_) => gi("offset", 0).max(0) as u64,
                     None => self.shared.transfers.acked(&tid, window).unwrap_or(0),
                 };
+                let expected_hash = {
+                    let s = gs("chunk_sha256", "");
+                    (!s.trim().is_empty()).then_some(s)
+                };
                 match crate::files::write_file(
                     &cfg,
                     &gs("path", ""),
                     &gs("data", ""),
                     off,
                     confirm_protected,
+                    expected_hash.as_deref(),
                 ) {
                     Ok((path, wrote, total, detail, chunk_hash)) => {
                         let acked = self.shared.transfers.note(
