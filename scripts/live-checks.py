@@ -357,6 +357,22 @@ def main():
         f"sessions={len(sess) if isinstance(sess, list) else 'n/a'} reply={raw[:160]}",
     )
 
+    # W12: session_review includes this session's own failure digest
+    # and filtered audit entries (cross-session isolation is covered
+    # by the staged two-token acceptance run).
+    review_marker = "review-harness-9c31"
+    h.call("wait_for_window", {"title": review_marker, "timeout_s": 0}, timeout=60)
+    data, raw, _ = h.call_json(
+        "session_review", {"contains": review_marker, "limit": 10}, timeout=60
+    )
+    review = (data or {}).get("review") or {}
+    h.report(
+        "w12-review",
+        any(review_marker in str(e) for e in review.get("entries") or [])
+        and review.get("entry_count", 0) > 0,
+        f"entries={len(review.get('entries') or [])} failures={review.get('failure_count')}",
+    )
+
     # W7: health footprint present and internally consistent.
     data, raw, _ = h.call_json("health", timeout=60)
     fp = (data or {}).get("footprint", {})
