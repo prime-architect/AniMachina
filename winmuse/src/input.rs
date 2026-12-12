@@ -363,12 +363,6 @@ pub fn type_text(text: &str) -> Result<usize, String> {
     Ok(text.chars().count())
 }
 
-/// Read the clipboard as text (empty string when it holds no text).
-pub fn clipboard_get_text() -> Result<String, String> {
-    let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
-    cb.get_text().map_err(|e| format!("clipboard get: {e}"))
-}
-
 /// Replace the clipboard contents with text.
 pub fn clipboard_set_text(text: &str) -> Result<(), String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;

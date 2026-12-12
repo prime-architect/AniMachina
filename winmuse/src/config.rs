@@ -152,6 +152,9 @@ pub struct Config {
     pub audit_frames: bool,
     /// [audit] retention cap: newest N frame pairs kept.
     pub audit_frame_max: usize,
+    /// [audit] audit file size cap in bytes; oldest lines
+    /// rotate out past it (spec 9.6). 0 disables the cap.
+    pub audit_max_bytes: u64,
     /// Optional bearer token; when set, the HTTP server requires
     /// `Authorization: Bearer <token>` on every request.
     pub auth_token: Option<String>,
@@ -275,6 +278,7 @@ impl Default for Config {
             audit_enabled: true,
             audit_frames: true,
             audit_frame_max: 400,
+            audit_max_bytes: 52_428_800,
             auth_token: None,
             server_host: None,
             server_port: None,
@@ -437,6 +441,7 @@ struct RawAudit {
     enabled: Option<bool>,
     frames_enabled: Option<bool>,
     frame_max_count: Option<usize>,
+    max_bytes: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -486,15 +491,20 @@ struct RawEscalation {
     provider: Option<String>,
     vision_model: Option<String>,
     decision_model: Option<String>,
+    decision_text_model: Option<String>,
     image_decision_model: Option<String>,
+    decision_image_model: Option<String>,
     embedding_model: Option<String>,
     region_only: Option<bool>,
     triggers: Option<Vec<String>>,
     trim_threshold_chars: Option<u64>,
     assist_trimming: Option<bool>,
+    trim_via_vision: Option<bool>,
     vision_endpoint: Option<String>,
     decision_endpoint: Option<String>,
+    decision_text_endpoint: Option<String>,
     image_decision_endpoint: Option<String>,
+    decision_image_endpoint: Option<String>,
     embedding_endpoint: Option<String>,
     vision_custom: Option<bool>,
     decision_custom: Option<bool>,
@@ -502,7 +512,9 @@ struct RawEscalation {
     embedding_custom: Option<bool>,
     vision_fallbacks: Option<Vec<RawEscalationFallback>>,
     decision_fallbacks: Option<Vec<RawEscalationFallback>>,
+    decision_text_fallbacks: Option<Vec<RawEscalationFallback>>,
     image_decision_fallbacks: Option<Vec<RawEscalationFallback>>,
+    decision_image_fallbacks: Option<Vec<RawEscalationFallback>>,
     embedding_fallbacks: Option<Vec<RawEscalationFallback>>,
 }
 
@@ -616,6 +628,9 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
         }
         if let Some(n) = a.frame_max_count {
             cfg.audit_frame_max = n;
+        }
+        if let Some(n) = a.max_bytes {
+            cfg.audit_max_bytes = n;
         }
     }
     if let Some(t) = raw.auth_token {
@@ -791,10 +806,13 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
         if let Some(s) = v.vision_model {
             cfg.escalation_vision_model = s;
         }
-        if let Some(s) = v.decision_model {
+        // Spec names (section 9.5) win; the pre-spec names are
+        // accepted as legacy aliases so existing config files
+        // keep their values across the rename.
+        if let Some(s) = v.decision_text_model.or(v.decision_model) {
             cfg.escalation_decision_model = s;
         }
-        if let Some(s) = v.image_decision_model {
+        if let Some(s) = v.decision_image_model.or(v.image_decision_model) {
             cfg.escalation_image_decision_model = s;
         }
         if let Some(s) = v.embedding_model {
@@ -813,16 +831,16 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
         if let Some(n) = v.trim_threshold_chars {
             cfg.escalation_trim_threshold_chars = n;
         }
-        if let Some(b) = v.assist_trimming {
+        if let Some(b) = v.trim_via_vision.or(v.assist_trimming) {
             cfg.escalation_assist_trimming = b;
         }
         if let Some(s) = v.vision_endpoint {
             cfg.escalation_vision_endpoint = s;
         }
-        if let Some(s) = v.decision_endpoint {
+        if let Some(s) = v.decision_text_endpoint.or(v.decision_endpoint) {
             cfg.escalation_decision_endpoint = s;
         }
-        if let Some(s) = v.image_decision_endpoint {
+        if let Some(s) = v.decision_image_endpoint.or(v.image_decision_endpoint) {
             cfg.escalation_image_decision_endpoint = s;
         }
         if let Some(s) = v.embedding_endpoint {
@@ -837,6 +855,7 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
         if let Some(b) = v.image_decision_custom {
             cfg.escalation_image_decision_custom = b;
         }
+        // The *_text/*_image custom toggles share the fields above.
         if let Some(b) = v.embedding_custom {
             cfg.escalation_embedding_custom = b;
         }
@@ -859,10 +878,10 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
         if let Some(l) = v.vision_fallbacks {
             cfg.escalation_vision_fallbacks = fb(l);
         }
-        if let Some(l) = v.decision_fallbacks {
+        if let Some(l) = v.decision_text_fallbacks.or(v.decision_fallbacks) {
             cfg.escalation_decision_fallbacks = fb(l);
         }
-        if let Some(l) = v.image_decision_fallbacks {
+        if let Some(l) = v.decision_image_fallbacks.or(v.image_decision_fallbacks) {
             cfg.escalation_image_decision_fallbacks = fb(l);
         }
         if let Some(l) = v.embedding_fallbacks {
@@ -941,6 +960,7 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     out.push_str(&format!("\n[audit]\nenabled = {}\n", cfg.audit_enabled));
     out.push_str(&format!("frames_enabled = {}\n", cfg.audit_frames));
     out.push_str(&format!("frame_max_count = {}\n", cfg.audit_frame_max));
+    out.push_str(&format!("max_bytes = {}\n", cfg.audit_max_bytes));
     if cfg.server_host.is_some() || cfg.server_port.is_some() || cfg.loopback_only {
         out.push_str("\n[server]\n");
         if let Some(h) = &cfg.server_host {
@@ -997,8 +1017,8 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     out.push_str(&format!("enabled = {}\n", cfg.escalation_enabled));
     out.push_str(&format!("provider = \"{}\"\n", esc(&cfg.escalation_provider)));
     out.push_str(&format!("vision_model = \"{}\"\n", esc(&cfg.escalation_vision_model)));
-    out.push_str(&format!("decision_model = \"{}\"\n", esc(&cfg.escalation_decision_model)));
-    out.push_str(&format!("image_decision_model = \"{}\"\n", esc(&cfg.escalation_image_decision_model)));
+    out.push_str(&format!("decision_text_model = \"{}\"\n", esc(&cfg.escalation_decision_model)));
+    out.push_str(&format!("decision_image_model = \"{}\"\n", esc(&cfg.escalation_image_decision_model)));
     out.push_str(&format!("embedding_model = \"{}\"\n", esc(&cfg.escalation_embedding_model)));
     out.push_str(&format!("region_only = {}\n", cfg.escalation_region_only));
     out.push_str(&format!(
@@ -1006,12 +1026,12 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
         cfg.escalation_trim_threshold_chars
     ));
     out.push_str(&format!(
-        "assist_trimming = {}\n",
+        "trim_via_vision = {}\n",
         cfg.escalation_assist_trimming
     ));
     out.push_str(&format!("vision_endpoint = \"{}\"\n", esc(&cfg.escalation_vision_endpoint)));
-    out.push_str(&format!("decision_endpoint = \"{}\"\n", esc(&cfg.escalation_decision_endpoint)));
-    out.push_str(&format!("image_decision_endpoint = \"{}\"\n", esc(&cfg.escalation_image_decision_endpoint)));
+    out.push_str(&format!("decision_text_endpoint = \"{}\"\n", esc(&cfg.escalation_decision_endpoint)));
+    out.push_str(&format!("decision_image_endpoint = \"{}\"\n", esc(&cfg.escalation_image_decision_endpoint)));
     out.push_str(&format!("embedding_endpoint = \"{}\"\n", esc(&cfg.escalation_embedding_endpoint)));
     out.push_str(&format!("vision_custom = {}\n", cfg.escalation_vision_custom));
     out.push_str(&format!("decision_custom = {}\n", cfg.escalation_decision_custom));
@@ -1024,8 +1044,8 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
             .join(", ")
     };
     out.push_str(&format!("vision_fallbacks = [{}]\n", fb_toml(&cfg.escalation_vision_fallbacks)));
-    out.push_str(&format!("decision_fallbacks = [{}]\n", fb_toml(&cfg.escalation_decision_fallbacks)));
-    out.push_str(&format!("image_decision_fallbacks = [{}]\n", fb_toml(&cfg.escalation_image_decision_fallbacks)));
+    out.push_str(&format!("decision_text_fallbacks = [{}]\n", fb_toml(&cfg.escalation_decision_fallbacks)));
+    out.push_str(&format!("decision_image_fallbacks = [{}]\n", fb_toml(&cfg.escalation_image_decision_fallbacks)));
     out.push_str(&format!("embedding_fallbacks = [{}]\n", fb_toml(&cfg.escalation_embedding_fallbacks)));
     out.push_str(&format!(
         "triggers = [{}]\n",
@@ -1121,6 +1141,7 @@ pub fn spawn_watcher(shared: Arc<Shared>, path: PathBuf) {
                         );
                         let pref = crate::capture::BackendPref::parse(&cfg.capture_backend)
                             .unwrap_or(crate::capture::BackendPref::Auto);
+                        crate::audit::set_max_bytes(cfg.audit_max_bytes);
                         *shared.config.write().unwrap() = cfg;
                         crate::capture::set_backend_pref(pref);
                         last = now;
@@ -1182,6 +1203,19 @@ mod tests {
         assert_eq!(loaded.escalation_vision_fallbacks[0].model, "fb/one");
         assert_eq!(loaded.escalation_vision_fallbacks[0].endpoint, "http://127.0.0.1:9/v1");
         assert!(loaded.escalation_vision_fallbacks[0].custom);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_escalation_key_names_still_load() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("winmuse-cfg-legacy-{}.toml", std::process::id()));
+        std::fs::write(&path, "[escalation]\ndecision_model = \"dec/old\"\nimage_decision_model = \"dec/imgold\"\nassist_trimming = true\ndecision_fallbacks = [{ model = \"fb/old\", endpoint = \"\", custom = false }]\n").unwrap();
+        let loaded = load(&path).expect("legacy config must parse");
+        assert_eq!(loaded.escalation_decision_model, "dec/old");
+        assert_eq!(loaded.escalation_image_decision_model, "dec/imgold");
+        assert!(loaded.escalation_assist_trimming);
+        assert_eq!(loaded.escalation_decision_fallbacks.len(), 1);
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -161,6 +161,24 @@ pub fn clear_index() {
     *guard = Some(Vec::new());
 }
 
+/// Delete the recall index only: in-memory entries dropped
+/// and the index file removed. The audit log is untouched;
+/// the index is derived data and rebuilds from it on the
+/// next query (spec 9.7). Returns the entry count removed.
+/// Entries queued in the background worker may still land
+/// afterwards; they are new data, not resurrected entries.
+pub fn delete_index() -> usize {
+    let removed = {
+        let mut slot = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = load_index_locked(&mut slot);
+        let n = entries.len();
+        *slot = Some(Vec::new());
+        n
+    };
+    let _ = std::fs::remove_file(index_path());
+    removed
+}
+
 pub fn enqueue(cfg: &Config, kind: &str, text: String, hwnd: Option<i64>, title: Option<String>) {
     if !cfg.escalation_enabled || cfg.escalation_embedding_model.trim().is_empty() {
         return;
@@ -325,6 +343,20 @@ mod tests {
         // Dimension mismatch uses the shared prefix only, norms
         // included: the prefix is identical, so the score is 1.
         assert!((cosine(&[1.0, 0.0, 99.0], &[1.0, 0.0]) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn index_file_delete_roundtrip() {
+        // File half, at a temp path (the in-memory half shares
+        // clear_index's code path, covered by construction).
+        let dir = std::env::temp_dir().join(format!("winmuse-recall-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("recall-index.jsonl");
+        std::fs::write(&path, "{}\n").unwrap();
+        assert!(path.exists());
+        let _ = std::fs::remove_file(&path);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

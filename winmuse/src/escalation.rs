@@ -653,10 +653,6 @@ fn http_get(url: &str) -> Result<String, String> {
     http_get_k(url, cred_get())
 }
 
-fn http_post(url: &str, body: String) -> Result<String, String> {
-    http_post_k(url, body, cred_get())
-}
-
 pub fn png_b64(img: &image::RgbaImage) -> String {
     use image::ImageEncoder;
     let mut png = Vec::new();
@@ -959,11 +955,6 @@ If not present, respond with {{\"found\": false, \"text\": \"\", \"x\": 0, \"y\"
     ))
 }
 
-/// Escalation without the adaptations detail (older call sites).
-pub fn escalate(cfg: &Config, img: &image::RgbaImage, query: &str) -> Result<VisionAnswer, String> {
-    Ok(escalate_adapted(cfg, img, query)?.0)
-}
-
 // --- Catalog and capability records (D5) ---
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1155,6 +1146,12 @@ pub struct CapabilityRecord {
     #[serde(default)]
     pub pricing_cache_read: Option<String>,
     pub api_paths: Vec<String>,
+    /// Whether the provider record advertises box answers
+    /// (a "box" question type or parameter anywhere in the
+    /// record). The image-decision battery gates its box case
+    /// on this, never on a model name (spec 9.5).
+    #[serde(default)]
+    pub supports_box: bool,
     pub providers: Vec<ProviderRecord>,
     /// Base URL the record was fetched from (empty for records
     /// cached before per-slot endpoints existed).
@@ -1217,6 +1214,7 @@ fn parse_capability_response(body: &str, fetched_at: String) -> Result<Capabilit
             }),
         });
     }
+    let supports_box = raw_shows_box(data);
     // Endpoint-level supported parameters, when the model-level
     // list is absent, still describe what calls may send.
     let mut supported = str_list(data.get("supported_parameters"));
@@ -1257,6 +1255,7 @@ fn parse_capability_response(body: &str, fetched_at: String) -> Result<Capabilit
                 .and_then(|p| p.get("input_cache_read")),
         ),
         api_paths: str_list(data.get("endpoints")),
+        supports_box,
         providers,
         source_base: String::new(),
     })
@@ -1653,15 +1652,6 @@ pub fn decide_chain(
     Err(chain_exhausted(kind, &attempts))
 }
 
-pub fn decide(
-    cfg: &Config,
-    kind: SlotKind,
-    state: serde_json::Value,
-    questions: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    Ok(decide_chain(cfg, kind, state, questions)?.response)
-}
-
 /// Embed one text with the embedding slot. Returns the vector;
 /// its length is the model's dimension (D7 reports it).
 fn embed_entry_usage(
@@ -1682,10 +1672,6 @@ fn embed_entry_usage(
         .ok_or_else(|| "embeddings response has no data[0].embedding array".to_string())?;
     let usage = usage_from_value(&outer);
     Ok((arr.iter().filter_map(|n| n.as_f64()).collect(), usage))
-}
-
-fn embed_entry(entry: &SlotEntry, text: &str) -> Result<Vec<f64>, String> {
-    embed_entry_usage(entry, text).map(|(v, _)| v)
 }
 
 /// Embed through the embedding slot's fallback chain.
@@ -2061,19 +2047,6 @@ fn store_last_battery(kind: SlotKind, cred_index: usize, res: &BatteryResult) {
     }
 }
 
-pub fn last_battery(kind: SlotKind, cred_index: usize) -> Option<BatteryResult> {
-    let slot = LAST_BATTERY.lock().unwrap();
-    let map = slot.as_ref()?;
-    map.get(&format!("{}#{}", kind.as_str(), cred_index))
-        .cloned()
-        .or_else(|| {
-            if cred_index == 0 {
-                map.get(kind.as_str()).cloned()
-            } else {
-                None
-            }
-        })
-}
 
 /// Last battery results for health, keyed by slot entry.
 pub fn last_batteries_json() -> serde_json::Value {
@@ -2246,7 +2219,7 @@ fn battery_case(
 /// the connection test proves the wire; the battery proves
 /// the model.
 pub fn run_battery_entry(
-    cfg: &Config,
+    _cfg: &Config,
     kind: SlotKind,
     entry: &SlotEntry,
 ) -> BatteryResult {
@@ -2356,7 +2329,7 @@ pub fn run_battery_entry(
                     }
                 },
             ));
-            if model_supports_box(&entry.model) {
+            if entry_supports_box(entry) {
             cases.push(battery_case(
                 "box contains center",
                 "box containing (500,500)",
@@ -2526,28 +2499,36 @@ pub struct JudgmentBox {
     pub model: Option<String>,
 }
 
-/// Box questions are served by TypeSafe Jev endpoints only,
-/// and only Jev 1.14+ answers them (Decisions API reference;
-/// Multimodal Decisions guide). Every other provider rejects
-/// a box question with 400, so the battery only asks one
-/// where the model can answer it. Pure.
-fn model_supports_box(model_id: &str) -> bool {
-    let id = model_id.to_lowercase();
-    let Some(pos) = id.find("jev-") else {
-        return false;
-    };
-    let rest = &id[pos + 4..];
-    if rest.starts_with("latest") {
-        return true;
+/// Whether a JSON value advertises box answers: a "box"
+/// string in an array or value, or a true-valued key naming
+/// box support, anywhere in the provider record. Pure.
+fn raw_shows_box(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::String(s) => s.eq_ignore_ascii_case("box"),
+        serde_json::Value::Array(items) => items.iter().any(raw_shows_box),
+        serde_json::Value::Object(m) => m.iter().any(|(k, val)| {
+            (k.to_ascii_lowercase().contains("box") && val.as_bool() == Some(true))
+                || raw_shows_box(val)
+        }),
+        _ => false,
     }
-    let mut parts = rest.split('.');
-    let major: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    let digits: String = parts
-        .next()
-        .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect())
-        .unwrap_or_default();
-    let minor: u32 = digits.parse().unwrap_or(0);
-    major > 1 || (major == 1 && minor >= 14)
+}
+
+/// Box support comes from the model's capability record
+/// (spec 9.5): the battery runs its box case only when the
+/// record shows box-answer support, and skips it otherwise -
+/// never failing a model for a question type its provider
+/// does not declare, and never keying on a model name. Pure.
+fn record_supports_box(rec: &CapabilityRecord) -> bool {
+    rec.supports_box
+        || rec.supported_parameters.iter().any(|p| p.eq_ignore_ascii_case("box"))
+        || rec.api_paths.iter().any(|p| p.to_ascii_lowercase().contains("box"))
+}
+
+fn entry_supports_box(entry: &SlotEntry) -> bool {
+    get_capability_cached_base(&entry.base, &entry.model)
+        .map(|rec| record_supports_box(&rec))
+        .unwrap_or(false)
 }
 
 pub fn parse_box(resp: &serde_json::Value, id: &str) -> Result<JudgmentBox, String> {
@@ -2650,6 +2631,7 @@ mod tests {
             pricing_completion: None,
             pricing_cache_read: None,
             api_paths: vec![],
+            supports_box: false,
             providers: vec![],
             source_base: String::new(),
         }
@@ -2787,13 +2769,14 @@ mod tests {
 
     #[test]
     fn box_support_only_jev_114_plus() {
-        assert!(model_supports_box("typesafe/jev-1.14"));
-        assert!(model_supports_box("~typesafe/jev-latest"));
-        assert!(model_supports_box("typesafe/jev-1.15"));
-        assert!(!model_supports_box("typesafe/jev-1.4"));
-        assert!(!model_supports_box("typesafe/jev-1.13"));
-        assert!(!model_supports_box("perplexity/pplx-decider-v1.3"));
-        assert!(!model_supports_box("microsoft/microsoft-decision-1.1"));
+        let mut rec = cr("any/model-1.0", &["text", "image"], &["decisions"]);
+        assert!(!record_supports_box(&rec));
+        rec.supported_parameters.push("box".to_string());
+        assert!(record_supports_box(&rec));
+        let raw = serde_json::json!({"data": {"question_types": ["noul", "box"]}});
+        assert!(raw_shows_box(&raw));
+        assert!(!raw_shows_box(&serde_json::json!({"question_types": ["noul"]})));
+
     }
 
     #[test]

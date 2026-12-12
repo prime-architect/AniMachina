@@ -119,7 +119,7 @@ environment variables. Or point any MCP client at
 `http://<tailscale-ip>:18081/mcp` (Streamable HTTP, protocol
 version 2025-03-26).
 
-## Tools (69)
+## Tools (70)
 
 | Tool | Kind | Notes |
 |---|---|---|
@@ -170,6 +170,7 @@ version 2025-03-26).
 | `audit_export` | read | visual audit replay as one HTML file (A4) |
 | `fetch_raw_result` | read | retrieve the raw text of a trimmed tool result by its `result_id` |
 | `recall` | read | semantic recall over indexed window titles, audit entries, and snapshots (D4; needs the embedding slot) |
+| `recall_delete_index` | action | delete the recall index only (confirm-gated); audit log untouched, index rebuilds from it |
 | `verify_state` | read | probability-scored yes/no, choice, score, or box questions via the decision slots (D6); advisory, with fallthrough on low confidence |
 
 | Tool | Kind | Notes |

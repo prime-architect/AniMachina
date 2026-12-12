@@ -552,6 +552,32 @@ def main():
             except Exception as exc:
                 print(f"a3-resume failed: {exc}", flush=True)
 
+    # W11: launch baseline present in health (spec 9.1 launch verification).
+    data, raw, _ = h.call_json("health", timeout=60)
+    baseline = (data or {}).get("launch_baseline") or {}
+    base_mons = baseline.get("monitors") or []
+    cap_mons = ((data or {}).get("capture") or {}).get("monitors") or []
+    h.report(
+        "w11-baseline",
+        len(base_mons) == len(cap_mons) and len(base_mons) > 0
+        and all("identity_certain" in m for m in cap_mons),
+        f"baseline={len(base_mons)} monitors={len(cap_mons)}",
+    )
+
+    # W11: unknown monitor_id is stale, never a silent primary capture.
+    err, texts, _ = h.call("screenshot", {"monitor_id": "NO-SUCH-DISPLAY-W11"}, timeout=60)
+    joined = " ".join(texts)
+    h.report("w11-stale", err and "STALE_REF" in joined, joined[:180])
+
+    # W11: recall index delete refuses without confirm; audit survives.
+    err, texts, _ = h.call("recall_delete_index", {}, timeout=60)
+    joined = " ".join(texts)
+    h.report(
+        "w11-recall-delete-gate",
+        "REFUSED" in joined and os.path.exists(audit_path),
+        joined[:160],
+    )
+
     failed = [name for name, ok in h.results if not ok]
     if failed:
         print(f"SUMMARY FAIL: {', '.join(failed)}")

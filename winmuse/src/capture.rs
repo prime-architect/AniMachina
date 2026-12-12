@@ -318,6 +318,9 @@ fn grab_monitor(m: &MonitorInfo) -> Result<image::RgbaImage, String> {
 pub struct MonitorProbe {
     pub index: usize,
     pub device_name: String,
+    pub identity: String,
+    pub identity_certain: bool,
+    pub adapter: String,
     pub left: i32,
     pub top: i32,
     pub width: i32,
@@ -348,6 +351,9 @@ pub fn probe_monitors() -> Vec<MonitorProbe> {
         out.push(MonitorProbe {
             index: m.index,
             device_name: m.device_name.clone(),
+            identity: m.identity.clone(),
+            identity_certain: m.identity_certain,
+            adapter: m.adapter.clone(),
             left: m.left,
             top: m.top,
             width: m.width,

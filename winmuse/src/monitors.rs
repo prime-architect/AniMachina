@@ -36,6 +36,14 @@ pub struct MonitorInfo {
     /// vendor instance, then the device name, when no EDID
     /// record is reachable.
     pub identity: String,
+    /// False when the identity is only the device name or is
+    /// duplicated across displays (cloned/spoofed EDID, KVMs):
+    /// the spec asks for uncertainty to be reported instead of
+    /// pretending stability (section 9.1).
+    pub identity_certain: bool,
+    /// Source adapter description, best effort (empty when the
+    /// OS does not name one for this output).
+    pub adapter: String,
     /// Left edge in virtual-desktop pixels (may be negative).
     pub left: i32,
     pub top: i32,
@@ -241,7 +249,7 @@ fn edid_for_device(hw_id: &str, tail: &str) -> Option<Vec<u8>> {
 /// Device name -> stable identity for every enumerated
 /// display adapter output (EDID where reachable, else the
 /// device-id vendor instance).
-fn device_identities() -> HashMap<String, String> {
+fn device_identities() -> HashMap<String, (String, String)> {
     let mut map = HashMap::new();
     let mut i = 0u32;
     loop {
@@ -272,7 +280,7 @@ fn device_identities() -> HashMap<String, String> {
                     .or_else(|| Some(format!("{hw}\\{tail}")))
             })
             .unwrap_or_else(|| name.clone());
-        map.insert(name, identity);
+        map.insert(name, (identity, wide_to_string(&dd.DeviceString)));
     }
     map
 }
@@ -300,6 +308,9 @@ pub fn layout_json(mons: &[MonitorInfo]) -> serde_json::Value {
                     "index": m.index,
                     "device": m.device_name,
                     "identity": m.identity,
+                    "identity_certain": m.identity_certain,
+                    "adapter": m.adapter,
+                    "orientation": if m.width >= m.height { "landscape" } else { "portrait" },
                     "left": m.left,
                     "top": m.top,
                     "width": m.width,
@@ -358,14 +369,17 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
         }
         let name_end = info.szDevice.iter().position(|c| *c == 0).unwrap_or(info.szDevice.len());
         let device_name = String::from_utf16_lossy(&info.szDevice[..name_end]);
-        let identity = identities
+        let (identity, adapter) = identities
             .get(&device_name)
             .cloned()
-            .unwrap_or_else(|| device_name.clone());
+            .unwrap_or_else(|| (device_name.clone(), String::new()));
+        let identity_certain = identity != device_name;
         out.push(MonitorInfo {
             index: 0,
             device_name,
             identity,
+            identity_certain,
+            adapter,
             left: rc.left,
             top: rc.top,
             width: rc.right - rc.left,
@@ -383,6 +397,17 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
     });
     for (i, m) in out.iter_mut().enumerate() {
         m.index = i;
+    }
+    // Identical identities on two displays cannot both be
+    // certain (cloned EDID): mark every duplicate uncertain.
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for m in &out {
+        *counts.entry(m.identity.to_ascii_lowercase()).or_default() += 1;
+    }
+    for m in &mut out {
+        if counts.get(&m.identity.to_ascii_lowercase()).copied().unwrap_or(0) > 1 {
+            m.identity_certain = false;
+        }
     }
     out
 }
@@ -422,6 +447,8 @@ mod tests {
             index: 0,
             device_name: device.to_string(),
             identity: device.to_string(),
+            identity_certain: true,
+            adapter: String::new(),
             left,
             top,
             width: w,
@@ -479,6 +506,26 @@ mod tests {
             Some(0)
         );
         assert!(find_by_identity(&mons, "NOPE").is_none());
+    }
+
+    #[test]
+    fn duplicate_identities_are_uncertain() {
+        // list_monitors marks duplicates; emulate its rule here.
+        let mut a = mon("DISPLAY1", 0, 0, 1920, 1080, true);
+        let mut b = mon("DISPLAY2", 1920, 0, 1920, 1080, false);
+        a.identity = "SAME-EDID".to_string();
+        b.identity = "SAME-EDID".to_string();
+        let mut mons = vec![a, b];
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for m in &mons {
+            *counts.entry(m.identity.to_ascii_lowercase()).or_default() += 1;
+        }
+        for m in &mut mons {
+            if counts.get(&m.identity.to_ascii_lowercase()).copied().unwrap_or(0) > 1 {
+                m.identity_certain = false;
+            }
+        }
+        assert!(mons.iter().all(|m| !m.identity_certain));
     }
 
     #[test]

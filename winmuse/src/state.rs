@@ -311,8 +311,14 @@ pub struct Shared {
     pub control: ServerControl,
     /// The address the server is currently bound to, for status.
     pub listen: RwLock<Option<String>>,
-    /// Layout signature of the last capture/report (B4).
-    pub last_layout_sig: Mutex<Option<String>>,
+    /// Layout signature of the last capture/report, per
+    /// session (B4): one client's capture must not consume
+    /// another client's layout-change notice (spec 9.1).
+    pub last_layout_sig: Mutex<std::collections::HashMap<String, String>>,
+    /// Launch topology baseline (spec 9.1): per-display test
+    /// capture results recorded at startup and re-recorded on
+    /// layout change, served in the health report.
+    pub launch_baseline: Mutex<Option<String>>,
     /// Most recent tool call (name + time) for the A3 tray display.
     pub last_action: Mutex<Option<(String, Instant)>>,
     /// Monotonic sequence for audit frame file names (A4).
@@ -428,6 +434,7 @@ pub struct ControlHolder {
 
 impl Shared {
     pub fn new(config: Config, audit_path: PathBuf) -> Self {
+        crate::audit::set_max_bytes(config.audit_max_bytes);
         crate::capture::set_backend_pref(
             crate::capture::BackendPref::parse(&config.capture_backend)
                 .unwrap_or(crate::capture::BackendPref::Auto),
@@ -442,7 +449,8 @@ impl Shared {
             audit_path,
             control: ServerControl::default(),
             listen: RwLock::new(None),
-            last_layout_sig: Mutex::new(None),
+            last_layout_sig: Mutex::new(Default::default()),
+            launch_baseline: Mutex::new(None),
             last_action: Mutex::new(None),
             audit_seq: AtomicU64::new(0),
             shells: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -501,11 +509,32 @@ impl Shared {
         }
     }
 
-    /// Compare the current layout with the last capture/report
-    /// signature, store the new one, and report whether it changed
-    /// (supplement B4). The first call sets the baseline.
-    pub fn note_layout(&self, mons: &[crate::monitors::MonitorInfo]) -> bool {
-        crate::monitors::layout_changed(&self.last_layout_sig, mons)
+    /// Compare the current layout with this session's last
+    /// capture/report signature, store the new one, and report
+    /// whether it changed (supplement B4). The first call for a
+    /// session only sets its baseline.
+    pub fn note_layout(&self, session: &str, mons: &[crate::monitors::MonitorInfo]) -> bool {
+        let sig = crate::monitors::layout_signature(mons);
+        let mut guard = self.last_layout_sig.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = matches!(guard.get(session), Some(old) if *old != sig);
+        guard.insert(session.to_string(), sig);
+        changed
+    }
+
+    /// Probe every display once and store the result as the
+    /// launch/topology baseline (spec 9.1 launch verification).
+    pub fn refresh_launch_baseline(&self) {
+        let probes = crate::capture::probe_monitors();
+        let value = serde_json::json!({
+            "at": crate::audit::now_iso8601(),
+            "monitors": probes.iter().map(|p| serde_json::json!({
+                "index": p.index, "device": p.device_name,
+                "identity": p.identity, "identity_certain": p.identity_certain,
+                "ok": p.ok, "backend": p.backend, "error": p.error,
+            })).collect::<Vec<_>>(),
+        });
+        *self.launch_baseline.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(value.to_string());
     }
 
     /// Record the most recent tool call for the tray tooltip and

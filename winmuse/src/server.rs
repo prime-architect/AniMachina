@@ -729,6 +729,30 @@ fn intended_target(
     }
 }
 
+/// Keep only the newest `keep` diagnostics bundles; the
+/// bundle is a generated artifact and must not accumulate
+/// (spec 9.6). Names sort by their unix-second suffix.
+fn prune_diagnostics(dir: &std::path::Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<std::path::PathBuf> = rd
+.flatten()
+.map(|e| e.path())
+.filter(|p| {
+    p.file_name()
+        .map(|n| {
+            let n = n.to_string_lossy();
+            n.starts_with("diagnostics-") && n.ends_with(".json")
+        })
+        .unwrap_or(false)
+})
+.collect();
+    files.sort();
+    let excess = files.len().saturating_sub(keep);
+    for f in files.iter().take(excess) {
+let _ = std::fs::remove_file(f);
+    }
+}
+
 impl CuServer {
     pub fn new(shared: Arc<Shared>) -> Self {
         Self { shared }
@@ -1059,6 +1083,13 @@ impl CuServer {
                     "required": ["query"]})),
             ),
             Tool::new(
+                "recall_delete_index",
+                "Delete the semantic recall index only (derived data beside the audit log). The audit log itself is untouched and the index rebuilds from it on the next recall query. Requires confirm: true; refused under the observe profile.",
+                schema(json!({"type": "object", "properties": {
+                    "confirm": {"type": "boolean"}},
+                    "required": ["confirm"]})),
+            ),
+            Tool::new(
                 "fetch_raw_result",
                 "Retrieve the raw (untrimmed) text of a tool result that was returned trimmed. Pass the result_id from the trimmed result's marker. Raw texts expire after the captures retention window.",
                 schema(json!({"type": "object", "properties": {
@@ -1370,28 +1401,32 @@ impl CuServer {
     /// Resolve `screenshot`/`find_text` target arguments to a
     /// CaptureTarget. Precedence: virtual_desktop > hwnd > monitor
     /// > primary.
-    fn capture_target(a: &Map<String, Value>) -> capture::CaptureTarget {
+    fn capture_target(a: &Map<String, Value>) -> Result<capture::CaptureTarget, String> {
         let gb = |k: &str, d: bool| a.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
         let gi = |k: &str| a.get(k).and_then(|v| v.as_i64());
         if gb("virtual_desktop", false) {
-            capture::CaptureTarget::VirtualDesktop
+            Ok(capture::CaptureTarget::VirtualDesktop)
         } else if let Some(h) = gi("hwnd") {
             if h != 0 {
-                return capture::CaptureTarget::Window(h as isize);
+                return Ok(capture::CaptureTarget::Window(h as isize));
             }
-            capture::CaptureTarget::Primary
+            Ok(capture::CaptureTarget::Primary)
         } else if let Some(mid) = a.get("monitor_id").and_then(|v| v.as_str()) {
+            // A named display that no longer exists is stale,
+            // never a silent capture of the primary (spec 9.1).
             match crate::monitors::find_by_identity(
                 &crate::monitors::list_monitors(),
                 mid,
             ) {
-                Some(m) => capture::CaptureTarget::Monitor(m.index),
-                None => capture::CaptureTarget::Primary,
+                Some(m) => Ok(capture::CaptureTarget::Monitor(m.index)),
+                None => Err(format!(
+                    "STALE_REF: monitor_id '{mid}' does not match a connected display; call screen_info for the current layout"
+                )),
             }
         } else if let Some(m) = gi("monitor") {
-            capture::CaptureTarget::Monitor(m.clamp(0, i64::MAX) as usize)
+            Ok(capture::CaptureTarget::Monitor(m.clamp(0, i64::MAX) as usize))
         } else {
-            capture::CaptureTarget::Primary
+            Ok(capture::CaptureTarget::Primary)
         }
     }
 
@@ -1445,7 +1480,7 @@ impl CuServer {
             "wait_for_change", "wait_for_process", "audit_export", "read_window", "health", "subscribe", "unsubscribe", "session_review",
             "fetch_raw_result", "recall", "verify_state", "browser_status", "diagnostics_bundle",
         ];
-        /// Appendix A result code block, appended additively to
+/// Appendix A result code block, appended additively to
 /// tool results by the dispatch wrapper (primary content
 /// is unchanged).
 fn result_code_block(code: &str) -> ContentBlock {
@@ -1848,6 +1883,7 @@ const INPUT_TOOLS: [&str; 14] = [
                             .map(|d| d.as_secs())
                             .unwrap_or(0);
                         let path = dir.join(format!("diagnostics-{secs}.json"));
+                        prune_diagnostics(&dir, 10);
                         let audit_text = std::fs::read_to_string(&self.shared.audit_path)
                             .unwrap_or_default();
                         let mut tail_lines: Vec<&str> = audit_text.lines().collect();
@@ -1996,6 +2032,10 @@ const INPUT_TOOLS: [&str; 14] = [
                         json!({
                             "index": p.index,
                             "device": p.device_name,
+                            "identity": p.identity,
+                            "identity_certain": p.identity_certain,
+                            "adapter": p.adapter,
+                            "orientation": if p.width >= p.height { "landscape" } else { "portrait" },
                             "primary": p.primary,
                             "rect": [p.left, p.top, p.width, p.height],
                             "backend": p.backend,
@@ -2034,6 +2074,10 @@ const INPUT_TOOLS: [&str; 14] = [
                         "message": {"available": true},
                         "uia": {"available": uia_health.is_ok()},
                     },
+                    "launch_baseline": self.shared.launch_baseline.lock().ok()
+                        .and_then(|g| g.clone())
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        .unwrap_or(Value::Null),
                     "capture_cache": {
                         "count": cache_stats.0,
                         "total_bytes": cache_stats.1,
@@ -2144,7 +2188,10 @@ const INPUT_TOOLS: [&str; 14] = [
                 }
             }
             "screenshot" => {
-                let target = Self::capture_target(a);
+                let target = match Self::capture_target(a) {
+                    Ok(t) => t,
+                    Err(e) => return err(e),
+                };
                 let scale_down = gb("scale_down", true);
                 match self.grab_clean(&target, scale_down) {
                     Ok(shot) => {
@@ -2168,7 +2215,7 @@ const INPUT_TOOLS: [&str; 14] = [
                             ));
                         }
                         let mons_now = crate::monitors::list_monitors();
-                        let layout_changed = self.shared.note_layout(&mons_now);
+                        let layout_changed = self.shared.note_layout(session, &mons_now);
                         let mut fg_info = json!({"foreground": foreground_json(&crate::presence::sample()),
                     "display_layout_changed": layout_changed, "display_layout_changed": layout_changed});
                         if layout_changed {
@@ -2344,7 +2391,7 @@ const INPUT_TOOLS: [&str; 14] = [
             }
             "screen_info" => {
                 let monitors = crate::monitors::list_monitors();
-                let layout_changed = self.shared.note_layout(&monitors);
+                let layout_changed = self.shared.note_layout(session, &monitors);
                 let (vl, vt, vw, vh) = crate::monitors::virtual_desktop_rect(&monitors);
                 let primary = monitors.iter().find(|m| m.primary);
                 let st = self.shared.scale.lock().unwrap();
@@ -2368,6 +2415,7 @@ const INPUT_TOOLS: [&str; 14] = [
                         "index": m.index,
                         "device": m.device_name,
                         "identity": m.identity,
+                        "identity_certain": m.identity_certain,
                         "left": m.left,
                         "top": m.top,
                         "width": m.width,
@@ -3495,7 +3543,10 @@ const INPUT_TOOLS: [&str; 14] = [
                 // needs an image; other kinds use one when given).
                 let captured: Option<(image::RgbaImage, i32, i32)> =
                     if kind == "box" || has_image_ev {
-                        let target = Self::capture_target(a);
+                        let target = match Self::capture_target(a) {
+                            Ok(t) => t,
+                            Err(e) => return err(e),
+                        };
                         match capture::grab_fullres(&target) {
                             Ok((mut img, ox2, oy2, degraded)) => {
                                 if let Some(reason) = degraded {
@@ -3677,6 +3728,26 @@ const INPUT_TOOLS: [&str; 14] = [
                         "deterministic_answer": deterministic.map(Value::String).unwrap_or(Value::Null),
                     }).to_string()),
                 }
+            },
+            "recall_delete_index" => {
+                if eff_profile == crate::config::Profile::Observe {
+                    return err(
+                        "REFUSED: profile 'observe' is read-only; recall_delete_index is not allowed"
+                            .to_string(),
+                    );
+                }
+                if !gb("confirm", false) {
+                    return err(
+                        "REFUSED: recall_delete_index requires confirm: true".to_string(),
+                    );
+                }
+                let removed = crate::recall::delete_index();
+                text(json!({
+                    "deleted": true,
+                    "entries_removed": removed,
+                    "audit_preserved": true,
+                    "note": "index rebuilds from the audit log on the next recall query",
+                }).to_string())
             },
             "recall" => {
                 let query = gs("query", "");
@@ -3883,11 +3954,13 @@ const INPUT_TOOLS: [&str; 14] = [
                             "transfer_id": tid,
                             "acked_offset": acked,
                         });
-                        if expected_total > 0 && off + wrote as u64 >= expected_total {
-                            match crate::files::file_sha256(&path) {
-                                Ok(h) => obj["file_sha256"] = json!(h),
-                                Err(e) => obj["file_sha256_error"] = json!(e),
-                            }
+                        // Every write returns the hash of the
+                        // file as it now stands (spec 11); for a
+                        // completed transfer this is the final hash
+                        // the client verifies against.
+                        match crate::files::file_sha256(&path) {
+                            Ok(h) => obj["file_sha256"] = json!(h),
+                            Err(e) => obj["file_sha256_error"] = json!(e),
                         }
                         if !detail.is_empty() {
                             obj["detail"] = json!(detail);
@@ -4189,7 +4262,10 @@ const INPUT_TOOLS: [&str; 14] = [
                 if query.trim().is_empty() {
                     err("find_text requires non-empty text".to_string())
                 } else {
-                    let target = Self::capture_target(a);
+                    let target = match Self::capture_target(a) {
+                        Ok(t) => t,
+                        Err(e) => return err(e),
+                    };
                     match capture::grab_fullres(&target) {
                         Ok((img, ox, oy, degraded)) => {
                             if let Some(reason) = degraded {
@@ -4733,7 +4809,10 @@ const INPUT_TOOLS: [&str; 14] = [
                     let source = gs("source", "auto").to_lowercase();
                     let timeout_s = gf("timeout_s", 30.0).clamp(0.0, 600.0);
                     let poll_ms = gi("poll_ms", 250).clamp(50, 5000) as u64;
-                    let target = Self::capture_target(a);
+                    let target = match Self::capture_target(a) {
+                        Ok(t) => t,
+                        Err(e) => return err(e),
+                    };
                     let region = a.get("region").cloned();
                     let hwnd_opt = a.get("hwnd").and_then(|v| v.as_i64()).filter(|h| *h != 0).map(|h| h as isize);
                     let want_title = { let t = gs("title", ""); (!t.trim().is_empty()).then_some(t) };
@@ -4823,7 +4902,10 @@ const INPUT_TOOLS: [&str; 14] = [
                 let settled_s = gf("settled_s", 2.0).clamp(0.1, 600.0);
                 let timeout_s = gf("timeout_s", 30.0).clamp(0.0, 600.0);
                 let poll_ms = gi("poll_ms", 250).clamp(50, 5000) as u64;
-                let target = Self::capture_target(a);
+                let target = match Self::capture_target(a) {
+                    Ok(t) => t,
+                    Err(e) => return err(e),
+                };
                 let region = a.get("region").cloned();
                 let mut prev: Option<Vec<u8>> = None;
                 let mut last_change = std::time::Instant::now();

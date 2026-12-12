@@ -100,7 +100,6 @@ mod tests {
     fn solid_png(w: u32, h: u32) -> Vec<u8> {
         let img = RgbaImage::from_pixel(w, h, image::Rgba([30, 30, 30, 255]));
         let mut out = std::io::Cursor::new(Vec::new());
-        use image::ImageEncoder;
         img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut out))
             .unwrap();
         out.into_inner()

@@ -157,11 +157,6 @@ pub fn find_text_with_stats(
     Ok((matches, total_words))
 }
 
-/// Matches only (the original shape).
-pub fn find_text(img: &image::RgbaImage, query: &str) -> Result<Vec<TextMatch>, String> {
-    Ok(find_text_with_stats(img, query)?.0)
-}
-
 /// Heuristic for the vision quality gate: does this image
 /// look like it contains text (pixel variance well above a
 /// flat field)? Pure.

@@ -860,12 +860,13 @@ impl SettingsApp {
                 if row.0.trim().is_empty() {
                     continue;
                 }
-                warm_entries.push(crate::escalation::make_entry(
+                warm_entries.push(crate::escalation::make_entry_custom(
                     &app.loaded,
                     *kind,
                     idx + 1,
                     &row.0,
                     &row.1,
+                    app.esc_fallback_custom[slot].get(idx).copied().unwrap_or(false),
                 ));
             }
             for entry in warm_entries {
@@ -2145,6 +2146,12 @@ impl eframe::App for SettingsApp {
                     }
                     if slot == 3 {
                         ui.label(t.esc_recall_note);
+                        if ui.button("Delete Recall Index").clicked() {
+                            let removed = crate::recall::delete_index();
+                            self.saved_note = format!(
+                                "Recall index deleted ({removed} entries). The audit log is untouched; the index rebuilds from it on the next recall."
+                            );
+                        }
                     }
                     });
                 }

@@ -256,6 +256,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     crate::state::spawn_failsafe_watchdog(shared.clone());
     crate::captures::spawn_sweeper(shared.clone());
     crate::events::spawn_events_watcher(shared.clone());
+    // Launch verification (spec 9.1): prove every display
+    // captures once at startup; the result is the health
+    // report's baseline. Runs off the startup path.
+    {
+        let sh = shared.clone();
+        std::thread::spawn(move || sh.refresh_launch_baseline());
+    }
     spawn_open_settings_listener();
     overlay::spawn(shared.clone());
     preview::spawn(shared.clone());

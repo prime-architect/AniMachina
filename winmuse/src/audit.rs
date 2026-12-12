@@ -8,6 +8,8 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Mutex as StdMutex;
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -46,40 +48,93 @@ pub fn now_iso8601() -> String {
 /// to a character count and a SHA-256 prefix, never raw text.
 /// Element/clipboard text read back is a tool *result*, never an
 /// argument, so it never lands here.
-pub fn summarize_args(tool: &str, args: Option<&Map<String, Value>>) -> Value {
-    // (tool, argument key) pairs whose raw text must never be logged.
-    let redact: Option<(&str, &str)> = match tool {
-        "type_text" => Some(("text", "text")),
-        "paste_text" => Some(("text", "text")),
-        "set_element_value" => Some(("value", "value")),
-        "exec" => Some(("command", "command")),
-        "shell_send" => Some(("input", "input")),
-        "clipboard_set" => Some(("text", "text")),
-        "write_file" => Some(("data", "data")),
-        "find_text" => Some(("text", "text")),
-        "wait_for_text" => Some(("text", "text")),
-        _ => None,
-    };
-    if let Some((key, label)) = redact {
-        let text = args
-            .and_then(|a| a.get(key))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let digest = Sha256::digest(text.as_bytes());
-        let prefix: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
-        let mut summary = json!({label: {"chars": text.chars().count(), "sha256_8": prefix}});
-        // Keep the non-secret context (which element/file/session).
-        for keep in ["ref", "path", "offset", "name", "shell", "timeout_s", "confirm_protected", "recursive"] {
-            if let Some(v) = args.and_then(|a| a.get(keep)) {
-                summary[keep] = v.clone();
-            }
+/// Argument keys whose string values are text a principal
+/// supplied (typed text, commands, file payloads, queries,
+/// secrets). They are logged as length + hash prefix only,
+/// wherever they appear - top level or nested inside batch
+/// steps - so no tool's arguments can leak raw text through
+/// this summary (spec section 10).
+fn is_text_bearing_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "text" | "value" | "command" | "input" | "data" | "query" | "prompt"
+            | "password" | "api_key" | "token" | "secret"
+    )
+}
+
+fn redact_text(text: &str) -> Value {
+    let digest = Sha256::digest(text.as_bytes());
+    let prefix: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    json!({"chars": text.chars().count(), "sha256_8": prefix})
+}
+
+fn redact_value(key: &str, v: &Value) -> Value {
+    match v {
+        Value::String(s) if is_text_bearing_key(key) => redact_text(s),
+        Value::Object(m) => Value::Object(
+            m.iter().map(|(k, val)| (k.clone(), redact_value(k, val))).collect(),
+        ),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|val| redact_value("", val)).collect())
         }
-        return summary;
+        other => other.clone(),
     }
+}
+
+pub fn summarize_args(_tool: &str, args: Option<&Map<String, Value>>) -> Value {
     match args {
-        Some(a) => Value::Object(a.clone()),
+        Some(a) => Value::Object(
+            a.iter().map(|(k, v)| (k.clone(), redact_value(k, v))).collect(),
+        ),
         None => json!({}),
     }
+}
+
+/// Serializes appends so a cap prune cannot race a write.
+static APPEND_LOCK: StdMutex<()> = StdMutex::new(());
+/// Audit file size cap in bytes (0 = no cap until configured).
+/// Set from config at startup (spec 9.6: the audit log is a
+/// deliberate retention under its own cap).
+static MAX_BYTES: AtomicU64 = AtomicU64::new(0);
+static APPENDS: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_max_bytes(bytes: u64) {
+    MAX_BYTES.store(bytes, AtomicOrdering::Relaxed);
+}
+
+/// Keep the newest whole lines fitting `max` bytes (the tail
+/// of the log is the live audit trail; the head rotates out).
+/// Pure.
+pub fn tail_within(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut size = 0usize;
+    for line in text.lines().rev() {
+        let need = line.len() + 1;
+        if size + need > max && !kept.is_empty() {
+            break;
+        }
+        size += need;
+        kept.push(line);
+    }
+    kept.reverse();
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+fn prune_to_cap(path: &PathBuf, max: u64) {
+    let Ok(meta) = std::fs::metadata(path) else { return };
+    if meta.len() <= max {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let keep = ((max as f64) * 0.8) as usize;
+    let _ = std::fs::write(path, tail_within(&text, keep));
 }
 
 /// Frame file references recorded on an action entry (A4): the
@@ -129,12 +184,19 @@ pub fn log_full(
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let _guard = APPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
     {
         let _ = writeln!(f, "{line}");
+    }
+    // Cap check is periodic, not per append: size is checked
+    // every 32 appends, so pruning cost stays off the hot path.
+    let max = MAX_BYTES.load(AtomicOrdering::Relaxed);
+    if max > 0 && APPENDS.fetch_add(1, AtomicOrdering::Relaxed) % 32 == 31 {
+        prune_to_cap(path, max);
     }
 }
 
@@ -290,6 +352,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn summarize_redacts_nested_batch_text() {
+        let args = json!({"steps": [{"tool": "type_text", "text": "hello-secret"},
+            {"tool": "click", "x": 3}], "path": "C:/tmp/x", "command": "dir"});
+        let obj = args.as_object().unwrap();
+        let s = summarize_args("input_batch", Some(obj));
+        let rendered = s.to_string();
+        assert!(!rendered.contains("hello-secret"), "{rendered}");
+        assert!(!rendered.contains("\"dir\""), "{rendered}");
+        assert_eq!(s["steps"][0]["text"]["chars"], json!(12));
+        assert_eq!(s["steps"][1]["x"], json!(3));
+        assert_eq!(s["path"], json!("C:/tmp/x"));
+    }
+
+    #[test]
+    fn tail_within_keeps_newest_lines() {
+        let text = "aaaa\nbbbb\ncccc\ndddd\n";
+        assert_eq!(tail_within(text, 100), text);
+        let kept = tail_within(text, 11);
+        assert_eq!(kept, "cccc\ndddd\n");
+        assert_eq!(tail_within("", 5), "");
     }
 
     #[test]

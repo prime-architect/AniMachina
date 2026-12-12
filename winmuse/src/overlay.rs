@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
+    CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
     DeleteObject, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
     BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HDC, HGDIOBJ, TRANSPARENT,
 };
@@ -338,14 +338,13 @@ fn run(shared: Arc<Shared>) {
         f9_was_down = f9_down || f9_hit;
         esc_was_down = esc_down || esc_hit;
 
-        let mut popup_on = false;
+        let mut popup_on = read_cfg(&shared).operating_popup_enabled;
         let want = {
             // Read the config value BEFORE taking the op lock and
             // drop the guard at the semicolon: holding op while
             // taking config inverts the config -> op lock order
             // used elsewhere and can deadlock with the watcher.
             let overlay_on = read_cfg(&shared).overlay_enabled;
-            popup_on = read_cfg(&shared).operating_popup_enabled;
             let op = lock_op(&shared);
             let m = if op.flash_until.map_or(false, |f| now < f) {
                 Some(OverlayMode::Cancelled)

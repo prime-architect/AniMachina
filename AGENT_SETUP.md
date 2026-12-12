@@ -135,7 +135,7 @@ just launch `winmuse\target\release\winmuse.exe`.
    if it is, Tailscale was down at start; restart winmuse).
 2. From the agent machine:
    `python client/client.py --host <addr> list-tools` (add
-   `--token <token>` if one was set) — the full tool list should answer (69 tools currently).
+   `--token <token>` if one was set) — the full tool list should answer (70 tools currently).
 3. Take a screenshot through the client and **show it to the
    user** as proof, then `operation_end`.
 4. Report in a few lines: the endpoint address, the profile you

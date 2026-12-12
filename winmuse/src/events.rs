@@ -405,6 +405,7 @@ pub fn spawn_events_watcher(shared: Arc<Shared>) {
                 }
             }
             if crate::monitors::layout_changed(&layout_sig, &mons) {
+                shared.refresh_launch_baseline();
                 events.push((
                     "layout_changed".into(),
                     json!({"event": "layout_changed", "layout": crate::monitors::layout_json(&mons)}),
