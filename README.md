@@ -298,7 +298,7 @@ Options:
   leads with an `events_dropped` notice carrying the count.
 - Data footprint and privacy tools: `health` reports a per-area
   `footprint`; `diagnostics_bundle` exports a secrets-free bundle;
-  `delete_my_data` (confirm + arm gated) wipes local data while
+  `delete_my_data` (confirm + arm gated) deletes local data while
   preserving the config. The operating popup has a Settings toggle
   (`[overlay] operating_popup`, default on).
 
