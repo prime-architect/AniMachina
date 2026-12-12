@@ -113,8 +113,11 @@ suspend_scope = "input"
 # Stuck-input failsafe (C1): release all held inputs when a
  # client with input in flight is silent this long (seconds).
 # failsafe_silence_seconds = 10
-# Control lock idle expiry (C2): seconds without input before
- # another client session may take over driving. Default 20.
+# Idle expiry (C2): seconds without an acting call before the
+# input lock may be taken over by another session, and before the
+# server auto-ends the operation itself (overlay/preview hidden,
+# audit-logged) when the owning session goes silent or closes.
+# Default 20.
 # control_idle_expiry_seconds = 20
 
 [capture]

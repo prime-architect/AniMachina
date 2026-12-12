@@ -540,6 +540,11 @@ fn on_command(hwnd: HWND, id: usize) {
         ID_SUSPEND => {
             let c = ctx();
             let was = c.shared.control.suspended.fetch_xor(true, Ordering::Relaxed);
+            if !was {
+                // Suspending is an operator stop: end any live
+                // operation so overlay/preview hide with it.
+                c.shared.end_operation_any(crate::state::OpEndReason::OperatorSuspend);
+            }
             tracing::warn!("tray: agent input {} by operator (menu)", if was { "resumed" } else { "suspended" });
         }
         ID_AUDIT => {
@@ -597,6 +602,9 @@ unsafe extern "system" fn wndproc(
             if wparam.0 as i32 == HOTKEY_ID {
                 let c = ctx();
                 let was = c.shared.control.suspended.fetch_xor(true, Ordering::Relaxed);
+                if !was {
+                    c.shared.end_operation_any(crate::state::OpEndReason::OperatorSuspend);
+                }
                 tracing::warn!("tray: agent input {} by operator (hotkey)", if was { "resumed" } else { "suspended" });
             }
             LRESULT(0)

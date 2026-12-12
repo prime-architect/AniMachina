@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
-use crate::state::{OverlayMode, Shared, IDLE_TIMEOUT_S};
+use crate::state::{OverlayMode, Shared};
 
 const VK_ESCAPE: i32 = 0x1B;
 const VK_F9: i32 = 0x78;
@@ -324,16 +324,8 @@ fn run(shared: Arc<Shared>) {
                 op.armed = false;
                 op.flash_until = Some(now + Duration::from_millis(1800));
             }
-            // --- idle safety: never leave the frame stuck on ---
-            if op.active && !op.cancelled {
-                if let Some(lc) = op.last_call {
-                    if lc.elapsed().as_secs_f64() > IDLE_TIMEOUT_S {
-                        op.active = false;
-                        op.armed = false;
-                        op.awaiting_arm = false;
-                    }
-                }
-            }
+            // Idle/session auto-off is owned by the server watchdog
+            // (state::reap_operation_at), not this UI thread.
         }
         f9_was_down = f9_down || f9_hit;
         esc_was_down = esc_down || esc_hit;

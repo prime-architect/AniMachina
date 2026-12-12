@@ -149,6 +149,11 @@ fn capture_worker(shared: Arc<Shared>) {
             pv.suspend = pv.suspend.saturating_sub(1);
         }
         if let Some((rgba, w, h)) = frame {
+            // The operation may have ended while this capture was
+            // in flight; never resurrect its frame afterwards.
+            if !shared.op.lock().unwrap().active {
+                continue;
+            }
             let mut pv = shared.preview.lock().unwrap();
             pv.rgba = rgba;
             pv.w = w;

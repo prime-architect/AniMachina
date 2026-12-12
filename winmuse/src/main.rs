@@ -139,7 +139,7 @@ async fn supervise(shared: Arc<state::Shared>) {
                 // unless the user explicitly opted into loopback-only
                 // mode in Settings. Without one, refuse to serve at
                 // all (the status file and GUI show why).
-                if !cfg.loopback_only && !cfg.has_token() {
+                if !cfg.loopback_only && !cfg.has_token() && shared.tokens.records().is_empty() {
                     tracing::error!(
                         "refusing to serve: no auth_token is configured. Set a bearer \
                          token in Settings, or enable loopback-only mode \

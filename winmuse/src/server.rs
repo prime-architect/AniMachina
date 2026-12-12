@@ -1572,7 +1572,7 @@ const INPUT_TOOLS: [&str; 14] = [
             return with_code_block(result, code);
         }
         // Action tools.
-        if let Some(msg) = self.shared.op_gate() {
+        if let Some(msg) = self.shared.op_gate(session) {
             log("cancelled");
             let result = CallToolResult::success(vec![ContentBlock::text(msg)]);
             return with_code_block(result, "error");
@@ -5312,6 +5312,8 @@ impl CuServer {
                     op.flash_until = None;
                     op.last_call = Some(std::time::Instant::now());
                     op.label = label;
+                    op.owner = Some(session.to_string());
+                    op.end_reason = None;
                     (
                         text("operation begun; waiting for the PC user to press F9 to arm (ESC denies)".to_string()),
                         "ok",
@@ -5324,6 +5326,8 @@ impl CuServer {
                     op.flash_until = None;
                     op.last_call = Some(std::time::Instant::now());
                     op.label = label;
+                    op.owner = Some(session.to_string());
+                    op.end_reason = None;
                     (
                         text("operation begun; overlay shown; ESC cancels".to_string()),
                         "ok",
@@ -5331,6 +5335,22 @@ impl CuServer {
                 }
             }
             "operation_end" => {
+                // A dead or idle owner's operation has already been
+                // ended by the server; a live foreign operation is
+                // not this session's to end.
+                self.shared.reap_operation_at(std::time::Instant::now());
+                if let Some(owner) = self.shared.op_owner_conflict(session) {
+                    let lbl = self
+                        .shared
+                        .session_label(&owner)
+                        .unwrap_or_else(|| owner.clone());
+                    return (
+                        text(format!(
+                            "REFUSED: operation is owned by session {lbl} ({owner}); it ends automatically when that session closes or goes idle"
+                        )),
+                        "refused",
+                    );
+                }
                 // A completed computer-use operation always ends
                 // this session's focus (control) lock; the next
                 // session never waits for the idle expiry.
@@ -5343,6 +5363,8 @@ impl CuServer {
                     op.awaiting_arm = false;
                     op.armed = false;
                     op.ended = true;
+                    op.owner = None;
+                    op.end_reason = Some(crate::state::OpEndReason::Explicit);
                     op.cancelled
                 };
                 {
@@ -5362,7 +5384,9 @@ impl CuServer {
                 }
             }
             _ => {
-                // operation_status
+                // operation_status: reap first so a dead/idle
+                // owner's operation never reports as still active.
+                self.shared.reap_operation_at(std::time::Instant::now());
                 let op = self.shared.op.lock().unwrap();
                 let pv = self.shared.preview.lock().unwrap();
                 (
@@ -5376,6 +5400,8 @@ impl CuServer {
                         "shown_mode": op.shown_mode.map(|m| m.as_str()),
                         "hwnd": op.hwnd,
                         "label": op.label,
+                        "owner_session": op.owner,
+                        "end_reason": op.end_reason.map(|r| r.as_str()),
                         "preview_visible": pv.visible,
                         "preview_label": pv.label,
                         "preview_enabled": cfg.preview_enabled,
@@ -5885,6 +5911,18 @@ async fn auth(
             cfg.auth_required(),
         )
     };
+    // Transport session close (HTTP DELETE with Mcp-Session-Id):
+    // after the transport has closed it, tear down our per-session
+    // state, including any operation this session owns.
+    let close_session_id = if req.method() == axum::http::Method::DELETE {
+        req.headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    } else {
+        None
+    };
     if required {
         let presented = req
             .headers()
@@ -5914,7 +5952,11 @@ async fn auth(
                 .into_response();
         }
     }
-    next.run(req).await
+    let resp = next.run(req).await;
+    if let Some(id) = close_session_id {
+        shared.on_session_closed(&id);
+    }
+    resp
 }
 
 /// Unauthenticated liveness probe (`GET /health`): reports only that
@@ -5995,6 +6037,36 @@ mod fg_tests {
             foreground_title: hwnd.map(|_| "T".to_string()),
             foreground_process: hwnd.map(|_| "a.exe".to_string()),
         }
+    }
+
+    #[test]
+    fn operation_end_foreign_session_refused_owner_ends() {
+        let cfg = crate::config::Config::default();
+        let shared = std::sync::Arc::new(crate::state::Shared::new(
+            cfg.clone(),
+            std::env::temp_dir().join(format!("winmuse-op-test-{}.jsonl", std::process::id())),
+        ));
+        let server = CuServer { shared: shared.clone() };
+        shared.touch_session_at(
+            Some("s1".to_string()),
+            "c@1".to_string(),
+            None,
+            std::time::Instant::now(),
+        );
+        let (r, d) = server.dispatch_op(
+            "operation_begin", None, &cfg, crate::config::Profile::Full, "s1",
+        );
+        assert_eq!(d, "ok", "{r:?}");
+        let (r, d) = server.dispatch_op(
+            "operation_end", None, &cfg, crate::config::Profile::Full, "s2",
+        );
+        assert_eq!(d, "refused", "{r:?}");
+        assert!(shared.op.lock().unwrap().active);
+        let (_r, d) = server.dispatch_op(
+            "operation_end", None, &cfg, crate::config::Profile::Full, "s1",
+        );
+        assert_eq!(d, "ok");
+        assert!(!shared.op.lock().unwrap().active);
     }
 
     #[test]

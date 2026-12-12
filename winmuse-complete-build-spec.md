@@ -473,6 +473,20 @@ receives input, and clears with the frame when the sequence ends.
   against the next session — and the idle expiry remains only as a
   backstop for sessions that never complete a call. Read-only tools
   are never locked.
+- **Operation lifecycle is server-owned and session-scoped.** The
+  operation (overlay + preview) has exactly one owner session: the
+  one that began it or most recently drove it with an acting call
+  (acting tools implicitly begin one). Only the owner can end it
+  with `operation_end`. The server ends it on its own -- overlay
+  and preview hidden, task-scoped grants and the control lock
+  released, audit-logged with the reason -- when the owning session
+  closes (`session_closed`), when no acting call arrives for
+  `control_idle_expiry_seconds` (`idle_timeout`), after ESC
+  cancellation (`esc_cancelled`), or when the operator suspends
+  input (`operator_suspend`). A one-shot client that acts once and
+  disconnects therefore leaves nothing behind. Auto-ended
+  operations re-arm implicitly on the next acting call; explicit
+  ends and ESC latch until the next `operation_begin`.
 - **Focus is a lease, never a possession.** Every function that takes
   focus or control — acquiring the input lock, a `confirm_takeover`
   (§7.1), focusing a window for input — must complete the loop and

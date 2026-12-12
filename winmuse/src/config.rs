@@ -199,9 +199,13 @@ pub struct Config {
     pub capture_backend: String,
     /// [operator] stuck-input failsafe silence window (C1).
     pub failsafe_silence_s: u64,
-    /// [operator] control-lock idle expiry (C2), seconds. Backstop
-    /// only: the lock normally releases at operation_end and when
-    /// an action call completes. Default 20.
+    /// [operator] idle expiry (C2), seconds: how long the input
+    /// control lock may sit idle before another session may take
+    /// it (backstop only; the lock normally releases at
+    /// operation_end and when an action call completes) AND how
+    /// long an operation may go without an acting call before the
+    /// server auto-ends it (overlay/preview hidden, audit-logged).
+    /// Default 20.
     pub control_idle_s: u64,
     /// [protected] walled-garden settings (C9).
     pub protected_tier1_hard_deny: bool,

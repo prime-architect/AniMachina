@@ -48,7 +48,49 @@ impl OverlayMode {
     }
 }
 
+/// Why an operation ended. Recorded on the state so status can
+/// report it, and written to the audit log for server-initiated
+/// ends (explicit ends are already audit-logged as tool calls).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpEndReason {
+    Explicit,
+    IdleTimeout,
+    SessionClosed,
+    EscCancelled,
+    OperatorSuspend,
+}
+
+impl OpEndReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OpEndReason::Explicit => "explicit_end",
+            OpEndReason::IdleTimeout => "idle_timeout",
+            OpEndReason::SessionClosed => "session_closed",
+            OpEndReason::EscCancelled => "esc_cancelled",
+            OpEndReason::OperatorSuspend => "operator_suspend",
+        }
+    }
+
+    /// Auto ends (idle/session-close/suspend) latch `ended` only
+    /// until the next acting call, which starts a fresh implicit
+    /// operation. An explicit end (and ESC) latch until the next
+    /// operation_begin, preserving the original semantics.
+    fn is_auto(&self) -> bool {
+        matches!(
+            self,
+            OpEndReason::IdleTimeout
+                | OpEndReason::SessionClosed
+                | OpEndReason::OperatorSuspend
+        )
+    }
+}
+
 /// Operation session state (the Python server's `_op` dict).
+/// Exactly one session owns the operation at a time: the session
+/// that began it (operation_begin) or most recently drove it with
+/// an acting call. The server ends the operation on its own when
+/// the owner closes or goes idle -- clients never have to
+/// cooperate for cleanup.
 pub struct OpState {
     pub active: bool,    // an operation session is in progress
     pub cancelled: bool, // ESC pressed during the operation
@@ -62,6 +104,8 @@ pub struct OpState {
     pub shown_mode: Option<OverlayMode>,
     pub label: String,
     pub ended: bool, // operation_end latched off until next operation_begin
+    pub owner: Option<String>, // session key that owns this operation
+    pub end_reason: Option<OpEndReason>,
 }
 
 impl Default for OpState {
@@ -79,6 +123,8 @@ impl Default for OpState {
             shown_mode: None,
             label: String::new(),
             ended: false,
+            owner: None,
+            end_reason: None,
         }
     }
 }
@@ -136,7 +182,10 @@ pub const CANCELLED_MSG: &str = "CANCELLED: the user pressed ESC and stopped the
 Do not retry any action. Report the cancellation to the user; \
 call operation_begin only for a new, user-approved operation.";
 
-pub const IDLE_TIMEOUT_S: f64 = 120.0; // auto-end an operation after 2 idle minutes
+// Operation auto-off is governed by [operator]
+// control_idle_expiry_seconds (cfg.control_idle_s), enforced by
+// Shared::reap_operation_at from the failsafe watchdog -- not by
+// the overlay UI thread.
 
 /// Client sessions idle longer than this are forgotten.
 pub const SESSION_PRUNE_AGE: Duration = Duration::from_secs(600);
@@ -154,6 +203,9 @@ pub fn spawn_failsafe_watchdog(shared: Arc<Shared>) {
         };
         let silence = Duration::from_secs(silence_s);
         let now = Instant::now();
+        // Operation lifecycle (server-owned): end operations whose
+        // owning session closed or went idle past control_idle_s.
+        shared.reap_operation_at(now);
         let targets: Vec<String> = {
             let ops = shared.active_ops.lock().unwrap();
             let sessions = shared.sessions.lock().unwrap();
@@ -840,6 +892,8 @@ impl Shared {
     }
 
     pub fn drop_subscription(&self, session: &str) {
+        // A finished session takes its operation with it.
+        self.end_operation_if_owner(session, OpEndReason::SessionClosed);
         if let Ok(mut m) = self.subscriptions.lock() {
             m.remove(session);
         }
@@ -1020,25 +1074,235 @@ impl Shared {
     /// Mark activity; auto-begin an operation on any tool call
     /// (unless the user has cancelled — only operation_begin
     /// re-arms — or local arming is required and has not happened).
-    pub fn op_touch(&self) {
+    /// Mark activity from `session`; auto-begin (or adopt) an
+    /// operation on an acting call. The calling session becomes
+    /// the owner: it is the session now driving the overlay. An
+    /// auto-ended operation (idle/session-close/suspend) re-arms
+    /// implicitly here; an explicit end or ESC cancellation still
+    /// latches until the next operation_begin.
+    pub fn op_touch_session(&self, session: &str) {
         let require_arm = self.config.read().unwrap().require_local_arm;
         let mut op = self.op.lock().unwrap();
         op.last_call = Some(Instant::now());
-        if !op.cancelled && !op.ended && (!require_arm || op.armed) {
-            op.active = true;
+        if op.cancelled {
+            return;
         }
+        if op.ended {
+            match op.end_reason {
+                Some(r) if r.is_auto() => {
+                    op.ended = false;
+                    op.end_reason = None;
+                }
+                _ => return,
+            }
+        }
+        if require_arm && !op.armed {
+            if op.owner.is_none() && op.awaiting_arm {
+                op.owner = Some(session.to_string());
+            }
+            return;
+        }
+        op.active = true;
+        op.owner = Some(session.to_string());
     }
 
     /// Touch, then return the cancellation message if the user has
     /// cancelled with ESC.
-    pub fn op_gate(&self) -> Option<&'static str> {
-        self.op_touch();
+    pub fn op_gate(&self, session: &str) -> Option<&'static str> {
+        self.op_touch_session(session);
         let op = self.op.lock().unwrap();
         if op.cancelled {
             Some(CANCELLED_MSG)
         } else {
             None
         }
+    }
+
+    /// End the current operation (if any) for `reason`, clearing
+    /// the overlay/preview drivers (active/awaiting), the owner's
+    /// control lock and task-scoped browser grants. Server-
+    /// initiated ends are audit-logged with the reason. Returns
+    /// the (owner, label) that ended, or None if nothing was
+    /// active. `expected_last_call`, when given, only ends the
+    /// operation if nobody drove it since the caller looked
+    /// (watchdog race guard).
+    pub fn end_operation_inner(
+        &self,
+        reason: OpEndReason,
+        expected_last_call: Option<Option<Instant>>,
+    ) -> Option<(Option<String>, String)> {
+        let (owner, label) = {
+            let mut op = self.op.lock().unwrap();
+            if !op.active && !op.awaiting_arm {
+                return None;
+            }
+            if let Some(exp) = expected_last_call {
+                if op.last_call != exp {
+                    return None;
+                }
+            }
+            let owner = op.owner.take();
+            let label = std::mem::take(&mut op.label);
+            op.active = false;
+            op.awaiting_arm = false;
+            op.armed = false;
+            op.ended = true;
+            op.end_reason = Some(reason);
+            op.flash_until = None;
+            (owner, label)
+        };
+        if let Some(o) = &owner {
+            self.control_release(o);
+            self.clear_task_grants(o);
+            if reason == OpEndReason::SessionClosed {
+                self.clear_session_grants(o);
+            }
+        }
+        {
+            let mut pv = self.preview.lock().unwrap();
+            pv.seq = 0;
+            pv.rgba.clear();
+            pv.pending = None;
+            pv.dismissed = false;
+            pv.visible = false;
+        }
+        if reason != OpEndReason::Explicit {
+            let (profile, audit_on) = {
+                let cfg = self.config.read().unwrap();
+                (cfg.profile.as_str().to_string(), cfg.audit_enabled)
+            };
+            if audit_on {
+                crate::audit::log_full(
+                    &self.audit_path,
+                    "operation_end",
+                    &profile,
+                    reason.as_str(),
+                    &serde_json::json!({
+                        "reason": reason.as_str(),
+                        "owner_session": owner,
+                        "label": label,
+                    }),
+                    None,
+                    false,
+                );
+            }
+        }
+        Some((owner, label))
+    }
+
+    /// End the operation only if `session` owns it.
+    pub fn end_operation_if_owner(
+        &self,
+        session: &str,
+        reason: OpEndReason,
+    ) -> bool {
+        let owned = {
+            let op = self.op.lock().unwrap();
+            (op.active || op.awaiting_arm)
+                && op.owner.as_deref() == Some(session)
+        };
+        owned && self.end_operation_inner(reason, None).is_some()
+    }
+
+    /// End whatever operation is live (operator suspend path).
+    pub fn end_operation_any(&self, reason: OpEndReason) -> bool {
+        self.end_operation_inner(reason, None).is_some()
+    }
+
+    /// Owner conflict for operation_end: Some(owner) when a live
+    /// operation belongs to a different session.
+    pub fn op_owner_conflict(&self, session: &str) -> Option<String> {
+        let op = self.op.lock().unwrap();
+        if op.active || op.awaiting_arm {
+            if let Some(o) = &op.owner {
+                if o != session {
+                    return Some(o.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Forget a session's tracking entry (health listing) without
+    /// touching its grants, so a returning session re-touches
+    /// under the same transport id with grants intact.
+    fn forget_session_tracking(&self, session: &str) {
+        if let Ok(mut m) = self.sessions.lock() {
+            m.remove(session);
+        }
+        if let Ok(mut m) = self.snapshots.lock() {
+            m.remove(session);
+        }
+    }
+
+    /// Full teardown for a closed transport session: end its
+    /// operation (session_closed) and drop all per-session state.
+    pub fn on_session_closed(&self, session: &str) {
+        self.drop_subscription(session);
+    }
+
+    /// Server-owned operation auto-off. Ends the live operation
+    /// when the owning session is gone (session_closed) or no
+    /// acting call has arrived for control_idle_s (idle_timeout);
+    /// an ESC-cancelled operation ends once its flash passes
+    /// (esc_cancelled). Called from the watchdog tick and lazily
+    /// before operation_status/operation_end read state. Returns
+    /// true when an operation ended.
+    pub fn reap_operation_at(&self, now: Instant) -> bool {
+        let (active, awaiting, cancelled, flash_until, owner, last_call) = {
+            let op = self.op.lock().unwrap();
+            (
+                op.active,
+                op.awaiting_arm,
+                op.cancelled,
+                op.flash_until,
+                op.owner.clone(),
+                op.last_call,
+            )
+        };
+        if !active && !awaiting {
+            return false;
+        }
+        if cancelled {
+            let flash_done = flash_until.map_or(true, |f| now >= f);
+            if flash_done {
+                return self
+                    .end_operation_inner(
+                        OpEndReason::EscCancelled,
+                        Some(last_call),
+                    )
+                    .is_some();
+            }
+            return false;
+        }
+        if let Some(o) = &owner {
+            let owner_alive = self
+                .sessions
+                .lock()
+                .map(|m| m.contains_key(o))
+                .unwrap_or(true);
+            if !owner_alive {
+                return self
+                    .end_operation_inner(OpEndReason::SessionClosed, Some(last_call))
+                    .is_some();
+            }
+        }
+        let idle_limit =
+            Duration::from_secs(self.config.read().unwrap().control_idle_s.max(1));
+        if let Some(lc) = last_call {
+            if now.duration_since(lc) >= idle_limit {
+                let ended = self
+                    .end_operation_inner(OpEndReason::IdleTimeout, Some(last_call))
+                    .is_some();
+                if ended {
+                    if let Some(o) = &owner {
+                        self.forget_session_tracking(o);
+                    }
+                }
+                return ended;
+            }
+        }
+        false
     }
 }
 #[cfg(test)]
@@ -1048,27 +1312,35 @@ mod op_tests {
     fn shared() -> Shared {
         let mut cfg = crate::config::Config::default();
         cfg.require_local_arm = false;
-        Shared::new(cfg, std::path::PathBuf::from("audit-test.jsonl"))
+        cfg.control_idle_s = 5;
+        Shared::new(cfg, std::env::temp_dir().join(format!("winmuse-op-test-{}.jsonl", std::process::id())))
+    }
+
+    fn touch_at(s: &Shared, session: &str, at: Instant) {
+        s.touch_session_at(Some(session.to_string()), "c@1".to_string(), None, at);
+        s.op_touch_session(session);
+        s.op.lock().unwrap().last_call = Some(at);
     }
 
     #[test]
     fn touch_autobegins_until_ended_latch() {
         let s = shared();
-        s.op_touch();
+        s.op_touch_session("s1");
         assert!(s.op.lock().unwrap().active);
         {
             let mut op = s.op.lock().unwrap();
             op.active = false;
             op.ended = true;
+            op.end_reason = Some(OpEndReason::Explicit);
         }
-        s.op_touch();
+        s.op_touch_session("s1");
         assert!(!s.op.lock().unwrap().active);
         {
             let mut op = s.op.lock().unwrap();
             op.ended = false;
             op.cancelled = false;
         }
-        s.op_touch();
+        s.op_touch_session("s1");
         assert!(s.op.lock().unwrap().active);
     }
 
@@ -1079,7 +1351,145 @@ mod op_tests {
             let mut op = s.op.lock().unwrap();
             op.cancelled = true;
         }
-        s.op_touch();
+        s.op_touch_session("s1");
         assert!(!s.op.lock().unwrap().active);
+    }
+
+    // (a) Explicit begin -> end hides overlay/preview drivers.
+    #[test]
+    fn explicit_end_clears_operation_and_preview() {
+        let s = shared();
+        s.touch_session_at(Some("s1".into()), "c@1".into(), None, Instant::now());
+        s.op_touch_session("s1");
+        {
+            let mut pv = s.preview.lock().unwrap();
+            pv.seq = 3;
+            pv.visible = true;
+            pv.rgba = vec![1, 2, 3];
+        }
+        assert!(s.control_acquire("s1", "c@1", Duration::from_secs(30)).is_ok());
+        assert!(s.end_operation_if_owner("s1", OpEndReason::Explicit));
+        let op = s.op.lock().unwrap();
+        assert!(!op.active && op.ended && op.owner.is_none());
+        assert_eq!(op.end_reason, Some(OpEndReason::Explicit));
+        drop(op);
+        let pv = s.preview.lock().unwrap();
+        assert_eq!(pv.seq, 0);
+        assert!(!pv.visible && pv.rgba.is_empty());
+        assert!(s.control_holder(Duration::from_secs(30)).is_none());
+    }
+
+    // (b) Implicit operation from an acting tool auto-ends when
+    // the owning session closes.
+    #[test]
+    fn implicit_operation_ends_on_session_close() {
+        let s = shared();
+        s.touch_session_at(Some("s1".into()), "c@1".into(), None, Instant::now());
+        s.op_touch_session("s1");
+        assert!(s.op.lock().unwrap().active);
+        s.on_session_closed("s1");
+        let op = s.op.lock().unwrap();
+        assert!(!op.active && op.ended && op.owner.is_none());
+        assert_eq!(op.end_reason, Some(OpEndReason::SessionClosed));
+        drop(op);
+        assert!(s.session_label("s1").is_none());
+    }
+
+    // (c) Operation auto-ends after control_idle_s with no calls.
+    #[test]
+    fn operation_auto_ends_after_idle() {
+        let s = shared();
+        let t0 = Instant::now() - Duration::from_secs(30);
+        touch_at(&s, "s1", t0);
+        assert!(s.op.lock().unwrap().active);
+        let now = t0 + Duration::from_secs(4);
+        assert!(!s.reap_operation_at(now));
+        assert!(s.op.lock().unwrap().active);
+        let now = t0 + Duration::from_secs(6);
+        assert!(s.reap_operation_at(now));
+        let op = s.op.lock().unwrap();
+        assert!(!op.active && op.ended);
+        assert_eq!(op.end_reason, Some(OpEndReason::IdleTimeout));
+        drop(op);
+        // Owner tracking forgotten; a fresh acting call re-arms
+        // implicitly (auto-end latch does not stick).
+        s.touch_session_at(Some("s1".into()), "c@1".into(), None, Instant::now());
+        s.op_touch_session("s1");
+        assert!(s.op.lock().unwrap().active);
+    }
+
+    // Owner session gone from tracking -> session_closed reap,
+    // even before the idle window passes.
+    #[test]
+    fn reap_ends_operation_of_gone_session() {
+        let s = shared();
+        let t0 = Instant::now();
+        touch_at(&s, "s1", t0);
+        s.sessions.lock().unwrap().remove("s1");
+        assert!(s.reap_operation_at(t0 + Duration::from_secs(1)));
+        let op = s.op.lock().unwrap();
+        assert!(!op.active);
+        assert_eq!(op.end_reason, Some(OpEndReason::SessionClosed));
+    }
+
+    // (d) A second session cannot end, and is not stuck with,
+    // the first session's operation.
+    #[test]
+    fn second_session_cannot_end_firsts_operation() {
+        let s = shared();
+        s.touch_session_at(Some("s1".into()), "c@1".into(), None, Instant::now());
+        s.op_touch_session("s1");
+        assert_eq!(s.op_owner_conflict("s2"), Some("s1".to_string()));
+        assert!(!s.end_operation_if_owner("s2", OpEndReason::Explicit));
+        assert!(s.op.lock().unwrap().active);
+        // First session dies: its operation ends; second session
+        // starts clean and owns its own.
+        s.on_session_closed("s1");
+        s.touch_session_at(Some("s2".into()), "d@2".into(), None, Instant::now());
+        s.op_touch_session("s2");
+        {
+            let op = s.op.lock().unwrap();
+            assert!(op.active);
+            assert_eq!(op.owner.as_deref(), Some("s2"));
+        }
+        assert!(s.end_operation_if_owner("s2", OpEndReason::Explicit));
+    }
+
+    // (e) A same-session sequence with gaps shorter than
+    // control_idle_s is not killed mid-sequence.
+    #[test]
+    fn sequence_with_short_gaps_survives() {
+        let s = shared();
+        let t0 = Instant::now() - Duration::from_secs(60);
+        touch_at(&s, "s1", t0);
+        for i in 1..6u64 {
+            let at = t0 + Duration::from_secs(i * 4);
+            assert!(!s.reap_operation_at(at));
+            touch_at(&s, "s1", at);
+            assert!(s.op.lock().unwrap().active, "killed at step {i}");
+        }
+        // Only a full idle window after the last action ends it.
+        let last = t0 + Duration::from_secs(20);
+        assert!(s.reap_operation_at(last + Duration::from_secs(5)));
+        assert!(!s.op.lock().unwrap().active);
+    }
+
+    // ESC-cancelled operations end for real after the flash, so
+    // status cannot report cancelled-but-active forever.
+    #[test]
+    fn esc_cancelled_operation_reaps_after_flash() {
+        let s = shared();
+        let t0 = Instant::now();
+        touch_at(&s, "s1", t0);
+        {
+            let mut op = s.op.lock().unwrap();
+            op.cancelled = true;
+            op.flash_until = Some(t0 + Duration::from_millis(1800));
+        }
+        assert!(!s.reap_operation_at(t0 + Duration::from_secs(1)));
+        assert!(s.reap_operation_at(t0 + Duration::from_secs(2)));
+        let op = s.op.lock().unwrap();
+        assert!(!op.active && op.ended && op.cancelled);
+        assert_eq!(op.end_reason, Some(OpEndReason::EscCancelled));
     }
 }

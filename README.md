@@ -405,6 +405,11 @@ can stand in for it.
   `observe`, or (in `guided`) the target app is not on the
   allowlist. `operation_status` reports the live profile and
   allowlist.
+- **The overlay/preview stayed on after a client disconnected.**
+  Fixed: operations are owned by their session and auto-end on
+  session close or after `control_idle_expiry_seconds` (default
+  20) with no acting call. `operation_status` reports the owner
+  and end reason. Restart winmuse to pick up the fix.
 - **Every action returns `CANCELLED`.** Someone pressed ESC at the
   PC. Start a new operation with `operation_begin` — with the PC
   user's approval.
