@@ -467,11 +467,14 @@ can stand in for it.
   should return `401` (token required), not connection refused.
 - **The client cannot connect.** On the PC, check the `addr` field
   of `%LOCALAPPDATA%\winmuse\status.json`. If it says `127.0.0.1`,
-  no tailnet address was found when winmuse started (Tailscale was
-  down) and it fell back to loopback, which no other machine can
-  reach — start Tailscale and restart winmuse, or pin the address
-  with `[server] host` in the config. Also make sure no other
-  program is holding port 18081.
+  no tailnet address was found when winmuse started and it fell
+  back to loopback, which no other machine can reach. A serve
+  start with an automatic bind waits up to 15 seconds for the
+  Tailscale adapter before falling back, so this means Tailscale
+  was down or still starting — start Tailscale and restart
+  winmuse (tray Stop/Start is enough), or pin the address with
+  `[server] host` in the config. Also make sure no other program
+  is holding port 18081.
 - **`401` on every request.** That is correct without a token.
   Either complete the OAuth browser approval (Path A in step 4),
   or send `Authorization: Bearer <token>` (the token from
@@ -479,9 +482,17 @@ can stand in for it.
   `GET /health`
   needs no token and returns `{"status":"ok",...}`; the detailed
   health report is the `health` MCP tool on `/mcp`.
-- **`403` over the `https://*.ts.net` Serve address.** Fixed by
-  allowing the tailnet DNS hostname in the MCP host check; if you
-  see it, restart winmuse so the running build picks it up.
+- **`403` over the `https://*.ts.net` Serve address, while
+  `/health` and OAuth discovery return `200`.** The MCP transport
+  host check refused the public hostname. The allowlist is built
+  at serve start from the bind host, the detected tailnet address
+  and DNS name, and the `[server] public_url` host, with a brief
+  retry if Tailscale does not answer yet. Older builds probed
+  Tailscale once, so a start that raced Tailscale coming up locked
+  the public name out until the next restart. Update and use tray
+  Stop/Start (or restart winmuse) so the running build rebuilds
+  the router. Note the signature: no token returns `401`, a valid
+  token returns `403`, because the host check runs after auth.
 - **Every action returns `REFUSED`.** The active profile is
   `observe`, or (in `guided`) the target app is not on the
   allowlist. `operation_status` reports the live profile and

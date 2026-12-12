@@ -6510,13 +6510,35 @@ fn oauth_router(shared: Arc<Shared>) -> axum::Router<Arc<Shared>> {
 }
 
 
-/// Build the axum app for one serving run (fresh MCP sessions per
-/// run; clients re-initialize after a stop/start).
-pub fn build_router(shared: Arc<Shared>, host: &str, port: u16) -> axum::Router {
-    let mut http_config = StreamableHttpServerConfig::default();
-    // rmcp defaults Host validation to loopback only; winmuse is
-    // meant to be reachable at the tailnet address.
-    let mut allowed_hosts = vec![
+/// Host part of a URL or authority string, without port or path.
+fn url_host(s: &str) -> Option<String> {
+    let s = s.trim();
+    let rest = s.split("://").nth(1).unwrap_or(s);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        // IPv6 literal: keep the brackets rmcp expects.
+        stripped.split(']').next().map(|h| format!("[{h}]"))?
+    } else {
+        authority.split(':').next().unwrap_or(authority).to_string()
+    };
+    (!host.is_empty()).then_some(host)
+}
+
+/// Every Host value the MCP transport accepts for one bind: the
+/// bind host, loopback names, the detected tailnet address, the
+/// tailnet DNS name (requests via `tailscale serve` arrive with
+/// the public hostname as Host while proxying to 127.0.0.1), and
+/// the host of the configured public URL. Each name is allowed
+/// bare and with the bind port. Missing any of these makes the
+/// transport refuse that route with 403 even with a valid token.
+fn allowed_hosts_for(
+    host: &str,
+    port: u16,
+    public_host: Option<&str>,
+    tailnet_ip: Option<&str>,
+    dns: Option<&str>,
+) -> Vec<String> {
+    let mut out = vec![
         host.to_string(),
         format!("{host}:{port}"),
         "localhost".to_string(),
@@ -6524,20 +6546,55 @@ pub fn build_router(shared: Arc<Shared>, host: &str, port: u16) -> axum::Router 
         "127.0.0.1".to_string(),
         format!("127.0.0.1:{port}"),
     ];
-    if host == "0.0.0.0" {
-        if let Some(t) = tailnet_ipv4() {
-            allowed_hosts.push(t.clone());
-            allowed_hosts.push(format!("{t}:{port}"));
+    for extra in [tailnet_ip, dns, public_host] {
+        if let Some(h) = extra.filter(|h| !h.is_empty()) {
+            out.push(h.to_string());
+            out.push(format!("{h}:{port}"));
         }
     }
-    // Requests via `tailscale serve` arrive with the public tailnet
-    // hostname as Host while proxying to 127.0.0.1; without this the
-    // transport refuses them (403) even with a valid token.
-    if let Some(dns) = tailnet_dns_name() {
-        allowed_hosts.push(dns.clone());
-        allowed_hosts.push(format!("{dns}:{port}"));
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The tailnet DNS name, retrying briefly: at logon the Tailscale
+/// daemon may not answer yet, and a single failed probe at router
+/// build time would lock the allowlist out of the public name
+/// until the next restart.
+fn tailnet_dns_name_wait() -> Option<String> {
+    let mut name = tailnet_dns_name();
+    let mut tries = 0;
+    while name.is_none() && tries < 10 {
+        tries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        name = tailnet_dns_name();
     }
-    http_config.allowed_hosts = allowed_hosts;
+    name
+}
+
+/// Build the axum app for one serving run (fresh MCP sessions per
+/// run; clients re-initialize after a stop/start).
+pub fn build_router(shared: Arc<Shared>, host: &str, port: u16) -> axum::Router {
+    let mut http_config = StreamableHttpServerConfig::default();
+    // rmcp defaults Host validation to loopback only; winmuse is
+    // meant to be reachable at the tailnet address and, via
+    // `tailscale serve`, at its public DNS name.
+    let public_host = shared
+        .config
+        .read()
+        .unwrap()
+        .server_public_url
+        .as_deref()
+        .and_then(url_host);
+    let tailnet_ip = tailnet_ipv4();
+    let dns = tailnet_dns_name_wait();
+    http_config.allowed_hosts = allowed_hosts_for(
+        host,
+        port,
+        public_host.as_deref(),
+        tailnet_ip.as_deref(),
+        dns.as_deref(),
+    );
     // File-transfer chunks (C8) ride inside JSON: a 16 MiB write
     // chunk is ~22 MiB of base64. The transport default (4 MiB)
     // would cap writes near 3 MiB; reads already allow 16 MiB
@@ -6641,6 +6698,69 @@ mod fg_tests {
         assert!(!bind_allowed("0.0.0.0", false));
         assert!(!bind_allowed("192.168.1.5", false));
         assert!(bind_allowed("192.168.1.5", true));
+    }
+
+    #[test]
+    fn allowed_hosts_cover_public_names() {
+        // Loopback bind, all public names detected: the transport
+        // must accept the tailnet IP, the DNS name Serve presents,
+        // and the configured public host, bare and with port.
+        let hosts = allowed_hosts_for(
+            "127.0.0.1",
+            18081,
+            Some("example.acme.net"),
+            Some("100.97.244.83"),
+            Some("home.tailxxxx.ts.net"),
+        );
+        for want in [
+            "127.0.0.1",
+            "127.0.0.1:18081",
+            "localhost",
+            "100.97.244.83",
+            "100.97.244.83:18081",
+            "home.tailxxxx.ts.net",
+            "home.tailxxxx.ts.net:18081",
+            "example.acme.net",
+            "example.acme.net:18081",
+        ] {
+            assert!(hosts.iter().any(|h| h == want), "missing {want}");
+        }
+        // Nothing bogus sneaks in, and duplicates collapse (the
+        // public host is often the DNS name too).
+        let hosts = allowed_hosts_for(
+            "127.0.0.1",
+            18081,
+            Some("home.tailxxxx.ts.net"),
+            None,
+            Some("home.tailxxxx.ts.net"),
+        );
+        assert_eq!(
+            hosts.iter().filter(|h| *h == "home.tailxxxx.ts.net").count(),
+            1
+        );
+        assert_eq!(
+            hosts.iter().filter(|h| *h == "home.tailxxxx.ts.net:18081").count(),
+            1
+        );
+        assert!(hosts.iter().all(|h| !h.is_empty() && !h.contains("None")));
+    }
+
+    #[test]
+    fn url_host_cases() {
+        assert_eq!(
+            url_host("https://home.tailxxxx.ts.net").as_deref(),
+            Some("home.tailxxxx.ts.net")
+        );
+        assert_eq!(
+            url_host("https://home.tailxxxx.ts.net/mcp").as_deref(),
+            Some("home.tailxxxx.ts.net")
+        );
+        assert_eq!(
+            url_host("http://100.97.244.83:18081").as_deref(),
+            Some("100.97.244.83")
+        );
+        assert_eq!(url_host("").as_deref(), None);
+        assert_eq!(url_host("https://").as_deref(), None);
     }
 
     #[test]

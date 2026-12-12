@@ -148,7 +148,31 @@ async fn supervise(shared: Arc<state::Shared>) {
                     );
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 } else {
-                    let binds = server::detect_binds(&cfg);
+                    let mut binds = server::detect_binds(&cfg);
+                    // Logon race: winmuse can start before the
+                    // Tailscale adapter is up. Binds are computed
+                    // once per start, so wait briefly for the
+                    // adapter instead of locking into loopback-only
+                    // until the next manual restart. An explicit
+                    // host (env or config) or loopback-only mode
+                    // never waits: those binds are deliberate.
+                    let explicit_host = cfg.server_host.is_some()
+                        || std::env::var("WINMUSE_HOST")
+                            .map(|v| !v.is_empty())
+                            .unwrap_or(false);
+                    if !cfg.loopback_only
+                        && !explicit_host
+                        && binds.iter().all(|(h, _)| h == "127.0.0.1")
+                    {
+                        let deadline =
+                            std::time::Instant::now() + Duration::from_secs(15);
+                        while server::tailnet_ipv4().is_none()
+                            && std::time::Instant::now() < deadline
+                        {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            binds = server::detect_binds(&cfg);
+                        }
+                    }
                     if !cfg.loopback_only
                         && binds.iter().all(|(h, _)| h == "127.0.0.1")
                         && server::tailnet_ipv4().is_none()

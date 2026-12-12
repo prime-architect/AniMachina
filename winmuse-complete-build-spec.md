@@ -64,7 +64,10 @@ any Windows machine that can run it, installed fresh by a stranger.
   auto-detected one, is logged with a warning, and the token still
   applies. The status heartbeat lists every bound address. Bind
   changes apply on a server Stop/Start or restart, not by hot
-  reload), authenticated by bearer
+  reload; when the bind is automatic (no explicit host set and
+  loopback-only off), each serve start waits up to 15 seconds for
+  the Tailscale adapter to appear before falling back to loopback
+  with the `no Tailscale address found` warning), authenticated by bearer
   token (§6.3). The server is **client-agnostic**: any MCP client — any
   model, any harness that can invoke MCP tools — can drive it, and
   nothing in the tool surface, protocol behavior, or results assumes a
@@ -404,9 +407,18 @@ method (§8.2). No application is hardcoded anywhere in the server.
   a bare token with no scheme is also accepted. An
   unauthenticated `GET /health` liveness route reports only serving
   state and version; the detailed `health` tool stays on `/mcp`
-  behind the token. The MCP host allowlist includes the machine's
-  tailnet DNS name so `tailscale serve` HTTPS proxying to loopback
-  is accepted, not refused as a foreign Host.
+  behind the token. The MCP host allowlist is built at router
+  build time from the bind host, the loopback names, the detected
+  tailnet IPv4 address, the tailnet DNS name, and the
+  `[server] public_url` host (each bare and with the bind port),
+  so direct tailnet access and `tailscale serve` HTTPS proxying
+  to loopback are accepted, not refused as a foreign Host. The
+  DNS name is probed with a brief retry: a one-shot probe that
+  races Tailscale startup previously locked the server's own
+  public name out of the list until the next restart, which
+  surfaced as `403` on `/mcp` only (valid token; `/health` and
+  discovery unaffected, since they are not behind the transport
+  host check).
 
 ### 6.4 Protected paths (the walled garden)
 
