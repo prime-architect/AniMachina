@@ -14,6 +14,9 @@ jobs:
       - name: Build (release)
         working-directory: winmuse
         run: cargo build --release
+      - name: Test
+        working-directory: winmuse
+        run: cargo test
       - name: Python syntax check
         shell: bash
-        run: python -m py_compile client/client.py judge/judge.py server/server.py
+        run: python -m py_compile client/client.py judge/judge.py server/server.py scripts/live-checks.py

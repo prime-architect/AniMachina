@@ -94,6 +94,18 @@ fn signal_open_settings() {
     }
 }
 
+/// Raise the already-open Settings window, if any (used by
+/// a second settings launch; see the settings branch below).
+fn focus_settings_window() {
+    let title = gui::window_title();
+    let found = win::list_windows()
+        .into_iter()
+        .find(|(_, t)| t.eq_ignore_ascii_case(title));
+    if let Some((raw, _)) = found {
+        let _ = win::raise_window(raw);
+    }
+}
+
 fn spawn_open_settings_listener() {
     std::thread::spawn(|| unsafe {
         let ev = match CreateEventW(
@@ -185,6 +197,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     if std::env::args().any(|a| a == "settings") {
+        // Single settings window: a second launch focuses
+        // the open window and exits.
+        let _settings_mutex = unsafe {
+            CreateMutexW(None, true, windows::core::w!("Local\\winmuse-settings-window"))
+        };
+        if unsafe { GetLastError() } == WIN32_ERROR(183) {
+            focus_settings_window();
+            return Ok(());
+        }
         return gui::run();
     }
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()

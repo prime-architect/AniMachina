@@ -153,6 +153,14 @@ fn worker() -> mpsc::SyncSender<Job> {
 /// no embedding model is configured; drops silently when the
 /// worker queue is full (indexing is best-effort background
 /// work and must never slow or fail a tool call).
+/// Drop the in-memory recall index (delete-my-data). The
+/// next query reloads from the index file, which the caller
+/// deletes separately.
+pub fn clear_index() {
+    let mut guard = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(Vec::new());
+}
+
 pub fn enqueue(cfg: &Config, kind: &str, text: String, hwnd: Option<i64>, title: Option<String>) {
     if !cfg.escalation_enabled || cfg.escalation_embedding_model.trim().is_empty() {
         return;

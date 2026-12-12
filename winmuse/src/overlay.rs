@@ -19,17 +19,18 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HGDIOBJ,
+    CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
+    DeleteObject, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
+    BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HDC, HGDIOBJ, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, DestroyWindow, IsWindowVisible, PeekMessageW, RegisterClassExW,
-    SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG,
-    PM_REMOVE, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WNDCLASSEXW, WM_CTLCOLORSTATIC, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::state::{OverlayMode, Shared, IDLE_TIMEOUT_S};
@@ -166,6 +167,30 @@ unsafe extern "system" fn wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+/// Window proc for the operating popup: its static text
+/// children draw white on the popup's dark background.
+unsafe extern "system" fn popup_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CTLCOLORSTATIC {
+        static BRUSH: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let mut brush = BRUSH.load(std::sync::atomic::Ordering::Relaxed);
+        if brush == 0 {
+            brush = CreateSolidBrush(COLORREF(0x202020)).0 as usize;
+            BRUSH.store(brush, std::sync::atomic::Ordering::Relaxed);
+        }
+        let dc = HDC(wparam.0 as *mut _);
+        let _ = SetBkMode(dc, TRANSPARENT);
+        let _ = SetTextColor(dc, COLORREF(0xFFFFFF));
+        return LRESULT(brush as isize);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
 fn run(shared: Arc<Shared>) {
     let hinst = unsafe {
         match GetModuleHandleW(None) {
@@ -200,6 +225,73 @@ fn run(shared: Arc<Shared>) {
     let mut bitmaps: Vec<((OverlayMode, i32, i32), Vec<u8>)> = Vec::new();
     let mut esc_was_down = false;
     let mut f9_was_down = false;
+    // Operating popup: a small no-activate toolwindow shown
+    // while an operation runs, naming the controlling
+    // session. Static children carry the text.
+    let (popup, popup_title, popup_detail) = unsafe {
+        let wc2 = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(popup_wndproc),
+            hInstance: hinst,
+            lpszClassName: windows::core::w!("WinmuseOperatingPopup"),
+            hbrBackground: CreateSolidBrush(COLORREF(0x202020)),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc2);
+        let exstyle_pop =
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+        let ph = CreateWindowExW(
+            exstyle_pop,
+            windows::core::w!("WinmuseOperatingPopup"),
+            windows::core::w!("winmuse operating"),
+            WS_POPUP,
+            0,
+            0,
+            340,
+            64,
+            None,
+            None,
+            Some(hinst),
+            None,
+        );
+        match ph {
+            Ok(ph) => {
+                let th = CreateWindowExW(
+                    windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
+                    windows::core::w!("Static"),
+                    windows::core::w!(""),
+                    WS_CHILD | WS_VISIBLE,
+                    8,
+                    6,
+                    324,
+                    22,
+                    Some(ph),
+                    None,
+                    Some(hinst),
+                    None,
+                );
+                let dh = CreateWindowExW(
+                    windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
+                    windows::core::w!("Static"),
+                    windows::core::w!(""),
+                    WS_CHILD | WS_VISIBLE,
+                    8,
+                    32,
+                    324,
+                    22,
+                    Some(ph),
+                    None,
+                    Some(hinst),
+                    None,
+                );
+                (Some(ph), th.ok(), dh.ok())
+            }
+            Err(_) => (None, None, None),
+        }
+    };
+    let mut popup_visible = false;
+    let mut popup_label_cache = String::new();
+    let mut popup_detail_cache = String::new();
     loop {
         unsafe {
             let mut msg = MSG::default();
@@ -246,12 +338,14 @@ fn run(shared: Arc<Shared>) {
         f9_was_down = f9_down || f9_hit;
         esc_was_down = esc_down || esc_hit;
 
+        let mut popup_on = false;
         let want = {
             // Read the config value BEFORE taking the op lock and
             // drop the guard at the semicolon: holding op while
             // taking config inverts the config -> op lock order
             // used elsewhere and can deadlock with the watcher.
             let overlay_on = read_cfg(&shared).overlay_enabled;
+            popup_on = read_cfg(&shared).operating_popup_enabled;
             let op = lock_op(&shared);
             let m = if op.flash_until.map_or(false, |f| now < f) {
                 Some(OverlayMode::Cancelled)
@@ -376,6 +470,72 @@ fn run(shared: Arc<Shared>) {
                 .or_else(|| wins.first())
                 .map(|w| w.hwnd.0 as isize)
                 .unwrap_or(0);
+        }
+        // Operating popup sync: shown while an operation
+        // runs (any mode), naming the controlling session.
+        if let (Some(ph), Some(th), Some(dh)) = (popup, popup_title, popup_detail) {
+            let show = want.is_some() && popup_on;
+            if show {
+                let (label, detail) = {
+                    let op = lock_op(&shared);
+                    let label = if op.label.trim().is_empty() {
+                        match want.unwrap() {
+                            OverlayMode::Active => "Operating".to_string(),
+                            OverlayMode::Waiting => "Waiting for F9".to_string(),
+                            OverlayMode::Cancelled => "Cancelled".to_string(),
+                        }
+                    } else {
+                        op.label.clone()
+                    };
+                    let detail = match want.unwrap() {
+                        OverlayMode::Active => "ESC to cancel".to_string(),
+                        OverlayMode::Waiting => "F9 to arm".to_string(),
+                        OverlayMode::Cancelled => "Cancelled".to_string(),
+                    };
+                    (label, detail)
+                };
+                if label != popup_label_cache {
+                    let wide: Vec<u16> =
+                        label.encode_utf16().chain(std::iter::once(0)).collect();
+                    unsafe {
+                        let _ = SetWindowTextW(th, windows::core::PCWSTR(wide.as_ptr()));
+                    }
+                    popup_label_cache = label;
+                }
+                if detail != popup_detail_cache {
+                    let wide: Vec<u16> =
+                        detail.encode_utf16().chain(std::iter::once(0)).collect();
+                    unsafe {
+                        let _ = SetWindowTextW(dh, windows::core::PCWSTR(wide.as_ptr()));
+                    }
+                    popup_detail_cache = detail;
+                }
+                if !popup_visible {
+                    let primary = mons.iter().find(|m| m.primary).or_else(|| mons.first());
+                    if let Some(m) = primary {
+                        let x = m.right() - 348;
+                        let y = m.top + 8;
+                        unsafe {
+                            let _ = SetWindowPos(
+                                ph,
+                                Some(HWND_TOPMOST),
+                                x,
+                                y,
+                                340,
+                                64,
+                                SWP_NOACTIVATE,
+                            );
+                            let _ = ShowWindow(ph, SW_SHOWNOACTIVATE);
+                        }
+                    }
+                    popup_visible = true;
+                }
+            } else if popup_visible {
+                unsafe {
+                    let _ = ShowWindow(ph, SW_HIDE);
+                }
+                popup_visible = false;
+            }
         }
         std::thread::sleep(Duration::from_millis(50));
     }

@@ -227,6 +227,25 @@ mod tests {
     }
 
     #[test]
+    fn control_lease_expiry_detected_for_holder() {
+        let sh = Shared::new(
+            crate::config::Config::default(),
+            std::path::PathBuf::from("audit.jsonl"),
+        );
+        let t0 = Instant::now();
+        let exp = Duration::from_secs(120);
+        assert!(sh.control_acquire_at("a", "A@1", exp, t0).is_ok());
+        assert!(!sh.control_expired_for("a", exp, t0));
+        assert!(!sh.control_expired_for("b", exp, t0));
+        let t1 = t0 + Duration::from_secs(121);
+        assert!(sh.control_expired_for("a", exp, t1));
+        assert!(!sh.control_expired_for("b", exp, t1));
+        // Another session taking over ends the expired lease.
+        assert!(sh.control_acquire_at("b", "B@1", exp, t1).is_ok());
+        assert!(!sh.control_expired_for("a", exp, t1));
+    }
+
+    #[test]
     fn control_lock_arbitration() {
         let sh = Shared::new(
             crate::config::Config::default(),
@@ -313,6 +332,16 @@ pub struct Shared {
     /// Event subscriptions by session (C4).
     pub subscriptions:
         Mutex<std::collections::HashMap<String, crate::events::SubscriptionSet>>,
+    /// Bounded per-session outbound event queues (subscription
+    /// backpressure, section 5.3).
+    pub event_queues:
+        Mutex<std::collections::HashMap<String, crate::events::EventQueue>>,
+    /// Scoped browser runtime grants (section 4.9): keyed by
+    /// (session, browser lower, profile lower). Task grants
+    /// end at operation_end; session grants at subscription drop.
+    pub browser_grants: Mutex<
+        std::collections::HashMap<(String, String, String), crate::browser::BrowserGrantScope>,
+    >,
     /// Last UI snapshot per session for diffing (C5).
     pub snapshots:
         Mutex<std::collections::HashMap<String, SnapshotState>>,
@@ -423,6 +452,8 @@ impl Shared {
             captures: crate::captures::CaptureCache::new(crate::captures::cache_dir()),
             last_marks: Mutex::new(Default::default()),
             subscriptions: Mutex::new(Default::default()),
+            event_queues: Mutex::new(Default::default()),
+            browser_grants: Mutex::new(Default::default()),
             snapshots: Mutex::new(Default::default()),
             tokio_handle: Mutex::new(None),
             transfers: crate::transfers::TransferRegistry::new(),
@@ -545,18 +576,37 @@ impl Shared {
     /// least idle first.
     pub fn sessions_snapshot(&self) -> Vec<(String, String, u64)> {
         let now = Instant::now();
-        let mut out: Vec<(String, String, u64)> = match self.sessions.lock() {
-            Ok(m) => m
-                .values()
-                .filter(|s| now.duration_since(s.last_seen) < SESSION_PRUNE_AGE)
-                .map(|s| (
-                    s.id.clone(),
-                    s.label.clone(),
-                    now.duration_since(s.last_seen).as_secs(),
-                ))
-                .collect(),
-            Err(_) => Vec::new(),
-        };
+        // Prune aged-out sessions for real (not just from the
+        // listing) and evict their per-session state.
+        let (mut out, evicted): (Vec<(String, String, u64)>, Vec<String>) =
+            match self.sessions.lock() {
+                Ok(mut m) => {
+                    let mut evicted = Vec::new();
+                    m.retain(|id, s| {
+                        let live = now.duration_since(s.last_seen) < SESSION_PRUNE_AGE;
+                        if !live {
+                            evicted.push(id.clone());
+                        }
+                        live
+                    });
+                    (
+                        m.values()
+                            .map(|s| {
+                                (
+                                    s.id.clone(),
+                                    s.label.clone(),
+                                    now.duration_since(s.last_seen).as_secs(),
+                                )
+                            })
+                            .collect(),
+                        evicted,
+                    )
+                }
+                Err(_) => (Vec::new(), Vec::new()),
+            };
+        for id in &evicted {
+            self.drop_subscription(id);
+        }
         out.sort_by_key(|(_, _, idle)| *idle);
         out
     }
@@ -707,9 +757,74 @@ impl Shared {
         }
     }
 
+    /// Active browser grant scope for (session, instance), if any.
+    pub fn browser_grant(
+        &self,
+        session: &str,
+        browser: &str,
+        profile_dir: &str,
+    ) -> Option<crate::browser::BrowserGrantScope> {
+        let key = (
+            session.to_string(),
+            browser.to_lowercase(),
+            profile_dir.to_lowercase(),
+        );
+        self.browser_grants
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&key).copied())
+    }
+
+    pub fn set_browser_grant(
+        &self,
+        session: &str,
+        browser: &str,
+        profile_dir: &str,
+        scope: crate::browser::BrowserGrantScope,
+    ) {
+        if let Ok(mut m) = self.browser_grants.lock() {
+            m.insert(
+                (
+                    session.to_string(),
+                    browser.to_lowercase(),
+                    profile_dir.to_lowercase(),
+                ),
+                scope,
+            );
+        }
+    }
+
+    /// End every task-scoped browser grant for a session
+    /// (called at operation_end).
+    pub fn clear_task_grants(&self, session: &str) {
+        use crate::browser::BrowserGrantScope;
+        if let Ok(mut m) = self.browser_grants.lock() {
+            m.retain(|(s, _, _), scope| !(s == session && *scope == BrowserGrantScope::Task));
+        }
+    }
+
+    /// End every browser grant for a session (subscription drop).
+    pub fn clear_session_grants(&self, session: &str) {
+        if let Ok(mut m) = self.browser_grants.lock() {
+            m.retain(|(s, _, _), _| s != session);
+        }
+    }
+
     pub fn drop_subscription(&self, session: &str) {
         if let Ok(mut m) = self.subscriptions.lock() {
             m.remove(session);
+        }
+        if let Ok(mut q) = self.event_queues.lock() {
+            q.remove(session);
+        }
+        self.clear_session_grants(session);
+        // Called on dead-peer send failure (and by the age
+        // prune): the session itself is finished, evict it.
+        if let Ok(mut s) = self.sessions.lock() {
+            s.remove(session);
+        }
+        if let Ok(mut marks) = self.last_marks.lock() {
+            marks.remove(session);
         }
     }
 
@@ -852,6 +967,24 @@ impl Shared {
                 now.duration_since(h.last_input).as_secs(),
             )),
             _ => None,
+        }
+    }
+
+    /// True when `session` still records the lock but its
+    /// idle time exceeded the expiry (the lease lapsed and
+    /// the next acquire by anyone silently replaces it).
+    pub fn control_expired_for(
+        &self,
+        session: &str,
+        expiry: Duration,
+        now: Instant,
+    ) -> bool {
+        let lock = self.control_lock.lock().unwrap();
+        match &*lock {
+            Some(h) if h.session == session => {
+                now.duration_since(h.last_input) > expiry
+            }
+            _ => false,
         }
     }
 

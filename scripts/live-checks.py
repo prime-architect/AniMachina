@@ -19,6 +19,16 @@ Checks (in order):
                 decision model is configured
   u4-recall     recall gate error (or ranked hits when configured)
   u6-browser    browser_status well-formed; unavailable stays a soft result
+  w5-codes      every result ends with an Appendix A {"code": ...} block
+  w5-review     session_review answers with sessions state
+  w7-footprint  health footprint present; total equals sum of parts
+  w7-diag       diagnostics_bundle writes a secrets-free bundle
+  w7-delete     delete_my_data without confirm refuses; audit log survives
+  w7-popup      operating popup visible during operation, hidden after
+  w8-downscale  screenshot reports scale; width capped; no false degraded
+  w8-frame      minimized Notepad capture returns flagged degraded (stale)
+  w8-exec       exec timeout keeps partial output; oversized output
+                complete (marked trimmed with raw retrievable, or intact)
   a3-self       only with --a3: send the suspend hotkey through key_press,
                 confirm input refuses while suspended, send again to resume
 
@@ -29,6 +39,7 @@ the manual press remains the acceptance evidence.
 """
 
 import argparse
+import ctypes
 import importlib.util
 import json
 import os
@@ -98,10 +109,16 @@ class Harness:
     def call_json(self, name, args=None, timeout=120):
         _, texts, has_image = self.call(name, args, timeout)
         joined = "\n".join(texts)
-        try:
-            return json.loads(joined), joined, has_image
-        except Exception:
-            return None, joined, has_image
+        # Results may append extra text blocks after the JSON
+        # payload (e.g. the Appendix A result-code block).
+        # Parse the first complete JSON document instead of
+        # requiring the joined text to be exactly one document.
+        for end in range(len(texts), 0, -1):
+            try:
+                return json.loads("\n".join(texts[:end])), joined, has_image
+            except Exception:
+                continue
+        return None, joined, has_image
 
     def report(self, check, ok, detail):
         status = "PASS" if ok else "FAIL"
@@ -143,8 +160,47 @@ class Harness:
         return hwnd
 
 
+def popup_state():
+    # [(visible, [child texts])] for every WinmuseOperatingPopup.
+    user32 = ctypes.windll.user32
+    found = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(
+        ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p
+    )
+
+    def cb(hwnd, _):
+        cls = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, cls, 256)
+        if cls.value == "WinmuseOperatingPopup":
+            texts = []
+
+            def ccb(ch, __):
+                t = ctypes.create_unicode_buffer(512)
+                user32.GetWindowTextW(ch, t, 512)
+                if t.value:
+                    texts.append(t.value)
+                return True
+
+            user32.EnumChildWindows(hwnd, WNDENUMPROC(ccb), 0)
+            found.append((bool(user32.IsWindowVisible(hwnd)), texts))
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(cb), 0)
+    return found
+
+
+def wait_popup(want_visible, tries=12):
+    seen = []
+    for _ in range(tries):
+        seen = popup_state()
+        if any(v == want_visible for v, _ in seen):
+            return True, seen
+        time.sleep(0.5)
+    return False, seen
+
+
 def main():
-    parser = argparse.ArgumentParser(description="winmuse live checks (A1/C3/A3)")
+    parser = argparse.ArgumentParser(description="winmuse live checks (A1/C3/A3, W5-W8)")
     parser.add_argument("--host", default=os.environ.get("WINMUSE_HOST"))
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--token", default=os.environ.get("WINMUSE_TOKEN"))
@@ -279,6 +335,185 @@ def main():
         joined2 = "\n".join(texts2).replace(" ", "")
         ok = (not err2) and ('"available":false' in joined2)
     h.report("u6-browser", ok, f"available={(data or {}).get('available')} reply={raw[:200]}")
+
+    # W5: Appendix A result codes ride on every result.
+    _, texts, _ = h.call("health", timeout=60)
+    code_val = None
+    for t in texts:
+        try:
+            obj = json.loads(t)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and "code" in obj:
+            code_val = obj.get("code")
+    h.report("w5-codes", code_val is not None, f"code={code_val!r}")
+
+    # W5: session_review answers with session state.
+    data, raw, _ = h.call_json("session_review", timeout=60)
+    sess = (data or {}).get("sessions")
+    h.report(
+        "w5-review",
+        isinstance(sess, list),
+        f"sessions={len(sess) if isinstance(sess, list) else 'n/a'} reply={raw[:160]}",
+    )
+
+    # W7: health footprint present and internally consistent.
+    data, raw, _ = h.call_json("health", timeout=60)
+    fp = (data or {}).get("footprint", {})
+    parts = [
+        "audit_log_bytes", "audit_frames_bytes", "captures_bytes",
+        "recall_index_bytes", "capabilities_bytes", "model_usage_bytes",
+        "diagnostics_bytes", "quarantine_bytes",
+    ]
+    fp_ok = all(isinstance(fp.get(k), int) for k in parts + ["total_bytes"]) and (
+        fp.get("total_bytes") == sum(fp.get(k, 0) for k in parts)
+    )
+    h.report("w7-footprint", fp_ok, f"total={fp.get('total_bytes')}")
+
+    # W7: diagnostics bundle is complete and secrets-free.
+    data, raw, _ = h.call_json("diagnostics_bundle", timeout=60)
+    bpath = (data or {}).get("path", "")
+    bundle = {}
+    btext = ""
+    if bpath and os.path.exists(bpath):
+        with open(bpath, encoding="utf-8", errors="replace") as f:
+            btext = f.read()
+        try:
+            bundle = json.loads(btext)
+        except Exception:
+            bundle = {}
+    bundle_ok = (
+        bool(bundle)
+        and all(
+            k in bundle
+            for k in [
+                "version", "profile", "control", "sessions", "monitors",
+                "footprint", "config_summary", "audit_tail",
+            ]
+        )
+        and "api_key" not in btext.lower()
+        and (not token or token not in btext)
+    )
+    h.report("w7-diag", bundle_ok, f"path={bpath} keys={sorted(bundle.keys())[:6]}")
+
+    # W7: delete_my_data refuses without confirm; audit log survives.
+    err, texts, _ = h.call("delete_my_data", {}, timeout=60)
+    joined = " ".join(texts)
+    audit_path = os.path.join(
+        os.environ.get("LOCALAPPDATA", ""), "winmuse", "audit.jsonl"
+    )
+    h.report(
+        "w7-delete",
+        "REFUSED" in joined and os.path.exists(audit_path),
+        joined[:160],
+    )
+
+    # W7: operating popup shows during an operation, hides after.
+    h.call("operation_begin", {"label": "live-checks"}, timeout=60)
+    try:
+        okv, seen = wait_popup(True)
+        alltexts = [t for _, ts in seen for t in ts]
+        h.report(
+            "w7-popup",
+            okv and any("live-checks" in t for t in alltexts),
+            str(seen)[:180],
+        )
+    finally:
+        h.call("operation_end", {}, timeout=60)
+    okh, seen_after = wait_popup(False, tries=8)
+    h.report("w7-popup-hide", bool(seen_after) and okh, str(seen_after)[:120])
+
+    # W8: screenshot downscale reporting; no false degraded flag.
+    _, texts, _ = h.call("screenshot", {}, timeout=90)
+    joined = "\n".join(texts)
+    m = re.search(r"real=(\d+)x(\d+) scaled=(\d+)x(\d+) scale=([0-9.]+)", joined)
+    fg_obj = None
+    for t in texts:
+        try:
+            obj = json.loads(t)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and "foreground" in obj:
+            fg_obj = obj
+    ds_ok = False
+    if m:
+        rw, sw = int(m.group(1)), int(m.group(3))
+        ds_ok = (sw <= 1280 if rw > 1280 else sw == rw) and float(m.group(5)) > 0
+    h.report(
+        "w8-downscale",
+        ds_ok and fg_obj is not None and "degraded" not in fg_obj,
+        (m.group(0) if m else joined[:160]),
+    )
+
+    # W8: minimized-window capture is flagged degraded (stale).
+    if hwnd is not None:
+        user32 = ctypes.windll.user32
+        try:
+            user32.ShowWindow(ctypes.c_void_p(int(hwnd)), 6)  # SW_MINIMIZE
+            time.sleep(0.8)
+            _, texts, _ = h.call("screenshot", {"hwnd": hwnd}, timeout=90)
+            joined = "\n".join(texts)
+            h.report(
+                "w8-frame-stale",
+                '"degraded"' in joined and "stale" in joined,
+                joined[:220],
+            )
+        finally:
+            user32.ShowWindow(ctypes.c_void_p(int(hwnd)), 9)  # SW_RESTORE
+            time.sleep(0.4)
+    else:
+        h.report("w8-frame-stale", False, "no Notepad hwnd (see setup)")
+
+    # W8: exec timeout keeps partial output.
+    data, raw, _ = h.call_json(
+        "exec",
+        {"command": "echo w8early & ping -n 31 127.0.0.1 > nul", "timeout_s": 1.5},
+        timeout=60,
+    )
+    h.report(
+        "w8-exec-timeout",
+        bool(data)
+        and data.get("timed_out") is True
+        and "w8early" in str(data.get("stdout", "")),
+        f"timed_out={(data or {}).get('timed_out')} reply={raw[:160]}",
+    )
+
+    # W8: oversized exec output complete (marked trimmed with raw
+    # retrievable, or intact when the configured threshold is larger).
+    data, raw, _ = h.call_json(
+        "exec",
+        {
+            "command": '1..600 | ForEach-Object { "line-$_-padding-padding-padding" }',
+            "shell": "powershell",
+            "timeout_s": 30,
+        },
+        timeout=120,
+    )
+    complete = False
+    if data:
+        if data.get("trimmed") and data.get("result_id"):
+            _, rtexts, _ = h.call(
+                "fetch_raw_result", {"result_id": data["result_id"]}, timeout=60
+            )
+            rjoined = "\n".join(rtexts)
+            complete = "line-1-" in rjoined and "line-600" in rjoined
+        else:
+            out = str(data.get("stdout", ""))
+            complete = "line-1-" in out and "line-600" in out
+    h.report(
+        "w8-exec-oversized",
+        complete,
+        f"trimmed={(data or {}).get('trimmed')} reply={raw[:160]}",
+    )
+
+    # W6: every monitor in screen_info carries a stable identity.
+    data, raw, _ = h.call_json("screen_info", timeout=60)
+    mons = (data or {}).get("monitors", [])
+    h.report(
+        "w6-edid",
+        bool(mons) and all(m.get("identity") for m in mons),
+        f"monitors={len(mons)} identities={[m.get('identity') for m in mons][:4]}",
+    )
 
     if args.a3:
         suspended = None

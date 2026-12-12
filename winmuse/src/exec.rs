@@ -12,7 +12,12 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const MAX_CAPTURE: usize = 256 * 1024;
+/// Safety bound for captured command output (section 4.4):
+/// normal oversized output flows through the standard marked
+/// result trimming with the raw text retrievable; this cap
+/// only bounds memory for pathological output (tail kept,
+/// marked by truncate()).
+const MAX_CAPTURE: usize = 8 * 1024 * 1024;
 
 fn spawn_reader<R: Read + Send + 'static>(mut src: R, buf: Arc<Mutex<ShellBuffer>>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
@@ -283,4 +288,27 @@ pub fn shell_close(map: &ShellMap, name: &str) -> Result<String, String> {
     let _ = sess.child.kill();
     let _ = sess.child.wait();
     Ok(format!("closed shell '{name}'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oneshot_echo_succeeds() {
+        let (code, stdout, _stderr, timed_out) =
+            exec_oneshot("echo w8exec", "cmd", 10.0).expect("exec echo");
+        assert_eq!(code, Some(0));
+        assert!(stdout.contains("w8exec"), "stdout: {stdout}");
+        assert!(!timed_out);
+    }
+
+    #[test]
+    fn oneshot_timeout_keeps_partial_output() {
+        let (_code, stdout, _stderr, timed_out) =
+            exec_oneshot("echo w8early & ping -n 31 127.0.0.1 > nul", "cmd", 1.5)
+                .expect("exec sleepy");
+        assert!(timed_out);
+        assert!(stdout.contains("w8early"), "partial stdout: {stdout}");
+    }
 }

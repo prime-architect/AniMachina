@@ -7,8 +7,8 @@ at the PC always knows it is happening and can stop it instantly.
 
 Design principles:
 
-- **Visible.** While the agent operates, a glowing frame and a toast
-  ("muse is operating — press ESC to cancel") are shown on screen.
+- **Visible.** While the agent operates, a glowing frame and an operating popup naming the controlling
+  session ("ESC to cancel" while active) are shown on screen.
   Screenshots taken by the agent never contain the overlay, so the
   agent sees the clean desktop.
 - **Stoppable.** Pressing **ESC** cancels the operation immediately.
@@ -119,7 +119,7 @@ environment variables. Or point any MCP client at
 `http://<tailscale-ip>:18081/mcp` (Streamable HTTP, protocol
 version 2025-03-26).
 
-## Tools (65)
+## Tools (69)
 
 | Tool | Kind | Notes |
 |---|---|---|
@@ -131,7 +131,9 @@ version 2025-03-26).
 | `read_window` | read | covered windows included: UIA tree plus text (B5) |
 | `find_text` | read | OCR search; `escalate: true` requests a vision-slot read when escalation is enabled; structureless misses can fall back to image-decision box grounding (`source: "judgment-box"`) |
 | `presence` | read | local input idle time and lock state |
-| `health` | read | live capabilities: capture backend per monitor, UIA, input methods, config, sessions (B6) |
+| `health` | read | live capabilities: capture backend per monitor, UIA, input methods, config, sessions, data footprint (B6) |
+| `diagnostics_bundle` | read | secrets-free JSON bundle (health, sessions, monitors, footprint, config summary, audit tail) written to the diagnostics folder; no keys or tokens in the file |
+| `session_review` | read | this session's operation state: holder, mode, recent calls, idle time |
 | `desktop_list` | read | virtual desktops |
 
 | Tool | Kind | Notes |
@@ -139,7 +141,7 @@ version 2025-03-26).
 | `mouse_move`, `click`, `drag`, `scroll` | action | coords or element `ref` (B1); `method`: sendinput/uia/message (B2) |
 | `key_press` | action | `+`-separated combos, e.g. `ctrl+shift+esc` |
 | `type_text` | action | keystroke-by-keystroke (short text, shortcuts) |
-| `paste_text` | action | clipboard-mediated; restores the prior clipboard (long text, B3) |
+| `paste_text` | action | clipboard-mediated; restores the prior clipboard only if untouched since (section 8.3 guard; long text, B3) |
 | `focus_window` | action | by `hwnd` (preferred) or title substring |
 | `window_op` | action | minimize/maximize/restore/close/move/resize by hwnd or title |
 | `invoke_element` | action | Invoke/Toggle/Select/Expand by ref: no focus, no cursor |
@@ -158,6 +160,7 @@ version 2025-03-26).
 | Tool | Kind | Notes |
 |---|---|---|
 | `operation_begin`/`operation_end`/`operation_status` | op | operation lifecycle (overlay plus preview) |
+| `delete_my_data` | action | deletes audit log/frames, captures, recall, caches, diagnostics and quarantine (config preserved); requires `confirm: true` and the local arm |
 | `wait_for_window`/`wait_for_text`/`wait_for_change`/`wait_for_process` | wait | server-side waits with timeout captures (A1) |
 | `input_batch` | action | a whole input sequence as one gated, locked unit (C6) |
 | `subscribe`/`unsubscribe` | read | push notifications for window, foreground and clipboard changes (C4) |
@@ -198,8 +201,9 @@ and canvas-drawn UIs generally do not — the coordinate path remains
 for those). In the `guided` profile, UIA actions are judged by the
 process owning the element's window, not by the foreground app.
 
-**Coordinate convention:** screenshots are scaled to at most 1280 px
-wide. All mouse coordinates are given in that scaled image's pixel
+**Coordinate convention:** screenshots are scaled to at most 1280 px wide
+and at most 1920x1080 pixels (a pixel ceiling for tall or stitched
+captures; the applied scale is always reported). All mouse coordinates are given in that scaled image's pixel
 space; the server converts them back to real pixels using the scale
 of the most recent screenshot. The server is DPI-aware, so this
 holds under Windows display scaling ≠ 100%.
@@ -257,7 +261,7 @@ Options:
 - Foreground truth (A2): every capture and snapshot names the real foreground window. Every input result reports whether the intended target actually held the foreground, and flags a mismatch.
 - Operator override (A3): the tray icon shows idle, acting, and suspended states plus the last action. The default hotkey `ctrl+alt+f8` suspends input instantly (configurable); read-only tools keep working unless `suspend_scope = "all_actions"`. The `health` tool reports the current `suspended` state.
 - User-activity gate (A5): with `gui_gate = "auto"`, GUI input refuses while the person at the PC was active within `gui_gate_idle_seconds` (default 60), unless the caller passes `confirm_takeover = true`. Modes: `auto`, `on`, `always_confirm`, `off`.
-- On-screen indicator (A6): a glow frame and toast appear on every driven display for the duration of an input sequence, naming the controlling session. It never takes focus.
+- On-screen indicator (A6): a glow frame appears on every driven display and the operating popup shows during operations for the duration of an input sequence, naming the controlling session. It never takes focus.
 - Visual audit (A4): actions log small before/after JPEG frames with a retention cap; `audit_export` renders the log as one HTML replay.
 
 ## Robustness additions
@@ -270,6 +274,33 @@ Options:
 - Snapshot diffs (C5): `list_elements` with `diff: true` returns added, removed, and changed elements against the previous snapshot for that session, instead of the whole tree.
 - Subscriptions (C4): `subscribe` pushes `winmuse/event` notifications (foreground changes, window open/close, clipboard writes) over the same connection, so clients need not poll.
 - Batches (C6): `input_batch` runs up to 100 steps as one gated, locked sequence and stops at the first failure.
+
+## Addendum 2/3 disciplines (W4-W8)
+
+- Result codes (Appendix A): every tool result ends with a
+  `{"code": ...}` block (`ok`, `error`, `focus_expired`,
+  `module_unavailable`, `controlled_by_other`).
+- Focus lease: input focus and control expire after
+  `control_idle_expiry_seconds` of silence (`focus_expired`);
+  `operation_end` releases control immediately.
+- Display identity: layout reports key on stable EDID-based
+  display identity, and launches verify the opened window.
+- Frame honesty: all-black (protected content) and minimized-window
+  (stale) captures return flagged `degraded` with the reason named,
+  never as ordinary pictures.
+- Exec discipline: `exec` takes a per-call `timeout_s` (default
+  60s); a timed-out command is killed and reports `timed_out`
+  with the output captured so far. Oversized output goes through
+  the standard marked trimming (raw retrievable), bounded only
+  by an 8MB safety cap.
+- Subscription backpressure: event queues are bounded (256 per
+  session); overflow drops the oldest events and the next delivery
+  leads with an `events_dropped` notice carrying the count.
+- Data footprint and privacy tools: `health` reports a per-area
+  `footprint`; `diagnostics_bundle` exports a secrets-free bundle;
+  `delete_my_data` (confirm + arm gated) wipes local data while
+  preserving the config. The operating popup has a Settings toggle
+  (`[overlay] operating_popup`, default on).
 
 ## Scoped tokens, transfers, and vision
 
@@ -289,8 +320,8 @@ launching `winmuse.exe` again while it is resident — opens Settings.
 repo checkout: `.\winmuse\target\release\winmuse.exe settings`). It edits the
 profile, the allowlist (a checklist of *currently running apps* — no
 typing executable names), the safety toggles, the audit log, the
-optional bearer token (with a generator), cloud escalation, and
-the overlay. The GUI and the resident process are
+optional bearer token (with a generator), cloud escalation, and the overlay (including the operating-popup
+toggle). The GUI and the resident process are
 the same executable; they communicate through the config file
 (hot-reloaded) and a `status.json` heartbeat in
 `%LOCALAPPDATA%\winmuse\`.

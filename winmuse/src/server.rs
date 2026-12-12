@@ -143,15 +143,51 @@ pub fn open_path_refusal(kind: OpenKind, profile: Profile) -> Option<String> {
 /// D1 browser module gate: the settings opt-in. When off, the
 /// module reports itself unavailable (a normal result, not a tool
 /// error) so the caller falls back to the GUI tools silently.
-fn browser_gate(cfg: &Config) -> Option<Value> {
-    if cfg.browser_cdp_enabled {
+/// CDP channel gate (section 4.9): None = CDP may proceed for
+/// this session; Some(json) = soft unavailable result naming
+/// the policy preference detail. Unreachable endpoints pass
+/// through (None) so arms keep their unreachable shape.
+fn browser_gate(shared: &Arc<Shared>, session: &str, cfg: &Config) -> Option<Value> {
+    if !cfg.browser_cdp_enabled {
+        return Some(json!({
+            "available": false,
+            "error": "module_unavailable",
+            "reason": "browser module is not enabled in settings ([browser] enabled = true)",
+            "fallback": "use the standard GUI tools to drive the browser",
+        }));
+    }
+    let inst = crate::browser::probe_instance(cfg.browser_cdp_port);
+    if !inst.reachable {
+        return None;
+    }
+    let mode = cfg.policy_for(&inst.browser, &inst.profile_dir);
+    let grant = shared.browser_grant(session, &inst.browser, &inst.profile_dir);
+    if crate::browser::effective_channel(mode, grant.is_some(), true)
+        == crate::browser::Channel::Cdp
+    {
         None
     } else {
         Some(json!({
             "available": false,
-            "reason": "browser module is not enabled in settings ([browser] enabled = true)",
+            "error": "module_unavailable",
+            "reason": policy_denied_reason(mode),
+            "browser": inst.browser,
+            "profile_dir": inst.profile_dir,
+            "policy": mode.as_str(),
+            "grant": grant.map(|g| g.as_str()),
             "fallback": "use the standard GUI tools to drive the browser",
         }))
+    }
+}
+
+/// Why the CDP channel is closed for one instance (the
+/// module_unavailable preference detail, section 4.9).
+fn policy_denied_reason(mode: crate::config::BrowserPolicyMode) -> String {
+    use crate::config::BrowserPolicyMode as M;
+    match mode {
+        M::GuiOnly => "policy gui_only: CDP channel is closed for this instance and runtime grants are not permitted; permanent policy is set in Settings only".to_string(),
+        M::Attach => "policy attach: CDP channel needs an active task/session grant; call browser_authorize with the operator's consent, or use the standard GUI tools".to_string(),
+        M::CdpPreferred => "unavailable: CDP channel not effective".to_string(),
     }
 }
 
@@ -169,6 +205,71 @@ fn open_kind_of_args(a: &Map<String, Value>) -> OpenKind {
     let raw = a.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let is_dir = std::path::Path::new(raw).is_dir();
     classify_open_path(raw, is_dir)
+}
+
+/// Verify a ShellExecute launch produced a window: poll
+/// for a new top-level window (not in `before`) owned by
+/// the handler executable (any new window when handler is
+/// None) for up to ~2.5s. Returns hwnd, title, the identity
+/// of the monitor holding the window center, and foreground
+/// state. None when no new window appeared in the budget.
+fn verify_launched_window(
+    before: &std::collections::HashSet<isize>,
+    handler: Option<&str>,
+) -> Option<serde_json::Value> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+    let exe = handler.map(|h| {
+        h.rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(h)
+            .to_lowercase()
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+    loop {
+        for (hwnd, title) in crate::win::list_windows() {
+            if before.contains(&hwnd) {
+                continue;
+            }
+            if let Some(exe_name) = &exe {
+                match crate::win::process_name_of_hwnd_value(hwnd) {
+                    Some(p) if p.eq_ignore_ascii_case(exe_name) => {}
+                    _ => continue,
+                }
+            }
+            let fg = unsafe { GetForegroundWindow() }.0 as isize == hwnd;
+            let mut rect = windows::Win32::Foundation::RECT::default();
+            let on_window = unsafe {
+                GetWindowRect(
+                    windows::Win32::Foundation::HWND(hwnd as *mut _),
+                    &mut rect,
+                )
+                .is_ok()
+            };
+            let identity = if on_window {
+                let cx = (rect.left + rect.right) / 2;
+                let cy = (rect.top + rect.bottom) / 2;
+                let mons = crate::monitors::list_monitors();
+                mons.iter()
+                    .find(|m| {
+                        cx >= m.left && cx < m.right() && cy >= m.top && cy < m.bottom()
+                    })
+                    .map(|m| m.identity.clone())
+                    .or_else(|| mons.iter().find(|m| m.primary).map(|m| m.identity.clone()))
+            } else {
+                None
+            };
+            return Some(json!({
+                "hwnd": hwnd,
+                "title": title,
+                "monitor_identity": identity,
+                "foreground": fg,
+            }));
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
 }
 
 /// Launch `target` with the OS default handler (B9). Errors carry
@@ -448,6 +549,51 @@ pub fn diff_snapshots(
     (added, removed, changed)
 }
 
+/// One-line narration of a snapshot diff, composed from diff
+/// facts only (no model, nothing invented beyond the counts
+/// and names the diff itself holds).
+pub fn diff_narration(
+    added: &[crate::state::SnapNode],
+    removed: &[crate::state::SnapNode],
+    changed: &[(crate::state::SnapNode, crate::state::SnapNode, Value)],
+) -> String {
+    if added.is_empty() && removed.is_empty() && changed.is_empty() {
+        return "No UI changes since the previous snapshot.".to_string();
+    }
+    let names = |nodes: &[crate::state::SnapNode]| -> String {
+        let shown: Vec<String> = nodes
+            .iter()
+            .take(3)
+            .map(|n| {
+                let label = if n.name.trim().is_empty() {
+                    n.control_type.clone()
+                } else {
+                    n.name.clone()
+                };
+                label.chars().take(40).collect()
+            })
+            .collect();
+        let mut s = shown.join(", ");
+        if nodes.len() > 3 {
+            s.push_str(&format!(" (+{} more)", nodes.len() - 3));
+        }
+        s
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if !added.is_empty() {
+        parts.push(format!("{} appeared ({})", added.len(), names(added)));
+    }
+    if !removed.is_empty() {
+        parts.push(format!("{} removed ({})", removed.len(), names(removed)));
+    }
+    if !changed.is_empty() {
+        let cn: Vec<crate::state::SnapNode> =
+            changed.iter().map(|(_, n2, _)| n2.clone()).collect();
+        parts.push(format!("{} changed ({})", changed.len(), names(&cn)));
+    }
+    parts.join("; ")
+}
+
 /// Snapshot diffing (C5): snapshot with prune off, diff
 /// against this session's previous snapshot, store current.
 /// A missing base yields a full snapshot (base: null).
@@ -497,6 +643,7 @@ pub fn diff_snapshot(
                 o
             })
             .collect::<Vec<_>>(),
+        "narration": diff_narration(&added, &removed, &changed),
         "counts": {"added": added.len(), "removed": removed.len(), "changed": changed.len(), "total": cur.len()},
         "foreground": foreground_json(&crate::presence::sample()),
     });
@@ -624,6 +771,7 @@ impl CuServer {
                 "Capture a monitor, a window, or the full virtual desktop. Targets: `monitor` (0-based index from screen_info; default primary), `hwnd` (from list_windows; captured with PrintWindow, works on covered windows), or `virtual_desktop: true` (all monitors stitched). Returns a PNG plus a text line stating the target, its real-pixel origin in virtual-desktop coordinates, real and scaled sizes, and scale. A downscaled copy (at most 1280 px wide) is returned by default for token economy; set `scale_down: false` for full resolution. Give mouse coordinates in the returned image's pixel space; they map back via that capture's explicit target/origin/scale (or set `real_coordinates: true` on mouse tools to pass real virtual-desktop pixels directly). A foreground JSON block also reports display_layout_changed (with the new layout) when monitors changed since the previous capture. Set `file_backed: true` to also store the PNG in the captures cache (C10) and receive a capture_id you can discard later. With `marks: true`, numbered boxes are drawn on the returned image over UIA elements and a mark map (number, name, role, bounds, ref) is returned; act by number with click {mark: N} or mouse_move {mark: N} (C3). Window and monitor captures enumerate only intersecting windows; virtual_desktop walks the desktop. Partial results carry marks_truncated and marks_scope.",
                 schema(json!({"type": "object", "properties": {
                     "monitor": {"type": "integer"},
+                    "monitor_id": {"type": "string"},
                     "hwnd": {"type": "integer"},
                     "virtual_desktop": {"type": "boolean", "default": false},
                     "scale_down": {"type": "boolean", "default": true}, "file_backed": {"type": "boolean", "default": false}, "marks": {"type": "boolean", "default": false}}})),
@@ -691,7 +839,7 @@ impl CuServer {
             ),
             Tool::new(
                 "subscribe",
-                "Subscribe this session to desktop events (C4). The server pushes `winmuse/event` notifications (params carry an `event` field) as they happen: window_opened, window_closed, foreground_changed, layout_changed, process_started, process_exited, region_changed (with `region` {x,y,width,height} in real pixels + `threshold` changed-fraction, default 0.05). Pass `narrate: true` with region_changed for a follow-up one-line vision-model narration of material changes (>=25% of the region, at most one per 15s). No polling needed.",
+                "Subscribe this session to desktop events (C4). The server pushes `winmuse/event` notifications (params carry an `event` field) as they happen: window_opened, window_closed, foreground_changed, layout_changed, process_started, process_exited, region_changed (with `region` {x,y,width,height} in real pixels + `threshold` changed-fraction, default 0.05). Pass `narrate: true` with region_changed for a follow-up one-line region-change narration from the image decision slot's closed category set, composed server-side from the winning category plus held facts (>=25% of the region, at most one per 15s); low-confidence or something_else results deliver the event undescribed. No polling needed.",
                 schema(json!({"type": "object", "properties": {
                     "topics": {"type": "array", "items": {"type": "string"}},
                     "region": {"type": "object", "properties": {
@@ -762,6 +910,11 @@ impl CuServer {
                     "max_items": {"type": "integer", "default": 500}}})),
             ),
             Tool::new(
+                "session_review",
+                "Review this session: control-lock holder and lease state (holds_control, lease_expired), current operation label, suspended state, profile, and other sessions with idle times. Read-only; call after a pause to check whether your focus lease is still live before acting (a lapsed lease is also reported as focus_expired on your next input result).",
+                schema(json!({"type": "object", "properties": {}})),
+            ),
+            Tool::new(
                 "get_element_text",
                 "Read an element's text via its Value or Text pattern. Password elements never return their value.",
                 schema(json!({"type": "object", "properties": {
@@ -803,6 +956,13 @@ impl CuServer {
                 "browser_status",
                 "Report the D1 browser module state: settings opt-in, debug endpoint reachability on the configured port, and tab count. Attach-only: the server never launches a browser. available=false means browser work should use the standard GUI tools.",
                 schema(json!({"type": "object", "properties": {}})),
+            ),
+            Tool::new(
+                "browser_authorize",
+                "Activate a scoped browser authorization grant (task or session) for the attached Chromium instance, switching browser work to the CDP channel immediately. Grants are possible only under the attach policy; cdp_preferred instances need no grant and gui_only instances can never be granted at runtime. Permanent policy is set in Settings only. The operator consents through your conversation; every grant is audit-logged.",
+                schema(json!({"type": "object", "properties": {
+                    "scope": {"type": "string", "enum": ["task", "session"], "default": "task"}},
+                    "required": ["scope"]})),
             ),
             Tool::new(
                 "browser_tabs",
@@ -884,6 +1044,7 @@ impl CuServer {
                     "hwnd": {"type": "integer"},
                     "title": {"type": "string"},
                     "monitor": {"type": "integer"},
+                    "monitor_id": {"type": "string"},
                     "region": {"type": "object", "properties": {
                         "x": {"type": "integer"}, "y": {"type": "integer"},
                         "width": {"type": "integer"}, "height": {"type": "integer"}}}},
@@ -973,6 +1134,18 @@ impl CuServer {
                     "required": ["quarantine_path", "dest"]})),
             ),
             Tool::new(
+                "diagnostics_bundle",
+                "Write a secrets-free diagnostics bundle (version, profile, control holder, sessions, display layout, data footprint, non-secret config summary, recent audit tail) as JSON to the diagnostics folder in the data dir and return its path. No API keys, endpoints, or tokens are included.",
+                empty(),
+            ),
+            Tool::new(
+                "delete_my_data",
+                "Delete all local winmuse data: the audit log and its frames, the captures cache, the recall index, the capability and model-usage caches, diagnostics bundles, and quarantined items. The config file (settings and keys) is preserved. Requires confirm: true and the local arm like other actions; refused under the observe profile. The deletion itself is written to the fresh audit log.",
+                schema(json!({"type": "object", "properties": {
+                    "confirm": {"type": "boolean", "default": false}},
+                    "required": ["confirm"]})),
+            ),
+            Tool::new(
                 "list_dir",
                 "List a directory inside the file jail (default: user profile). Entries carry name, type and size.",
                 schema(json!({"type": "object", "properties": {
@@ -1008,6 +1181,7 @@ impl CuServer {
                 schema(json!({"type": "object", "properties": {
                     "text": {"type": "string"},
                     "monitor": {"type": "integer"},
+                    "monitor_id": {"type": "string"},
                     "hwnd": {"type": "integer"},
                     "virtual_desktop": {"type": "boolean", "default": false},
                     "region": {"type": "object", "properties": {
@@ -1049,6 +1223,7 @@ impl CuServer {
                     "mode": {"type": "string", "default": "appear"},
                     "source": {"type": "string", "default": "auto"},
                     "monitor": {"type": "integer"},
+                    "monitor_id": {"type": "string"},
                     "hwnd": {"type": "integer"},
                     "title": {"type": "string"},
                     "virtual_desktop": {"type": "boolean", "default": false},
@@ -1066,6 +1241,7 @@ impl CuServer {
                     "mode": {"type": "string", "default": "change"},
                     "settled_s": {"type": "number", "default": 2},
                     "monitor": {"type": "integer"},
+                    "monitor_id": {"type": "string"},
                     "hwnd": {"type": "integer"},
                     "virtual_desktop": {"type": "boolean", "default": false},
                     "region": {"type": "object", "properties": {
@@ -1147,7 +1323,7 @@ impl CuServer {
             let mut op = self.shared.op.lock().unwrap();
             op.suspend = op.suspend.saturating_sub(1);
         }
-        let (img, _, _) = shot.ok()?;
+        let (img, _, _, _) = shot.ok()?;
         crate::audit::encode_frame_jpeg(&img, 480)
     }
 
@@ -1204,6 +1380,14 @@ impl CuServer {
                 return capture::CaptureTarget::Window(h as isize);
             }
             capture::CaptureTarget::Primary
+        } else if let Some(mid) = a.get("monitor_id").and_then(|v| v.as_str()) {
+            match crate::monitors::find_by_identity(
+                &crate::monitors::list_monitors(),
+                mid,
+            ) {
+                Some(m) => capture::CaptureTarget::Monitor(m.index),
+                None => capture::CaptureTarget::Primary,
+            }
         } else if let Some(m) = gi("monitor") {
             capture::CaptureTarget::Monitor(m.clamp(0, i64::MAX) as usize)
         } else {
@@ -1254,14 +1438,28 @@ impl CuServer {
             }
         };
         let log = |decision: &str| log_full(decision, None, false);
-        const READ_ONLY: [&str; 26] = [
+        const READ_ONLY: [&str; 28] = [
             "screenshot", "screen_info", "list_windows", "window_list", "list_elements",
             "get_element_text", "read_file", "list_dir", "clipboard_get", "find_text",
             "presence", "desktop_list", "shell_list", "wait_for_window", "wait_for_text",
-            "wait_for_change", "wait_for_process", "audit_export", "read_window", "health", "subscribe", "unsubscribe",
-            "fetch_raw_result", "recall", "verify_state", "browser_status",
+            "wait_for_change", "wait_for_process", "audit_export", "read_window", "health", "subscribe", "unsubscribe", "session_review",
+            "fetch_raw_result", "recall", "verify_state", "browser_status", "diagnostics_bundle",
         ];
-        const INPUT_TOOLS: [&str; 14] = [
+        /// Appendix A result code block, appended additively to
+/// tool results by the dispatch wrapper (primary content
+/// is unchanged).
+fn result_code_block(code: &str) -> ContentBlock {
+    ContentBlock::text(json!({ "code": code }).to_string())
+}
+
+/// Append the Appendix A result-code block to an early-return
+/// result at a wrapper exit that bypasses the main derivation.
+fn with_code_block(mut result: CallToolResult, code: &str) -> CallToolResult {
+    result.content.push(result_code_block(code));
+    result
+}
+
+const INPUT_TOOLS: [&str; 14] = [
             "mouse_move", "click", "drag", "scroll", "key_press", "type_text", "paste_text",
             "clipboard_set", "invoke_element", "set_element_value",
             "focus_window", "window_op", "input_batch", "open_path",
@@ -1269,7 +1467,8 @@ impl CuServer {
         if matches!(name, "operation_begin" | "operation_end" | "operation_status") {
             let (result, decision) = self.dispatch_op(name, args, &cfg, eff_profile, session);
             log(decision);
-            return result;
+            let code = if decision == "refused" { "error" } else { "ok" };
+            return with_code_block(result, code);
         }
         if name == "discard_capture" {
             let id = args
@@ -1278,24 +1477,27 @@ impl CuServer {
                 .unwrap_or("");
             let discarded = self.shared.captures.discard(id);
             log("capture_discard");
-            return CallToolResult::success(vec![ContentBlock::text(
+            let result = CallToolResult::success(vec![ContentBlock::text(
                 json!({"capture_id": id, "discarded": discarded}).to_string(),
             )]);
+            return with_code_block(result, "ok");
         }
         if name == "release_control" {
             let released = self.shared.control_release(session);
             log("control_release");
-            return CallToolResult::success(vec![ContentBlock::text(
+            let result = CallToolResult::success(vec![ContentBlock::text(
                 json!({"released": released}).to_string(),
             )]);
+            return with_code_block(result, "ok");
         }
         if name == "release_all_inputs" {
             let detail = input::release_all_physical();
             self.shared.untrack_op(session);
             log("release_all");
-            return CallToolResult::success(vec![ContentBlock::text(
+            let result = CallToolResult::success(vec![ContentBlock::text(
                 json!({"released": true, "detail": detail}).to_string(),
             )]);
+            return with_code_block(result, "ok");
         }
         // Operator override (A3): while suspended, input tools
         // refuse at once; with suspend_scope = "all_actions" every
@@ -1306,10 +1508,11 @@ impl CuServer {
                 || INPUT_TOOLS.contains(&name);
             if blocked {
                 log("suspended");
-                return CallToolResult::success(vec![ContentBlock::text(
+                let result = CallToolResult::success(vec![ContentBlock::text(
                     "SUSPENDED: agent input is suspended by the operator. Press the suspend hotkey again, or use Resume in the tray menu, to resume."
                         .to_string(),
                 )]);
+                return with_code_block(result, "suspended");
             }
         }
         if READ_ONLY.contains(&name) {
@@ -1319,18 +1522,25 @@ impl CuServer {
             // forever by refreshing last_call on every poll.
             let result = self.dispatch_body(name, args, cancel, session, cred);
             log("ok");
-            return result;
+            let code = if result.is_error == Some(true) {
+                "error"
+            } else {
+                "ok"
+            };
+            return with_code_block(result, code);
         }
         // Action tools.
         if let Some(msg) = self.shared.op_gate() {
             log("cancelled");
-            return CallToolResult::success(vec![ContentBlock::text(msg)]);
+            let result = CallToolResult::success(vec![ContentBlock::text(msg)]);
+            return with_code_block(result, "error");
         }
         if cfg.require_local_arm && !self.shared.op.lock().unwrap().armed {
             log("refused");
-            return CallToolResult::success(vec![ContentBlock::text(
+            let result = CallToolResult::success(vec![ContentBlock::text(
                 "REFUSED: local arm required \u{2014} the PC user must press F9 after operation_begin before input is accepted",
             )]);
+            return with_code_block(result, "error");
         }
         // Coordinate actions: keep the preview window hidden for
         // the whole check + action. The preview is not
@@ -1346,9 +1556,10 @@ impl CuServer {
         };
         if let Some(reason) = self.profile_check(name, args, &cfg, eff_profile, eff_allow) {
             log("refused");
-            return CallToolResult::success(vec![ContentBlock::text(format!(
+            let result = CallToolResult::success(vec![ContentBlock::text(format!(
                 "REFUSED: {reason}"
             ))]);
+            return with_code_block(result, "permission_denied");
         }
         // Presence gate (fork spec section 5): GUI actions only.
         // Non-GUI tools (exec, shells, files) stay available as the
@@ -1375,12 +1586,14 @@ impl CuServer {
                     log("takeover");
                 } else {
                     log("gated");
-                    return CallToolResult::success(vec![ContentBlock::text(format!(
+                    let result = CallToolResult::success(vec![ContentBlock::text(format!(
                         "GATED: {reason} \u{2014} GUI actions are paused while the user may be present; non-GUI tools (exec, shell, files) still work; retry with confirm_takeover=true to take over"
                     ))]);
+                    return with_code_block(result, "user_active");
                 }
             }
         }
+        let mut lease_expired = false;
         // Control arbitration (C2): one session drives input.
         // Checked after the profile and presence gates;
         // read-only tools never reach here and are never locked.
@@ -1390,6 +1603,9 @@ impl CuServer {
                 .session_label(session)
                 .unwrap_or_else(|| session.to_string());
             let expiry = std::time::Duration::from_secs(cfg.control_idle_s.max(1));
+            lease_expired = self
+                .shared
+                .control_expired_for(session, expiry, std::time::Instant::now());
             match self.shared.control_acquire(session, &label, expiry) {
                 Ok(()) => {
                     let short: String = session.chars().take(8).collect();
@@ -1401,10 +1617,17 @@ impl CuServer {
                 }
                 Err((holder_id, holder_label)) => {
                     log("controlled_by_other");
-                    return CallToolResult::success(vec![ContentBlock::text(format!(
-                        "CONTROLLED_BY_OTHER: input is controlled by session {} ({}); the lock releases automatically when the holder's current action completes, or after the idle expiry",
-                        holder_label, holder_id
-                    ))]);
+                    return CallToolResult::success(vec![
+                        ContentBlock::text(format!(
+                            "CONTROLLED_BY_OTHER: input is controlled by session {} ({}); the lock releases automatically when the holder's current action completes, or after the idle expiry",
+                            holder_label, holder_id
+                        )),
+                        ContentBlock::text(json!({
+                            "code": "controlled_by_other",
+                            "holder_session": holder_id,
+                            "holder_label": holder_label,
+                        }).to_string()),
+                    ]);
                 }
             }
         }
@@ -1471,7 +1694,26 @@ impl CuServer {
                 );
             }
         }
-        let result = self.apply_trimming(args, &cfg, result);
+        let mut result = self.apply_trimming(args, &cfg, result);
+        // Appendix A result code (additive trailing block).
+        let code = if lease_expired {
+            "focus_expired"
+        } else if result.is_error == Some(true) {
+            "error"
+        } else if name.starts_with("browser_")
+            && result.content.iter().any(|b| match b {
+                ContentBlock::Text(t) => t.text.contains("unavailable"),
+                _ => false,
+            })
+        {
+            "module_unavailable"
+        } else {
+            "ok"
+        };
+        if lease_expired {
+            log("focus_expired");
+        }
+        result.content.push(result_code_block(code));
         result
     }
 
@@ -1518,6 +1760,12 @@ impl CuServer {
                             "scale": shot.scale,
                         }),
                     );
+                    if let Some(reason) = &shot.degraded {
+                        info.insert(
+                            "degraded".to_string(),
+                            Value::String(reason.clone()),
+                        );
+                    }
                     CallToolResult::success(vec![
                         ContentBlock::image(b64, "image/png"),
                         ContentBlock::text(Value::Object(info).to_string()),
@@ -1533,6 +1781,203 @@ impl CuServer {
         };
 
         match name {
+            "session_review" => {
+                let cfg = self.shared.config.read().unwrap().clone();
+                let expiry =
+                    std::time::Duration::from_secs(cfg.control_idle_s.max(1));
+                let holder = self.shared.control_holder(expiry);
+                let holds = holder
+                    .as_ref()
+                    .map(|(id, _, _)| id == session)
+                    .unwrap_or(false);
+                let expired = self
+                    .shared
+                    .control_expired_for(session, expiry, std::time::Instant::now());
+                let (op_active, op_label, op_cancelled, last_call_age) = {
+                    let op = self.shared.op.lock().unwrap();
+                    (
+                        op.active,
+                        op.label.clone(),
+                        op.cancelled,
+                        op.last_call.map(|t| t.elapsed().as_secs()),
+                    )
+                };
+                text(json!({
+                    "session": self
+                        .shared
+                        .session_label(session)
+                        .unwrap_or_else(|| session.to_string()),
+                    "session_id": session,
+                    "holds_control": holds,
+                    "lease_expired": expired,
+                    "control": {
+                        "holder_session": holder.as_ref().map(|(id, _, _)| id.clone()),
+                        "holder_label": holder.as_ref().map(|(_, l, _)| l.clone()),
+                        "holder_idle_secs": holder.as_ref().map(|(_, _, s)| *s),
+                        "expiry_secs": cfg.control_idle_s,
+                    },
+                    "operation": {
+                        "active": op_active,
+                        "label": op_label,
+                        "cancelled": op_cancelled,
+                        "last_call_age_secs": last_call_age,
+                    },
+                    "suspended": self
+                        .shared
+                        .control
+                        .suspended
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    "profile": eff_profile.as_str(),
+                    "sessions": self
+                        .shared
+                        .sessions_snapshot()
+                        .iter()
+                        .map(|(id, label, idle)| {
+                            json!({"id": id, "label": label, "idle_secs": idle})
+                        })
+                        .collect::<Vec<_>>(),
+                }).to_string())
+            }
+            "diagnostics_bundle" => {
+                let cfg = self.shared.config.read().unwrap().clone();
+                let dir = crate::config::data_dir().join("diagnostics");
+                match std::fs::create_dir_all(&dir) {
+                    Ok(_) => {
+                        let secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let path = dir.join(format!("diagnostics-{secs}.json"));
+                        let audit_text = std::fs::read_to_string(&self.shared.audit_path)
+                            .unwrap_or_default();
+                        let mut tail_lines: Vec<&str> = audit_text.lines().collect();
+                        let keep = tail_lines.len().min(50);
+                        tail_lines.drain(..tail_lines.len() - keep);
+                        let joined = tail_lines.join("\n");
+                        let audit_tail: String = joined
+                            .chars()
+                            .rev()
+                            .take(200_000)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect();
+                        let holder = self.shared.control_holder(
+                            std::time::Duration::from_secs(cfg.control_idle_s.max(1)),
+                        );
+                        let probes = crate::capture::probe_monitors();
+                        let bundle = json!({
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "generated_unix": secs,
+                            "profile": eff_profile.as_str(),
+                            "control": {
+                                "holder_session": holder.as_ref().map(|(id, _, _)| id.clone()),
+                                "holder_label": holder.as_ref().map(|(_, l, _)| l.clone()),
+                                "holder_idle_secs": holder.as_ref().map(|(_, _, s)| *s),
+                                "suspended": self.shared.control.suspended.load(std::sync::atomic::Ordering::Relaxed),
+                            },
+                            "sessions": self.shared.sessions_snapshot().iter().map(|(id, label, idle)| json!({"id": id, "label": label, "idle_secs": idle})).collect::<Vec<_>>(),
+                            "monitors": probes.iter().map(|p| json!({"index": p.index, "device": p.device_name, "primary": p.primary, "rect": [p.left, p.top, p.width, p.height], "ok": p.ok})).collect::<Vec<_>>(),
+                            "footprint": data_footprint(&self.shared.audit_path),
+                            "config_summary": {
+                                "profile": cfg.profile.as_str(),
+                                "server_port": cfg.server_port,
+                                "loopback_only": cfg.loopback_only,
+                                "overlay_enabled": cfg.overlay_enabled,
+                                "operating_popup_enabled": cfg.operating_popup_enabled,
+                                "preview_enabled": cfg.preview_enabled,
+                                "captures_ttl_seconds": cfg.captures_ttl_s,
+                                "captures_max_bytes": cfg.captures_max_bytes,
+                                "control_idle_expiry_seconds": cfg.control_idle_s,
+                                "audit_frame_max": cfg.audit_frame_max,
+                                "protected_quarantine": cfg.protected_quarantine,
+                                "require_local_arm": cfg.require_local_arm,
+                            },
+                            "audit_tail": audit_tail,
+                        });
+                        match std::fs::write(
+                            &path,
+                            serde_json::to_string_pretty(&bundle).unwrap_or_default(),
+                        ) {
+                            Ok(_) => text(
+                                json!({"path": path.display().to_string()}).to_string(),
+                            ),
+                            Err(e) => err(format!("write diagnostics bundle: {e}")),
+                        }
+                    }
+                    Err(e) => err(format!("create diagnostics dir: {e}")),
+                }
+            }
+            "delete_my_data" => {
+                if eff_profile == crate::config::Profile::Observe {
+                    return err(
+                        "REFUSED: profile 'observe' is read-only; delete_my_data is not allowed"
+                            .to_string(),
+                    );
+                }
+                if !gb("confirm", false) {
+                    return err(
+                        "REFUSED: delete_my_data requires confirm: true".to_string(),
+                    );
+                }
+                // Clear in-memory caches first so nothing rewrites
+                // the files below after they are deleted.
+                crate::escalation::clear_capability_cache();
+                crate::escalation::clear_usage_store();
+                crate::recall::clear_index();
+                if let Ok(mut m) = self.shared.trim_store.lock() {
+                    m.clear();
+                }
+                let captures_cleared = self.shared.captures.clear_all();
+                let data = crate::config::data_dir();
+                let mut deleted: Vec<String> = Vec::new();
+                let mut failed: Vec<String> = Vec::new();
+                let targets: Vec<(std::path::PathBuf, bool)> = vec![
+                    (self.shared.audit_path.clone(), false),
+                    (crate::audit::frames_dir(&self.shared.audit_path), true),
+                    (crate::captures::cache_dir(), true),
+                    (crate::recall::index_path(), false),
+                    (data.join("capabilities.json"), false),
+                    (data.join("model-usage.json"), false),
+                    (data.join("diagnostics"), true),
+                    (data.join("quarantine"), true),
+                ];
+                for (path, is_dir) in targets {
+                    if !path.exists() {
+                        continue;
+                    }
+                    let shown = path.display().to_string();
+                    let res = if is_dir {
+                        std::fs::remove_dir_all(&path)
+                    } else {
+                        std::fs::remove_file(&path)
+                    };
+                    match res {
+                        Ok(_) => deleted.push(shown),
+                        Err(e) => failed.push(format!("{shown}: {e}")),
+                    }
+                }
+                // Record the deletion in the fresh audit log.
+                let summary = json!({
+                    "captures_cleared": captures_cleared,
+                    "deleted_count": deleted.len(),
+                    "failed_count": failed.len(),
+                });
+                crate::audit::log(
+                    &self.shared.audit_path,
+                    "delete_my_data",
+                    eff_profile.as_str(),
+                    "ok",
+                    &summary,
+                );
+                text(json!({
+                    "deleted": deleted,
+                    "failed": failed,
+                    "captures_cleared": captures_cleared,
+                    "config_preserved": true,
+                })
+                .to_string())
+            }
             "health" => {
                 let cfg = self.shared.config.read().unwrap().clone();
                 let probes = crate::capture::probe_monitors();
@@ -1596,6 +2041,7 @@ impl CuServer {
                         "ttl_seconds": cfg.captures_ttl_s,
                         "max_bytes": cfg.captures_max_bytes,
                     },
+                    "footprint": data_footprint(&self.shared.audit_path),
                     "control": {
                         "holder_session": control_holder
                             .as_ref()
@@ -1646,18 +2092,25 @@ impl CuServer {
                         "escalation_provider": crate::escalation::endpoint_host(&cfg),
                         "escalation_models": {
                             "vision": cfg.escalation_vision_model,
-                            "decision_text": cfg.escalation_decision_text_model,
-                            "decision_image": cfg.escalation_decision_image_model,
+                            "decision_text": cfg.escalation_decision_model,
+                            "decision_image": cfg.escalation_image_decision_model,
                             "embedding": cfg.escalation_embedding_model,
                         },
                         "escalation_region_only": cfg.escalation_region_only,
                         "escalation_triggers": cfg.escalation_triggers,
+                        "escalation_custom_endpoints": {
+                            "vision": crate::escalation::slot_custom_enabled(&cfg, crate::escalation::SlotKind::Vision),
+                            "decision": crate::escalation::slot_custom_enabled(&cfg, crate::escalation::SlotKind::DecisionText),
+                            "decision_image": crate::escalation::slot_custom_enabled(&cfg, crate::escalation::SlotKind::DecisionImage),
+                            "embedding": crate::escalation::slot_custom_enabled(&cfg, crate::escalation::SlotKind::Embedding),
+                        },
                         "browser_cdp_enabled": cfg.browser_cdp_enabled,
                         "browser_cdp_port": cfg.browser_cdp_port,
                         "escalation_key_set": crate::escalation::cred_get()
                             .map(|k| !k.trim().is_empty())
                             .unwrap_or(false),
                         "escalation_slot_tests": crate::escalation::last_tests_json(),
+                        "escalation_batteries": crate::escalation::last_batteries_json(),
                         "protected_tier1_hard_deny": cfg.protected_tier1_hard_deny,
                         "protected_quarantine": cfg.protected_quarantine,
                         "protected_mass_count": cfg.protected_mass_count,
@@ -1695,7 +2148,7 @@ impl CuServer {
                 let scale_down = gb("scale_down", true);
                 match self.grab_clean(&target, scale_down) {
                     Ok(shot) => {
-                        let info = format!(
+                        let mut info = format!(
                             "target={} origin=({},{}) real={}x{} scaled={}x{} scale={:.4} \
                              (mouse coordinates are in this image's pixel space; \
                              real = origin + coord/scale, or set real_coordinates=true \
@@ -1709,12 +2162,20 @@ impl CuServer {
                             shot.scaled_h,
                             shot.scale
                         );
+                        if let Some(reason) = &shot.degraded {
+                            info.push_str(&format!(
+                                " degraded: {reason} (flagged frame, not ordinary desktop content)"
+                            ));
+                        }
                         let mons_now = crate::monitors::list_monitors();
                         let layout_changed = self.shared.note_layout(&mons_now);
                         let mut fg_info = json!({"foreground": foreground_json(&crate::presence::sample()),
                     "display_layout_changed": layout_changed, "display_layout_changed": layout_changed});
                         if layout_changed {
                             fg_info["displays"] = crate::monitors::layout_json(&mons_now);
+                        }
+                        if let Some(reason) = &shot.degraded {
+                            fg_info["degraded"] = json!(reason);
                         }
                         let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.png);
                         let mut blocks = vec![ContentBlock::image(b64, "image/png"), ContentBlock::text(info), ContentBlock::text(fg_info.to_string())];
@@ -1906,6 +2367,7 @@ impl CuServer {
                     "monitors": monitors.iter().map(|m| json!({
                         "index": m.index,
                         "device": m.device_name,
+                        "identity": m.identity,
                         "left": m.left,
                         "top": m.top,
                         "width": m.width,
@@ -2481,30 +2943,167 @@ impl CuServer {
             "browser_status" => {
                 let cfg_now = self.shared.config.read().unwrap().clone();
                 let port = cfg_now.browser_cdp_port;
-                let reachable = crate::browser::list_tabs(port).is_ok();
-                let available = cfg_now.browser_cdp_enabled && reachable;
+                let inst = crate::browser::probe_instance(port);
+                let reachable = inst.reachable;
+                let mode = cfg_now.policy_for(&inst.browser, &inst.profile_dir);
+                let grant = self
+                    .shared
+                    .browser_grant(session, &inst.browser, &inst.profile_dir);
+                let channel =
+                    crate::browser::effective_channel(mode, grant.is_some(), reachable);
+                let available =
+                    cfg_now.browser_cdp_enabled && channel == crate::browser::Channel::Cdp;
                 let reason: Option<String> = if !cfg_now.browser_cdp_enabled {
                     Some("browser module is not enabled in settings ([browser] enabled = true)".to_string())
                 } else if !reachable {
                     Some(format!("no Chromium debug endpoint reachable at 127.0.0.1:{port}; launch Chrome or Edge with --remote-debugging-port={port} for agent use; the server never launches a browser"))
+                } else if channel != crate::browser::Channel::Cdp {
+                    Some(policy_denied_reason(mode))
                 } else {
                     None
                 };
-                let tabs_n = crate::browser::list_tabs(port).map(|t| t.len()).unwrap_or(0);
+                let tabs_n = if reachable {
+                    crate::browser::list_tabs(port).map(|t| t.len()).unwrap_or(0)
+                } else {
+                    0
+                };
                 text(json!({
                     "available": available,
                     "enabled": cfg_now.browser_cdp_enabled,
                     "reachable": reachable,
                     "port": port,
                     "browser": crate::browser::browser_version(port),
+                    "instance": {
+                        "browser": inst.browser,
+                        "profile_dir": inst.profile_dir,
+                    },
+                    "policy": mode.as_str(),
+                    "channel": if channel == crate::browser::Channel::Cdp { "cdp" } else { "gui" },
+                    "grant": grant.map(|g| g.as_str()),
                     "tabs": tabs_n,
                     "reason": reason,
                     "fallback": "use the standard GUI tools to drive the browser",
                 }).to_string())
             },
+            "browser_authorize" => {
+                let cfg_now = self.shared.config.read().unwrap().clone();
+                let scope = match gs("scope", "task").as_str() {
+                    "task" => crate::browser::BrowserGrantScope::Task,
+                    "session" => crate::browser::BrowserGrantScope::Session,
+                    other => {
+                        return err(format!(
+                            "browser_authorize scope must be \"task\" or \"session\" (got {other:?}); permanent policy is set in Settings only"
+                        ))
+                    }
+                };
+                let audit_grant = |decision: &str, summary: Value| {
+                    crate::audit::log(
+                        &self.shared.audit_path,
+                        "browser_authorize",
+                        eff_profile.as_str(),
+                        decision,
+                        &summary,
+                    );
+                };
+                if !cfg_now.browser_cdp_enabled {
+                    audit_grant(
+                        "browser_grant_refused",
+                        json!({"scope": scope.as_str(), "reason": "module disabled"}),
+                    );
+                    return text(json!({
+                        "authorized": false,
+                        "available": false,
+                        "error": "module_unavailable",
+                        "reason": "browser module is not enabled in settings ([browser] enabled = true); unavailable",
+                        "fallback": "use the standard GUI tools to drive the browser",
+                    }).to_string());
+                }
+                let port = cfg_now.browser_cdp_port;
+                let inst = crate::browser::probe_instance(port);
+                if !inst.reachable {
+                    audit_grant(
+                        "browser_grant_refused",
+                        json!({"scope": scope.as_str(), "reason": "unreachable", "port": port}),
+                    );
+                    return text(browser_unreachable(port, "no debug endpoint").to_string());
+                }
+                let mode = cfg_now.policy_for(&inst.browser, &inst.profile_dir);
+                match crate::browser::authorize_decision(mode) {
+                    crate::browser::GrantOutcome::RefusedGuiOnly => {
+                        audit_grant(
+                            "browser_grant_refused",
+                            json!({
+                                "scope": scope.as_str(),
+                                "browser": inst.browser,
+                                "profile_dir": inst.profile_dir,
+                                "policy": mode.as_str(),
+                            }),
+                        );
+                        text(json!({
+                            "authorized": false,
+                            "available": false,
+                            "error": "module_unavailable",
+                            "reason": policy_denied_reason(mode),
+                            "browser": inst.browser,
+                            "profile_dir": inst.profile_dir,
+                            "policy": mode.as_str(),
+                            "fallback": "use the standard GUI tools to drive the browser",
+                        }).to_string())
+                    }
+                    crate::browser::GrantOutcome::NotNeeded => {
+                        audit_grant(
+                            "browser_grant_not_needed",
+                            json!({
+                                "scope": scope.as_str(),
+                                "browser": inst.browser,
+                                "profile_dir": inst.profile_dir,
+                                "policy": mode.as_str(),
+                            }),
+                        );
+                        text(json!({
+                            "authorized": true,
+                            "grant": null,
+                            "channel": "cdp",
+                            "policy": mode.as_str(),
+                            "browser": inst.browser,
+                            "profile_dir": inst.profile_dir,
+                            "note": "cdp_preferred policy: CDP channel is already available, no grant needed",
+                        }).to_string())
+                    }
+                    crate::browser::GrantOutcome::Granted => {
+                        self.shared.set_browser_grant(
+                            session,
+                            &inst.browser,
+                            &inst.profile_dir,
+                            scope,
+                        );
+                        audit_grant(
+                            if scope == crate::browser::BrowserGrantScope::Task {
+                                "browser_grant_task"
+                            } else {
+                                "browser_grant_session"
+                            },
+                            json!({
+                                "scope": scope.as_str(),
+                                "browser": inst.browser,
+                                "profile_dir": inst.profile_dir,
+                                "policy": mode.as_str(),
+                            }),
+                        );
+                        text(json!({
+                            "authorized": true,
+                            "grant": scope.as_str(),
+                            "channel": "cdp",
+                            "policy": mode.as_str(),
+                            "browser": inst.browser,
+                            "profile_dir": inst.profile_dir,
+                        }).to_string())
+                    }
+                }
+            },
             "browser_tabs" => {
                 let cfg_now = self.shared.config.read().unwrap().clone();
-                if let Some(g) = browser_gate(&cfg_now) {
+                if let Some(g) = browser_gate(&self.shared, session, &cfg_now) {
                     return text(g.to_string());
                 }
                 let port = cfg_now.browser_cdp_port;
@@ -2522,7 +3121,7 @@ impl CuServer {
             },
             "browser_open" => {
                 let cfg_now = self.shared.config.read().unwrap().clone();
-                if let Some(g) = browser_gate(&cfg_now) {
+                if let Some(g) = browser_gate(&self.shared, session, &cfg_now) {
                     return text(g.to_string());
                 }
                 let url = gs("url", "");
@@ -2553,7 +3152,7 @@ impl CuServer {
             },
             "browser_switch" => {
                 let cfg_now = self.shared.config.read().unwrap().clone();
-                if let Some(g) = browser_gate(&cfg_now) {
+                if let Some(g) = browser_gate(&self.shared, session, &cfg_now) {
                     return text(g.to_string());
                 }
                 let port = cfg_now.browser_cdp_port;
@@ -2575,7 +3174,7 @@ impl CuServer {
             },
             "browser_close" => {
                 let cfg_now = self.shared.config.read().unwrap().clone();
-                if let Some(g) = browser_gate(&cfg_now) {
+                if let Some(g) = browser_gate(&self.shared, session, &cfg_now) {
                     return text(g.to_string());
                 }
                 let port = cfg_now.browser_cdp_port;
@@ -2607,7 +3206,7 @@ impl CuServer {
             },
             "browser_navigate" => {
                 let cfg_now = self.shared.config.read().unwrap().clone();
-                if let Some(g) = browser_gate(&cfg_now) {
+                if let Some(g) = browser_gate(&self.shared, session, &cfg_now) {
                     return text(g.to_string());
                 }
                 let port = cfg_now.browser_cdp_port;
@@ -2668,7 +3267,7 @@ impl CuServer {
             },
             "browser_snapshot" => {
                 let cfg_now = self.shared.config.read().unwrap().clone();
-                if let Some(g) = browser_gate(&cfg_now) {
+                if let Some(g) = browser_gate(&self.shared, session, &cfg_now) {
                     return text(g.to_string());
                 }
                 let port = cfg_now.browser_cdp_port;
@@ -2705,7 +3304,7 @@ impl CuServer {
             },
             "browser_click" => {
                 let cfg_now = self.shared.config.read().unwrap().clone();
-                if let Some(g) = browser_gate(&cfg_now) {
+                if let Some(g) = browser_gate(&self.shared, session, &cfg_now) {
                     return text(g.to_string());
                 }
                 let port = cfg_now.browser_cdp_port;
@@ -2752,7 +3351,7 @@ impl CuServer {
             },
             "browser_type" => {
                 let cfg_now = self.shared.config.read().unwrap().clone();
-                if let Some(g) = browser_gate(&cfg_now) {
+                if let Some(g) = browser_gate(&self.shared, session, &cfg_now) {
                     return text(g.to_string());
                 }
                 let port = cfg_now.browser_cdp_port;
@@ -2801,7 +3400,7 @@ impl CuServer {
             },
             "browser_text" => {
                 let cfg_now = self.shared.config.read().unwrap().clone();
-                if let Some(g) = browser_gate(&cfg_now) {
+                if let Some(g) = browser_gate(&self.shared, session, &cfg_now) {
                     return text(g.to_string());
                 }
                 let port = cfg_now.browser_cdp_port;
@@ -2828,7 +3427,7 @@ impl CuServer {
             },
             "browser_wait" => {
                 let cfg_now = self.shared.config.read().unwrap().clone();
-                if let Some(g) = browser_gate(&cfg_now) {
+                if let Some(g) = browser_gate(&self.shared, session, &cfg_now) {
                     return text(g.to_string());
                 }
                 let port = cfg_now.browser_cdp_port;
@@ -2898,7 +3497,12 @@ impl CuServer {
                     if kind == "box" || has_image_ev {
                         let target = Self::capture_target(a);
                         match capture::grab_fullres(&target) {
-                            Ok((mut img, ox2, oy2)) => {
+                            Ok((mut img, ox2, oy2, degraded)) => {
+                                if let Some(reason) = degraded {
+                                    return err(format!(
+                                        "verify_state capture failed: degraded capture ({reason})"
+                                    ));
+                                }
                                 if let Some(r) = a.get("region").and_then(|v| v.as_object()) {
                                     let ri = |k: &str, d: i64| {
                                         r.get(k).and_then(|v| v.as_i64()).unwrap_or(d)
@@ -2982,12 +3586,10 @@ impl CuServer {
                     _ => json!({"q": {"type": "noul", "instructions": question}}),
                 };
                 let qid = if kind == "box" { "target" } else { "q" };
-                match crate::escalation::decide(&cfg_now, slot_kind, state, questions) {
-                    Ok(resp) => {
-                        let model = resp
-                            .get("model")
-                            .and_then(|m| m.as_str())
-                            .map(|s| s.to_string());
+                match crate::escalation::decide_chain(&cfg_now, slot_kind, state, questions) {
+                    Ok(out) => {
+                        let resp = &out.response;
+                        let model = Some(out.answered_model.clone());
                         let parsed: Option<(Value, f64)> = match kind.as_str() {
                             "noul" => crate::escalation::parse_noul(&resp, qid).map(|(v, p, c)| {
                                 (json!({"answer": v, "probability_true": p, "confidence": c}), c)
@@ -3127,14 +3729,24 @@ impl CuServer {
                     "document"
                 };
                 let handler = open_handler_for(target, is_url, is_dir);
+                let before: std::collections::HashSet<isize> = crate::win::list_windows()
+                    .into_iter()
+                    .map(|(h, _)| h)
+                    .collect();
                 match shell_open(target) {
-                    Ok(()) => text(json!({
-                        "opened": target,
-                        "kind": kind_name,
-                        "handler": handler,
-                        "via": "shell default handler",
-                    })
-                    .to_string()),
+                    Ok(()) => {
+                        let window = verify_launched_window(&before, handler.as_deref());
+                        let verified = window.is_some();
+                        text(json!({
+                            "opened": target,
+                            "kind": kind_name,
+                            "handler": handler,
+                            "via": "shell default handler",
+                            "verified": verified,
+                            "window": window,
+                        })
+                        .to_string())
+                    }
                     Err(e) => err(e),
                 }
             },
@@ -3579,7 +4191,12 @@ impl CuServer {
                 } else {
                     let target = Self::capture_target(a);
                     match capture::grab_fullres(&target) {
-                        Ok((img, ox, oy)) => {
+                        Ok((img, ox, oy, degraded)) => {
+                            if let Some(reason) = degraded {
+                                return err(format!(
+                                    "find_text capture failed: degraded capture ({reason})"
+                                ));
+                            }
                             // Kept only for a non-region-only escalation
                             // (B8); no clone otherwise.
                             let full_img = {
@@ -3614,7 +4231,7 @@ impl CuServer {
                                 crop_oy = iy as i32;
                             }
                             match crate::ocr::find_text_with_stats(&work, &query) {
-                                Ok((matches, total_words)) => {
+                                Ok((mut matches, total_words)) => {
                                     let cfg_now =
                                         self.shared.config.read().unwrap().clone();
                                     let explicit = a
@@ -3623,15 +4240,85 @@ impl CuServer {
                                         .unwrap_or(false);
                                     let mut vision_error: Option<String> = None;
                                     let mut judgment_error: Option<String> = None;
+                                    // Vision quality gate (section 14): signals are
+                                    // computed locally; firing is audit-logged.
+                                    let confusable_only = !matches.is_empty()
+                                        && matches.iter().all(|m| !m.exact);
+                                    let uia_has: Option<bool> = match &target {
+                                        capture::CaptureTarget::Window(h)
+                                            if cfg_now.escalation_enabled =>
+                                        {
+                                            match crate::uia::read_window(*h, 6, 400) {
+                                                Ok(s) => Some(
+                                                    s.to_lowercase()
+                                                        .contains(&query.to_lowercase()),
+                                                ),
+                                                Err(_) => None,
+                                            }
+                                        }
+                                        _ => None,
+                                    };
+                                    let ocr_has = !matches.is_empty();
+                                    let gate_signal: Option<crate::escalation::GateSignal> =
+                                        if explicit {
+                                            Some(crate::escalation::GateSignal::FindMiss)
+                                        } else if !ocr_has {
+                                            match uia_has {
+                                                Some(true) => Some(
+                                                    crate::escalation::GateSignal::Disagreement,
+                                                ),
+                                                _ if total_words == 0
+                                                    && crate::ocr::image_text_like(&work) =>
+                                                {
+                                                    Some(
+                                                        crate::escalation::GateSignal::NothingReadable,
+                                                    )
+                                                }
+                                                _ => {
+                                                    Some(crate::escalation::GateSignal::FindMiss)
+                                                }
+                                            }
+                                        } else if confusable_only {
+                                            Some(crate::escalation::GateSignal::Confusable)
+                                        } else if uia_has == Some(false) {
+                                            Some(crate::escalation::GateSignal::Disagreement)
+                                        } else {
+                                            None
+                                        };
+                                    let gate_fires = gate_signal
+                                        .map(|s| {
+                                            crate::escalation::gate_allows(
+                                                &cfg_now, explicit, s,
+                                            )
+                                        })
+                                        .unwrap_or(false);
                                     if matches.is_empty()
-                                        && crate::escalation::should_escalate(
-                                            &cfg_now,
-                                            explicit,
-                                            true,
-                                            total_words == 0,
-                                            "find_text",
+                                        && gate_fires
+                                        && matches!(
+                                            gate_signal,
+                                            Some(
+                                                crate::escalation::GateSignal::FindMiss
+                                                    | crate::escalation::GateSignal::NothingReadable
+                                                    | crate::escalation::GateSignal::Disagreement
+                                            )
                                         )
                                     {
+                                        if cfg_now.audit_enabled {
+                                            crate::audit::log_full(
+                                                &self.shared.audit_path,
+                                                "find_text",
+                                                eff_profile.as_str(),
+                                                "vision_gate",
+                                                &json!(format!(
+                                                    "signal={} query={:?} explicit={}",
+                                                    gate_signal.unwrap().as_str(),
+                                                    query,
+                                                    explicit
+                                                )),
+                                                None,
+                                                false,
+                                            );
+                                        }
                                         let (send_img, off_x, off_y) =
                                             if cfg_now.escalation_region_only {
                                                 (
@@ -3696,6 +4383,8 @@ impl CuServer {
                                                     "matches": list,
                                                     "source": "vision",
                                                     "escalated": true,
+                                                    "model": ans.answered_model,
+                                                    "gate_signal": gate_signal.map(|s| s.as_str()),
                                                     "adaptations": adaptations,
                                                     })
                                                     .to_string());
@@ -3711,13 +4400,113 @@ impl CuServer {
                                             }
                                         }
                                     }
+                                    // Quality gate adjudication (section 14): a
+                                    // confusable-only local match, or an OCR/UIA
+                                    // disagreement over a found match, goes to the
+                                    // vision slot with the specific question on
+                                    // the smallest useful crop.
+                                    if gate_fires && ocr_has && !matches.is_empty() {
+                                        let sig = gate_signal.unwrap();
+                                        if matches!(
+                                            sig,
+                                            crate::escalation::GateSignal::Confusable
+                                                | crate::escalation::GateSignal::Disagreement
+                                        ) {
+                                            if cfg_now.audit_enabled {
+                                                crate::audit::log_full(
+                                                    &self.shared.audit_path,
+                                                    "find_text",
+                                                    eff_profile.as_str(),
+                                                    "vision_gate",
+                                                    &json!(format!(
+                                                        "signal={} query={:?} match={:?}",
+                                                        sig.as_str(),
+                                                        query,
+                                                        matches[0].text
+                                                    )),
+                                                    None,
+                                                    false,
+                                                );
+                                            }
+                                            let r1 = |v: f64| (v * 10.0).round() / 10.0;
+                                            let (crop, question) = {
+                                                let m0 = &matches[0];
+                                                let pad = 12i32;
+                                                let cx0 = (m0.x as i32 - pad)
+                                                    .clamp(0, work.width() as i32);
+                                                let cy0 = (m0.y as i32 - pad)
+                                                    .clamp(0, work.height() as i32);
+                                                let cx1 = (m0.x as i32 + m0.width as i32 + pad)
+                                                    .clamp(cx0, work.width() as i32);
+                                                let cy1 = (m0.y as i32 + m0.height as i32 + pad)
+                                                    .clamp(cy0, work.height() as i32);
+                                                (
+                                                    image::imageops::crop_imm(
+                                                        &work,
+                                                        cx0 as u32,
+                                                        cy0 as u32,
+                                                        (cx1 - cx0).max(1) as u32,
+                                                        (cy1 - cy0).max(1) as u32,
+                                                    )
+                                                    .to_image(),
+                                                    crate::escalation::confusable_question(
+                                                        &query, &m0.text,
+                                                    ),
+                                                )
+                                            };
+                                            match crate::escalation::escalate_question(
+                                                &cfg_now, &crop, &question,
+                                            ) {
+                                                Ok((answer, _conf, answered_model)) => {
+                                                    if !answer.is_empty()
+                                                        && crate::ocr::fold_for_fuzzy(&answer)
+                                                            == crate::ocr::fold_for_fuzzy(&query)
+                                                    {
+                                                        let list: Vec<Value> = matches
+                                                            .iter()
+                                                            .map(|m| {
+                                                                json!({
+                                                                    "text": answer.as_str(),
+                                                                    "x": r1(ox as f64 + crop_ox as f64 + m.x),
+                                                                    "y": r1(oy as f64 + crop_oy as f64 + m.y),
+                                                                    "width": r1(m.width),
+                                                                    "height": r1(m.height),
+                                                                    "center_x": r1(m.center_x() + ox as f64 + crop_ox as f64),
+                                                                    "center_y": r1(m.center_y() + oy as f64 + crop_oy as f64),
+                                                                    "source": "vision",
+                                                                })
+                                                            })
+                                                            .collect();
+                                                        return text(json!({
+                                                            "query": query,
+                                                            "target": target.describe(),
+                                                            "origin_x": ox, "origin_y": oy,
+                                                            "matches": list,
+                                                            "source": "vision",
+                                                            "escalated": true,
+                                                            "gate_signal": sig.as_str(),
+                                                            "model": answered_model,
+                                                        })
+                                                        .to_string());
+                                                    }
+                                                    // The vision read disagrees with the
+                                                    // local one: drop the local matches and
+                                                    // fall through to the grounding below.
+                                                    matches.clear();
+                                                }
+                                                Err(e) => {
+                                                    vision_error = Some(e);
+                                                }
+                                            }
+                                        }
+                                    }
                                     // Image decision box grounding (D6): the fallback
                                     // for structureless surfaces when local OCR/UIA and
                                     // the vision slot found nothing actionable.
                                     if matches.is_empty()
                                         && cfg_now.escalation_enabled
                                         && !cfg_now
-                                            .escalation_decision_image_model
+                                            .escalation_image_decision_model
                                             .trim()
                                             .is_empty()
                                     {
@@ -3755,7 +4544,7 @@ impl CuServer {
                                                         &json!(format!(
                                                             "query={query:?} model={} confidence={:?} box={}x{}+{}+{}",
                                                             cfg_now
-                                                                .escalation_decision_image_model,
+                                                                .escalation_image_decision_model,
                                                             b.confidence,
                                                             b.left,
                                                             b.top,
@@ -3793,7 +4582,7 @@ impl CuServer {
                                                     "matches": list,
                                                     "source": "judgment-box",
                                                     "escalated": true,
-                                                    "judgment_model": cfg_now.escalation_decision_image_model,
+                                                    "judgment_model": cfg_now.escalation_image_decision_model,
                                                     "confidence": b.confidence,
                                                 })
                                                 .to_string());
@@ -3824,6 +4613,11 @@ impl CuServer {
                                         "origin_x": ox, "origin_y": oy,
                                         "matches": list,
                                         "source": "local",
+                                        "gate_signal": if gate_fires {
+                                            gate_signal.map(|s| s.as_str())
+                                        } else {
+                                            None
+                                        },
                                         "escalation_error": vision_error,
                                         "judgment_error": judgment_error,
                                     })
@@ -3960,7 +4754,7 @@ impl CuServer {
                                 }
                             }
                             if evidence.is_none() && source != "uia" {
-                                if let Ok((img, ox, oy)) = capture::grab_fullres(&target) {
+                                if let Ok((img, ox, oy, None)) = capture::grab_fullres(&target) {
                                     let work = match &region {
                                         Some(Value::Object(rmap)) => crate::waits::crop_real_region(&img, ox, oy, rmap),
                                         _ => Some((img, 0, 0)),
@@ -4039,7 +4833,7 @@ impl CuServer {
                     std::time::Duration::from_millis(poll_ms),
                     cancel,
                     || {
-                        let Ok((img, ox, oy)) = capture::grab_fullres(&target) else { return None };
+                        let Ok((img, ox, oy, _degraded)) = capture::grab_fullres(&target) else { return None };
                         let work = match &region {
                             Some(Value::Object(rmap)) => match crate::waits::crop_real_region(&img, ox, oy, rmap) {
                                 Some((w, _, _)) => w,
@@ -4230,8 +5024,25 @@ fn eff_allows(cfg: &Config, eff_allow: Option<&[String]>, p: &str) -> bool {
 /// when the operator enabled that routing and the slot answers,
 /// else deterministic trimming. Returns the trimmed text and
 /// the source that produced it.
+/// Whether a vision-trimmed replacement may stand: plain-text
+/// originals accept any non-empty output; JSON originals
+/// require parseable JSON output so structured results keep
+/// their contract (a truncated model echo must fall back to
+/// the deterministic trimmer). Pure.
+fn vision_trim_acceptable(original: &str, out: &str) -> bool {
+    if out.trim().is_empty() {
+        return false;
+    }
+    let orig_is_json = serde_json::from_str::<serde_json::Value>(original).is_ok();
+    if orig_is_json {
+        serde_json::from_str::<serde_json::Value>(out).is_ok()
+    } else {
+        true
+    }
+}
+
 fn trim_one(cfg: &Config, original: &str, threshold: usize) -> (String, &'static str) {
-    if cfg.escalation_trim_via_vision
+    if cfg.escalation_assist_trimming
         && cfg.escalation_enabled
         && !cfg.escalation_vision_model.trim().is_empty()
     {
@@ -4243,15 +5054,14 @@ fn trim_one(cfg: &Config, original: &str, threshold: usize) -> (String, &'static
         let prompt = format!(
             "Compress the following tool output so it is much shorter while preserving every identifier, number, error message, and actionable element. Output only the compressed text.\n\n{input}"
         );
-        let record = crate::escalation::get_capability_cached(&cfg.escalation_vision_model);
-        if let Ok((out, _, _)) = crate::escalation::chat_once(
+        if let Ok(out) = crate::escalation::chat_chain(
             cfg,
-            &cfg.escalation_vision_model,
+            crate::escalation::SlotKind::Vision,
             &prompt,
             None,
-            record.as_ref(),
         ) {
-            if !out.trim().is_empty() {
+            let out = out.content;
+            if vision_trim_acceptable(original, &out) {
                 return (out, "vision");
             }
         }
@@ -4360,6 +5170,7 @@ impl CuServer {
                 // this session's focus (control) lock; the next
                 // session never waits for the idle expiry.
                 self.shared.control_release(session);
+                self.shared.clear_task_grants(session);
                 uia::clear_cache();
                 let was_cancelled = {
                     let mut op = self.shared.op.lock().unwrap();
@@ -5056,5 +5867,88 @@ mod fg_tests {
         assert!(open_path_refusal(OpenKind::ExecClass, Profile::Full).is_none());
         assert!(open_path_refusal(OpenKind::ExecClass, Profile::Observe).is_some());
         assert!(open_path_refusal(OpenKind::ExecClass, Profile::Guided).is_some());
+    }
+}
+
+/// Recursive size of a file or directory tree: (bytes, files).
+fn path_size(path: &std::path::Path) -> (u64, u64) {
+    let md = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return (0, 0),
+    };
+    if md.is_file() {
+        return (md.len(), 1);
+    }
+    if !md.is_dir() {
+        return (0, 0);
+    }
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for entry in rd.flatten() {
+            let (b, f) = path_size(&entry.path());
+            bytes += b;
+            files += f;
+        }
+    }
+    (bytes, files)
+}
+
+/// Byte footprint of every winmuse-owned data area. The config
+/// file is reported but never counted as deletable data.
+fn data_footprint(audit_path: &std::path::PathBuf) -> Value {
+    let data = crate::config::data_dir();
+    let frames = crate::audit::frames_dir(audit_path);
+    let (audit_bytes, _) = path_size(audit_path);
+    let (frame_bytes, frame_files) = path_size(&frames);
+    let (cap_bytes, cap_files) = path_size(&crate::captures::cache_dir());
+    let (recall_bytes, _) = path_size(&crate::recall::index_path());
+    let (capab_bytes, _) = path_size(&data.join("capabilities.json"));
+    let (usage_bytes, _) = path_size(&data.join("model-usage.json"));
+    let (diag_bytes, diag_files) = path_size(&data.join("diagnostics"));
+    let (quar_bytes, quar_files) = path_size(&data.join("quarantine"));
+    let (config_bytes, _) = path_size(&crate::config::config_path());
+    let total = audit_bytes
+        + frame_bytes
+        + cap_bytes
+        + recall_bytes
+        + capab_bytes
+        + usage_bytes
+        + diag_bytes
+        + quar_bytes;
+    json!({
+        "audit_log_bytes": audit_bytes,
+        "audit_frames_bytes": frame_bytes,
+        "audit_frames_files": frame_files,
+        "captures_bytes": cap_bytes,
+        "captures_files": cap_files,
+        "recall_index_bytes": recall_bytes,
+        "capabilities_bytes": capab_bytes,
+        "model_usage_bytes": usage_bytes,
+        "diagnostics_bytes": diag_bytes,
+        "diagnostics_files": diag_files,
+        "quarantine_bytes": quar_bytes,
+        "quarantine_files": quar_files,
+        "config_bytes": config_bytes,
+        "total_bytes": total,
+    })
+}
+
+#[cfg(test)]
+mod trim_guard_tests {
+    use super::vision_trim_acceptable;
+
+    #[test]
+    fn vision_trim_json_contract() {
+        let orig = "{\"stdout\":\"line-1\\nline-600\"}";
+        // Truncated echo of JSON input: rejected (deterministic fallback applies).
+        assert!(!vision_trim_acceptable(orig, "{\"stdout\":\"line-1"));
+        // Valid JSON replacement: accepted.
+        assert!(vision_trim_acceptable(orig, "{\"stdout\":\"summary\"}"));
+        // Plain-text originals accept plain summaries.
+        assert!(vision_trim_acceptable("plain log line\nanother", "compressed summary"));
+        // Empty output never stands.
+        assert!(!vision_trim_acceptable("plain", "  "));
+        assert!(!vision_trim_acceptable(orig, ""));
     }
 }

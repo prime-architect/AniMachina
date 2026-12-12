@@ -6,11 +6,19 @@
 //! EnumDisplayMonitors / GetMonitorInfoW / GetDpiForMonitor.
 //! Order is deterministic: primary first, then by top, then left.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, DISPLAY_DEVICEW, HDC,
+    HMONITOR, MONITORINFOEXW,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY,
+    HKEY_LOCAL_MACHINE,
+    KEY_READ,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
@@ -22,6 +30,12 @@ pub struct MonitorInfo {
     pub index: usize,
     /// Device name, e.g. `\\.\DISPLAY1`.
     pub device_name: String,
+    /// Stable EDID-derived identity (manufacturer, product,
+    /// serial), unaffected by DISPLAY renumbering across
+    /// reboots and replugs. Falls back to the device-id
+    /// vendor instance, then the device name, when no EDID
+    /// record is reachable.
+    pub identity: String,
     /// Left edge in virtual-desktop pixels (may be negative).
     pub left: i32,
     pub top: i32,
@@ -54,14 +68,223 @@ impl MonitorInfo {
     }
 }
 
-/// Stable fingerprint of a monitor layout (device, geometry,
+/// Parse a stable identity from an EDID block: manufacturer
+/// letters, product code, and the serial-number descriptor
+/// (0xFF), else the numeric serial field, else the name
+/// descriptor (0xFC). Pure.
+pub fn parse_edid_identity(edid: &[u8]) -> Option<String> {
+    if edid.len() < 72 || edid[0] != 0 || edid[1] != 0xFF {
+        return None;
+    }
+    let bits = u16::from_be_bytes([edid[8], edid[9]]);
+    let (c1, c2, c3) = (
+        ((bits >> 10) & 0x1F) as u8,
+        ((bits >> 5) & 0x1F) as u8,
+        (bits & 0x1F) as u8,
+    );
+    if !(1..=26).contains(&c1) || !(1..=26).contains(&c2) || !(1..=26).contains(&c3) {
+        return None;
+    }
+    let mfr: String = [c1, c2, c3]
+        .iter()
+        .map(|v| char::from(b'A' + v - 1))
+        .collect();
+    let product = u16::from_le_bytes([edid[10], edid[11]]);
+    let serial_num = u32::from_le_bytes([edid[12], edid[13], edid[14], edid[15]]);
+    let desc_text = |b: &[u8]| -> String {
+        String::from_utf8_lossy(b)
+            .trim_end_matches(|c| c == ' ' || c == '\0' || c == '\n')
+            .trim()
+            .to_string()
+    };
+    let mut serial_text: Option<String> = None;
+    let mut name_text: Option<String> = None;
+    for i in 0..4 {
+        let off = 54 + i * 18;
+        if off + 18 > edid.len() {
+            break;
+        }
+        let blk = &edid[off..off + 18];
+        if blk[0] != 0 || blk[1] != 0 || blk[2] != 0 {
+            continue;
+        }
+        match blk[3] {
+            0xFF => {
+                let t = desc_text(&blk[5..18]);
+                if !t.is_empty() {
+                    serial_text = Some(t);
+                }
+            }
+            0xFC => {
+                let t = desc_text(&blk[5..18]);
+                if !t.is_empty() && name_text.is_none() {
+                    name_text = Some(t);
+                }
+            }
+            _ => {}
+        }
+    }
+    let suffix = serial_text
+        .or_else(|| {
+            if serial_num != 0 {
+                Some(serial_num.to_string())
+            } else {
+                None
+            }
+        })
+        .or(name_text);
+    Some(match suffix {
+        Some(s) => format!("{mfr}{product:04X}-{s}"),
+        None => format!("{mfr}{product:04X}"),
+    })
+}
+
+/// Split a DISPLAY_DEVICE DeviceID
+/// (`MONITOR\<hw>\{guid}\<tail>`) into hardware id and tail.
+/// Pure.
+fn parse_device_id(device_id: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = device_id.split('\\').collect();
+    if parts.len() >= 4 {
+        Some((parts[1].to_string(), parts[3].to_string()))
+    } else {
+        None
+    }
+}
+
+fn wide_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+/// Read the EDID blob for one display instance from the
+/// Enum\DISPLAY registry tree. Best-effort: None on any
+/// failure (caller falls back to the device-id identity).
+fn edid_for_device(hw_id: &str, tail: &str) -> Option<Vec<u8>> {
+    let wide = |s: &str| -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    };
+    let base = format!(r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{hw_id}");
+    let base_w = wide(&base);
+    let mut hkey = HKEY::default();
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(base_w.as_ptr()),
+            None,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if rc.0 != 0 {
+        return None;
+    }
+    let mut found: Option<Vec<u8>> = None;
+    for idx in 0..16u32 {
+        let mut name_buf = [0u16; 256];
+        let mut name_len = name_buf.len() as u32;
+        let rc = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                idx,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if rc.0 != 0 {
+            break;
+        }
+        let sub = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        if !(sub == tail || sub.ends_with(&format!("&{tail}")) || sub.ends_with(tail)) {
+            continue;
+        }
+        let sub_path = format!("{base}\\{sub}\\Device Parameters");
+        let sub_w = wide(&sub_path);
+        let mut sub_key = HKEY::default();
+        let rc_open = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(sub_w.as_ptr()),
+                None,
+                KEY_READ,
+                &mut sub_key,
+            )
+        };
+        if rc_open.0 == 0 {
+            let val_w = wide("EDID");
+            let mut buf = [0u8; 512];
+            let mut len = buf.len() as u32;
+            let rc2 = unsafe {
+                RegQueryValueExW(
+                    sub_key,
+                    PCWSTR(val_w.as_ptr()),
+                    None,
+                    None,
+                    Some(buf.as_mut_ptr()),
+                    Some(&mut len),
+                )
+            };
+            let _ = unsafe { RegCloseKey(sub_key) };
+            if rc2.0 == 0 && len > 0 {
+                found = Some(buf[..len as usize].to_vec());
+                break;
+            }
+        }
+    }
+    let _ = unsafe { RegCloseKey(hkey) };
+    found
+}
+
+/// Device name -> stable identity for every enumerated
+/// display adapter output (EDID where reachable, else the
+/// device-id vendor instance).
+fn device_identities() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut i = 0u32;
+    loop {
+        let mut dd = DISPLAY_DEVICEW::default();
+        dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+        let ok = unsafe {
+            EnumDisplayDevicesW(
+                PCWSTR::null(),
+                i,
+                &mut dd,
+                0,
+            )
+            .as_bool()
+        };
+        if !ok {
+            break;
+        }
+        i += 1;
+        let name = wide_to_string(&dd.DeviceName);
+        let did = wide_to_string(&dd.DeviceID);
+        if name.is_empty() || did.is_empty() {
+            continue;
+        }
+        let identity = parse_device_id(&did)
+            .and_then(|(hw, tail)| {
+                edid_for_device(&hw, &tail)
+                    .and_then(|edid| parse_edid_identity(&edid))
+                    .or_else(|| Some(format!("{hw}\\{tail}")))
+            })
+            .unwrap_or_else(|| name.clone());
+        map.insert(name, identity);
+    }
+    map
+}
+
+/// Stable fingerprint of a monitor layout (identity, geometry,
 /// primary flag, in enumeration order).
 pub fn layout_signature(mons: &[MonitorInfo]) -> String {
     mons.iter()
         .map(|m| {
             format!(
                 "{}:{}:{}:{}:{}:{}",
-                m.device_name, m.left, m.top, m.width, m.height, m.primary as u8
+                m.identity, m.left, m.top, m.width, m.height, m.primary as u8
             )
         })
         .collect::<Vec<_>>()
@@ -76,6 +299,7 @@ pub fn layout_json(mons: &[MonitorInfo]) -> serde_json::Value {
                 serde_json::json!({
                     "index": m.index,
                     "device": m.device_name,
+                    "identity": m.identity,
                     "left": m.left,
                     "top": m.top,
                     "width": m.width,
@@ -114,6 +338,7 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
             LPARAM(&mut handles as *mut _ as isize),
         );
     }
+    let identities = device_identities();
     let mut out: Vec<MonitorInfo> = Vec::new();
     for h in handles {
         let mut info = MONITORINFOEXW::default();
@@ -132,9 +357,15 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
             dpi_y = 96;
         }
         let name_end = info.szDevice.iter().position(|c| *c == 0).unwrap_or(info.szDevice.len());
+        let device_name = String::from_utf16_lossy(&info.szDevice[..name_end]);
+        let identity = identities
+            .get(&device_name)
+            .cloned()
+            .unwrap_or_else(|| device_name.clone());
         out.push(MonitorInfo {
             index: 0,
-            device_name: String::from_utf16_lossy(&info.szDevice[..name_end]),
+            device_name,
+            identity,
             left: rc.left,
             top: rc.top,
             width: rc.right - rc.left,
@@ -160,6 +391,16 @@ pub fn primary_monitor() -> Option<MonitorInfo> {
     list_monitors().into_iter().find(|m| m.primary)
 }
 
+/// Resolve a monitor by stable EDID identity (preferred)
+/// or by device name. Case-insensitive exact match.
+pub fn find_by_identity(mons: &[MonitorInfo], id: &str) -> Option<MonitorInfo> {
+    let needle = id.trim();
+    mons.iter()
+        .find(|m| m.identity.eq_ignore_ascii_case(needle))
+        .or_else(|| mons.iter().find(|m| m.device_name.eq_ignore_ascii_case(needle)))
+        .cloned()
+}
+
 /// The bounding rectangle of the whole virtual desktop:
 /// (left, top, width, height) in virtual-desktop pixels.
 pub fn virtual_desktop_rect(monitors: &[MonitorInfo]) -> (i32, i32, i32, i32) {
@@ -180,6 +421,7 @@ mod tests {
         MonitorInfo {
             index: 0,
             device_name: device.to_string(),
+            identity: device.to_string(),
             left,
             top,
             width: w,
@@ -188,6 +430,55 @@ mod tests {
             dpi_x: 96,
             dpi_y: 96,
         }
+    }
+
+    #[test]
+    fn edid_identity_parses_serial_descriptor() {
+        let mut edid = vec![0u8; 128];
+        edid[1] = 0xFF;
+        // "DEL" manufacturer bits.
+        edid[8] = 0x10;
+        edid[9] = 0xAC;
+        // Product code LE 0xA140.
+        edid[10] = 0x40;
+        edid[11] = 0xA1;
+        // Serial descriptor at block 0 (offset 54).
+        edid[54 + 3] = 0xFF;
+        let serial = b"ABC1235";
+        edid[54 + 5..54 + 5 + serial.len()].copy_from_slice(serial);
+        assert_eq!(
+            parse_edid_identity(&edid).as_deref(),
+            Some("DELA140-ABC1235")
+        );
+        // Numeric serial fallback when no descriptor.
+        let mut edid2 = edid.clone();
+        edid2[54 + 3] = 0xFD;
+        edid2[12] = 0x78;
+        edid2[13] = 0x56;
+        assert_eq!(
+            parse_edid_identity(&edid2).as_deref(),
+            Some("DELA140-22136")
+        );
+        // Bad header rejected.
+        assert!(parse_edid_identity(&[0u8; 128]).is_none());
+    }
+
+    #[test]
+    fn find_by_identity_prefers_stable_id() {
+        let mut a = mon("DISPLAY1", 0, 0, 1920, 1080, true);
+        a.identity = "DELA140-SER1".to_string();
+        let b = mon("DISPLAY2", 1920, 0, 1920, 1080, false);
+        let mons = vec![a, b];
+        assert_eq!(
+            find_by_identity(&mons, "dela140-ser1").map(|m| m.device_name),
+            Some("DISPLAY1".to_string())
+        );
+        assert_eq!(
+            find_by_identity(&mons, "DISPLAY2")
+                .map(|m| m.index),
+            Some(0)
+        );
+        assert!(find_by_identity(&mons, "NOPE").is_none());
     }
 
     #[test]

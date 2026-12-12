@@ -52,8 +52,8 @@ impl SlotKind {
     pub fn model_of<'a>(&self, cfg: &'a Config) -> &'a str {
         match self {
             SlotKind::Vision => &cfg.escalation_vision_model,
-            SlotKind::DecisionText => &cfg.escalation_decision_text_model,
-            SlotKind::DecisionImage => &cfg.escalation_decision_image_model,
+            SlotKind::DecisionText => &cfg.escalation_decision_model,
+            SlotKind::DecisionImage => &cfg.escalation_image_decision_model,
             SlotKind::Embedding => &cfg.escalation_embedding_model,
         }
     }
@@ -78,7 +78,182 @@ pub fn should_escalate(
     let has = |t: &str| cfg.escalation_triggers.iter().any(|x| x == t);
     (miss && has("find_miss"))
         || (nothing_readable && has("low_confidence"))
-        || (trigger == "manual" && has("manual"))
+        || (trigger == "manual" && (has("manual") || has("manual_only")))
+}
+
+/// Vision quality-gate signals (Addendum 3 section 14): what
+/// decided a vision-slot invocation. No model judges another
+/// model's invocation; the gate is deterministic server code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateSignal {
+    FindMiss,
+    NothingReadable,
+    Confusable,
+    Disagreement,
+}
+
+impl GateSignal {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GateSignal::FindMiss => "find_miss",
+            GateSignal::NothingReadable => "nothing_readable",
+            GateSignal::Confusable => "confusable",
+            GateSignal::Disagreement => "disagreement",
+        }
+    }
+    /// The trigger switch that enables this signal.
+    pub fn trigger(&self) -> &'static str {
+        match self {
+            GateSignal::FindMiss => "find_miss",
+            GateSignal::NothingReadable | GateSignal::Confusable => "low_confidence",
+            GateSignal::Disagreement => "disagreement",
+        }
+    }
+}
+
+/// Whether the gate may fire this signal: escalation on, a
+/// vision chain configured, and (unless the client explicitly
+/// asked) the signal's trigger enabled. A manual-only config
+/// fires only on explicit requests. Pure.
+pub fn gate_allows(cfg: &Config, explicit: bool, signal: GateSignal) -> bool {
+    if !cfg.escalation_enabled || slot_chain(cfg, SlotKind::Vision).is_empty() {
+        return false;
+    }
+    if explicit {
+        return true;
+    }
+    cfg.escalation_triggers
+        .iter()
+        .any(|t| t == signal.trigger())
+}
+
+/// The specific adjudication question for a confusable-only
+/// match (section 14): names the differing characters when
+/// they align, else asks for the exact text. Pure.
+pub fn confusable_question(query: &str, matched: &str) -> String {
+    let q: Vec<char> = query.chars().collect();
+    let m: Vec<char> = matched.chars().collect();
+    if q.len() == m.len() {
+        for (a, b) in q.iter().zip(m.iter()) {
+            let al: String = a.to_lowercase().collect();
+            let bl: String = b.to_lowercase().collect();
+            if al != bl {
+                return format!(
+                    "In the text \"{matched}\", is the character '{a}' or '{b}'? Answer with the full exact word shown in the image."
+                );
+            }
+        }
+    }
+    format!(
+        "Read the exact text shown in this image that matches \"{query}\". Answer with the exact string, character for character."
+    )
+}
+
+/// Ask the vision slot one specific question about an image
+/// (quality-gate adjudication). Returns (answer, confidence,
+/// answering model). Errors never contain the API key.
+pub fn escalate_question(
+    cfg: &Config,
+    img: &image::RgbaImage,
+    question: &str,
+) -> Result<(String, f64, Option<String>), String> {
+    if !cfg.escalation_enabled {
+        return Err("escalation is disabled".to_string());
+    }
+    let prompt = format!(
+        "Look at this image.\nQuestion: {question}\nRespond with JSON only: {{\"answer\": string, \"confidence\": number}} where answer is the exact text shown or the yes/no answer requested, and confidence is 0..1."
+    );
+    let outcome = chat_chain(cfg, SlotKind::Vision, &prompt, Some(img))?;
+    let (answer, confidence) = parse_answer_json(&outcome.content)?;
+    Ok((answer, confidence, Some(outcome.answered_model)))
+}
+
+/// Extract {answer, confidence} from a vision answer payload.
+fn parse_answer_json(content: &str) -> Result<(String, f64), String> {
+    let stripped = strip_think_blocks(content);
+    let content = &stripped;
+    let finish = content
+        .find('{')
+        .ok_or("vision answer has no JSON object")?;
+    let end = content
+        .rfind('}')
+        .ok_or("vision answer JSON is unterminated")?;
+    let v: serde_json::Value = serde_json::from_str(&content[finish..=end])
+        .map_err(|e| format!("vision answer JSON: {e}"))?;
+    let answer = v
+        .get("answer")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let confidence = v.get("confidence").and_then(|c| c.as_f64()).unwrap_or(0.0);
+    Ok((answer, confidence))
+}
+
+/// Plain-language failure reason for verification displays
+/// (section 22): maps provider error text to one short reason
+/// the block can show. Pure.
+/// Remove <think>...</think> and <thinking>...</thinking>
+/// blocks reasoning models emit inside content, so answer
+/// parsers see only the final answer. Unclosed blocks are
+/// left alone. Pure.
+fn strip_think_blocks(content: &str) -> String {
+    let mut out = content.to_string();
+    for open in ["<think>", "<thinking>"] {
+        let close = open.replace('<', "</");
+        while let Some(i) = out.find(open) {
+            match out[i..].find(&close) {
+                Some(j) => {
+                    out.replace_range(i..i + j + close.len(), " ");
+                }
+                None => break,
+            }
+        }
+    }
+    out
+}
+
+/// Answer text for battery judging: the JSON answer field
+/// when the model complied, else the raw (think-stripped,
+/// quote-trimmed) content. VL models often answer in prose
+/// despite a JSON-only instruction; the battery tests image
+/// comprehension, not JSON compliance. Pure.
+fn battery_answer_text(content: &str) -> String {
+    let stripped = strip_think_blocks(content);
+    if let Ok((answer, _)) = parse_answer_json(&stripped) {
+        return answer;
+    }
+    stripped
+        .trim()
+        .trim_matches(|c| c == '"' || c == '`')
+        .trim()
+        .to_string()
+}
+
+pub fn plain_error_reason(err: &str) -> String {
+    let low = err.to_lowercase();
+    if low.contains("no api key") {
+        "no API key entered".to_string()
+    } else if low.contains("not configured") {
+        "model is not configured".to_string()
+    } else if low.contains("401")
+        || low.contains("403")
+        || low.contains("unauthorized")
+        || low.contains("api key")
+        || low.contains("rejected")
+        || low.contains("failed to authenticate")
+    {
+        "provider rejected the API key".to_string()
+    } else if low.contains("timed out") || low.contains("timeout") {
+        "model did not answer in time".to_string()
+    } else if low.contains("could not be established")
+        || low.contains("connect")
+        || low.contains("unreachable")
+    {
+        "provider unreachable".to_string()
+    } else {
+        "provider returned an error".to_string()
+    }
 }
 
 pub fn provider_base(cfg: &Config) -> String {
@@ -88,6 +263,215 @@ pub fn provider_base(cfg: &Config) -> String {
     } else {
         b.to_string()
     }
+}
+
+/// The slot's custom endpoint, trimmed; empty when unset.
+pub fn slot_custom_endpoint(cfg: &Config, kind: SlotKind) -> String {
+    let s = match kind {
+        SlotKind::Vision => &cfg.escalation_vision_endpoint,
+        SlotKind::DecisionText => &cfg.escalation_decision_endpoint,
+        SlotKind::DecisionImage => &cfg.escalation_image_decision_endpoint,
+        SlotKind::Embedding => &cfg.escalation_embedding_endpoint,
+    };
+    s.trim().trim_end_matches('/').to_string()
+}
+
+/// Whether the slot opts into its custom endpoint and key.
+/// Off: the slot ignores its custom boxes entirely and uses
+/// the shared primary endpoint and key. On: the slot reads
+/// only its custom endpoint and key.
+pub fn slot_custom_enabled(cfg: &Config, kind: SlotKind) -> bool {
+    match kind {
+        SlotKind::Vision => cfg.escalation_vision_custom,
+        SlotKind::DecisionText => cfg.escalation_decision_custom,
+        SlotKind::DecisionImage => cfg.escalation_image_decision_custom,
+        SlotKind::Embedding => cfg.escalation_embedding_custom,
+    }
+}
+
+/// The base URL a slot actually calls: its custom endpoint
+/// when the custom opt-in is on (even when the box is empty,
+/// so a misconfiguration fails loudly instead of silently
+/// falling back), else the shared provider base.
+pub fn slot_endpoint(cfg: &Config, kind: SlotKind) -> String {
+    if slot_custom_enabled(cfg, kind) {
+        slot_custom_endpoint(cfg, kind)
+    } else {
+        provider_base(cfg)
+    }
+}
+
+/// Credential Manager target for a slot's own API key.
+pub fn slot_cred_target(kind: SlotKind) -> &'static str {
+    match kind {
+        SlotKind::Vision => "winmuse-escalation-api-vision",
+        SlotKind::DecisionText => "winmuse-escalation-api-decision",
+        SlotKind::DecisionImage => "winmuse-escalation-api-decision-image",
+        SlotKind::Embedding => "winmuse-escalation-api-embedding",
+    }
+}
+
+/// The API key for a slot call: a slot with the custom opt-in
+/// on uses only its own key; otherwise the shared key.
+pub fn slot_key(cfg: &Config, kind: SlotKind) -> Option<String> {
+    if slot_custom_enabled(cfg, kind) {
+        cred_get_named(slot_cred_target(kind))
+    } else {
+        cred_get()
+    }
+}
+
+/// Whether a slot-specific key is stored (settings display).
+pub fn slot_key_set(kind: SlotKind) -> bool {
+    cred_get_named(slot_cred_target(kind)).is_some()
+}
+
+/// One resolved entry in a slot's model chain (section 21): a
+/// model, the base URL it calls, and the key it calls with.
+#[derive(Clone, Debug)]
+pub struct SlotEntry {
+    pub cred_index: usize,
+    pub model: String,
+    pub base: String,
+    pub key: Option<String>,
+}
+
+/// One chain attempt, audit-logged by the chain runners.
+#[derive(Clone, Debug)]
+pub struct ChainAttempt {
+    pub model: String,
+    pub outcome: String,
+}
+
+pub fn entry_cred_target(kind: SlotKind, cred_index: usize) -> String {
+    if cred_index == 0 {
+        slot_cred_target(kind).to_string()
+    } else {
+        format!("{}-f{}", slot_cred_target(kind), cred_index)
+    }
+}
+
+pub fn entry_key_set(kind: SlotKind, cred_index: usize) -> bool {
+    cred_get_named(&entry_cred_target(kind, cred_index)).is_some()
+}
+
+/// Resolve one entry with an explicit custom toggle (fallback
+/// parity with slots): enabled reads only its custom endpoint
+/// and own key (an empty endpoint fails loudly, like a custom
+/// slot); disabled ignores its endpoint box and inherits the
+/// slot's effective endpoint and key.
+pub fn make_entry_custom(
+    cfg: &Config,
+    kind: SlotKind,
+    cred_index: usize,
+    model: &str,
+    endpoint_custom: &str,
+    custom_enabled: bool,
+) -> SlotEntry {
+    if custom_enabled {
+        SlotEntry {
+            cred_index,
+            model: model.trim().to_string(),
+            base: endpoint_custom.trim().trim_end_matches('/').to_string(),
+            key: cred_get_named(&entry_cred_target(kind, cred_index)),
+        }
+    } else {
+        SlotEntry {
+            cred_index,
+            model: model.trim().to_string(),
+            base: slot_endpoint(cfg, kind),
+            key: slot_key(cfg, kind),
+        }
+    }
+}
+
+/// Resolve one entry from a bare endpoint string: a non-empty
+/// endpoint is custom (with its own key), empty inherits the
+/// slot's effective endpoint and key. Legacy implicit form of
+/// make_entry_custom.
+pub fn make_entry(
+    cfg: &Config,
+    kind: SlotKind,
+    cred_index: usize,
+    model: &str,
+    endpoint_custom: &str,
+) -> SlotEntry {
+    let enabled = !endpoint_custom.trim().is_empty();
+    make_entry_custom(cfg, kind, cred_index, model, endpoint_custom, enabled)
+}
+
+fn slot_fallbacks_of<'a>(
+    cfg: &'a Config,
+    kind: SlotKind,
+) -> &'a [crate::config::EscalationFallback] {
+    match kind {
+        SlotKind::Vision => &cfg.escalation_vision_fallbacks,
+        SlotKind::DecisionText => &cfg.escalation_decision_fallbacks,
+        SlotKind::DecisionImage => &cfg.escalation_image_decision_fallbacks,
+        SlotKind::Embedding => &cfg.escalation_embedding_fallbacks,
+    }
+}
+
+/// The slot's ordered model chain: primary first, then its
+/// fallbacks. Empty model ids are skipped; cred_index keeps
+/// each entry's stable credential position.
+pub fn slot_chain(cfg: &Config, kind: SlotKind) -> Vec<SlotEntry> {
+    let mut out = Vec::new();
+    let primary = kind.model_of(cfg);
+    if !primary.trim().is_empty() {
+        let custom = if slot_custom_enabled(cfg, kind) {
+            slot_custom_endpoint(cfg, kind)
+        } else {
+            String::new()
+        };
+        out.push(make_entry(cfg, kind, 0, primary, &custom));
+    }
+    for (i, f) in slot_fallbacks_of(cfg, kind).iter().enumerate() {
+        if f.model.trim().is_empty() {
+            continue;
+        }
+        out.push(make_entry_custom(
+            cfg,
+            kind,
+            i + 1,
+            &f.model,
+            &f.endpoint,
+            f.custom,
+        ));
+    }
+    out
+}
+
+fn audit_attempts(cfg: &Config, kind: SlotKind, attempts: &[ChainAttempt]) {
+    if !cfg.audit_enabled {
+        return;
+    }
+    for a in attempts {
+        crate::audit::log_full(
+            &crate::config::audit_path(),
+            "escalation_chain",
+            cfg.profile.as_str(),
+            kind.as_str(),
+            &serde_json::json!(format!(
+                "model={:?} outcome={}",
+                a.model, a.outcome
+            )),
+            None,
+            a.outcome != "ok",
+        );
+    }
+}
+
+fn attempt_err(e: &str) -> String {
+    e.chars().take(200).collect()
+}
+
+fn chain_exhausted(kind: SlotKind, attempts: &[ChainAttempt]) -> String {
+    let detail: Vec<String> = attempts
+        .iter()
+        .map(|a| format!("{}: {}", a.model, a.outcome))
+        .collect();
+    format!("{} chain exhausted ({})", kind.as_str(), detail.join("; "))
 }
 
 /// The provider host for status reporting (never credentials).
@@ -111,11 +495,11 @@ pub fn endpoint_host(cfg: &Config) -> String {
 
 const CRED_TARGET: &str = "winmuse-escalation-api";
 
-pub fn cred_get() -> Option<String> {
+pub fn cred_get_named(target_name: &str) -> Option<String> {
     use windows::Win32::Security::Credentials::{
         CredReadW, CredFree, CREDENTIALW, CRED_TYPE_GENERIC,
     };
-    let target: Vec<u16> = CRED_TARGET.encode_utf16().chain(std::iter::once(0)).collect();
+    let target: Vec<u16> = target_name.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
         if CredReadW(windows::core::PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None, &mut cred).is_err() {
@@ -133,11 +517,19 @@ pub fn cred_get() -> Option<String> {
     }
 }
 
+pub fn cred_get() -> Option<String> {
+    cred_get_named(CRED_TARGET)
+}
+
 pub fn cred_set(key: &str) -> Result<(), String> {
+    cred_set_named(CRED_TARGET, key)
+}
+
+pub fn cred_set_named(target_name: &str, key: &str) -> Result<(), String> {
     use windows::Win32::Security::Credentials::{
         CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
     };
-    let mut target: Vec<u16> = CRED_TARGET.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut target: Vec<u16> = target_name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut blob: Vec<u16> = key.encode_utf16().collect();
     let mut cred = CREDENTIALW::default();
     cred.Type = CRED_TYPE_GENERIC;
@@ -152,8 +544,12 @@ pub fn cred_set(key: &str) -> Result<(), String> {
 }
 
 pub fn cred_delete() {
+    cred_delete_named(CRED_TARGET)
+}
+
+pub fn cred_delete_named(target_name: &str) {
     use windows::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
-    let target: Vec<u16> = CRED_TARGET.encode_utf16().chain(std::iter::once(0)).collect();
+    let target: Vec<u16> = target_name.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let _ = CredDeleteW(windows::core::PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None);
     }
@@ -169,7 +565,12 @@ fn ensure_winrt() {
     });
 }
 
-fn http_request(method: &str, url: &str, body: Option<String>) -> Result<String, String> {
+fn http_request(
+    method: &str,
+    url: &str,
+    body: Option<String>,
+    auth_key: Option<String>,
+) -> Result<String, String> {
     use windows::core::HSTRING;
     use windows::Foundation::Uri;
     use windows::Storage::Streams::UnicodeEncoding;
@@ -194,7 +595,7 @@ fn http_request(method: &str, url: &str, body: Option<String>) -> Result<String,
     request
         .SetRequestUri(&uri)
         .map_err(|e| format!("provider uri set: {e}"))?;
-    if let Some(key) = cred_get() {
+    if let Some(key) = &auth_key {
         if !key.trim().is_empty() {
             request
                 .Headers()
@@ -240,12 +641,20 @@ fn http_request(method: &str, url: &str, body: Option<String>) -> Result<String,
     Ok(text)
 }
 
+fn http_get_k(url: &str, key: Option<String>) -> Result<String, String> {
+    http_request("GET", url, None, key)
+}
+
+fn http_post_k(url: &str, body: String, key: Option<String>) -> Result<String, String> {
+    http_request("POST", url, Some(body), key)
+}
+
 fn http_get(url: &str) -> Result<String, String> {
-    http_request("GET", url, None)
+    http_get_k(url, cred_get())
 }
 
 fn http_post(url: &str, body: String) -> Result<String, String> {
-    http_request("POST", url, Some(body))
+    http_post_k(url, body, cred_get())
 }
 
 pub fn png_b64(img: &image::RgbaImage) -> String {
@@ -258,11 +667,14 @@ pub fn png_b64(img: &image::RgbaImage) -> String {
     base64::engine::general_purpose::STANDARD.encode(png)
 }
 
-/// A tiny synthetic image for slot test calls (no screen content).
+/// A synthetic image for slot test calls (no screen
+/// content). At 512px it clears the Jev per-side minimum
+/// of 256px (Multimodal Decisions guide, Limits) and the
+/// Microsoft-Decision-1.1 minimum of 280px.
 pub fn synthetic_test_image() -> image::RgbaImage {
-    let mut img = image::RgbaImage::from_pixel(16, 16, image::Rgba([237, 201, 81, 255]));
-    for y in 6..10 {
-        for x in 6..10 {
+    let mut img = image::RgbaImage::from_pixel(512, 512, image::Rgba([237, 201, 81, 255]));
+    for y in 248..264 {
+        for x in 248..264 {
             img.put_pixel(x, y, image::Rgba([40, 40, 40, 255]));
         }
     }
@@ -282,9 +694,49 @@ pub struct VisionAnswer {
     pub answered_model: Option<String>,
 }
 
+/// Token usage from one provider response body, zero-filled
+/// where the provider reports none.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TokenUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+}
+
+fn usage_from_value(outer: &serde_json::Value) -> TokenUsage {
+    let u = outer.get("usage");
+    let get = |keys: &[&str]| -> u64 {
+        keys.iter()
+            .find_map(|k| u.and_then(|x| x.get(*k)).and_then(|v| v.as_u64()))
+            .unwrap_or(0)
+    };
+    let cache_read = u
+        .and_then(|x| x.get("prompt_tokens_details"))
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            u.and_then(|x| x.get("cache_read_input_tokens"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| Some(get(&["cache_read"])))
+        })
+        .unwrap_or(0);
+    TokenUsage {
+        input: get(&["prompt_tokens", "input_tokens"]),
+        output: get(&["completion_tokens", "output_tokens"]),
+        cache_read,
+    }
+}
+
 /// Extract the chat completion text plus the answering model
 /// from a provider response body.
 fn extract_content(body: &str) -> Result<(String, Option<String>), String> {
+    let (content, answered, _) = extract_content_usage(body)?;
+    Ok((content, answered))
+}
+
+fn extract_content_usage(
+    body: &str,
+ ) -> Result<(String, Option<String>, TokenUsage), String> {
     let outer: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("vision response not JSON: {e}"))?;
     let content = outer
@@ -296,12 +748,14 @@ fn extract_content(body: &str) -> Result<(String, Option<String>), String> {
         .ok_or_else(|| format!("vision response has no content: {}", body.chars().take(200).collect::<String>()))?
         .to_string();
     let answered = outer.get("model").and_then(|m| m.as_str()).map(|s| s.to_string());
-    Ok((content, answered))
+    let usage = usage_from_value(&outer);
+    Ok((content, answered, usage))
 }
 
 /// Parse a vision-slot response body into a structured answer.
 pub fn parse_answer(body: &str) -> Result<VisionAnswer, String> {
     let (content, answered) = extract_content(body)?;
+    let content = strip_think_blocks(&content);
     let finish = content.find('{').ok_or("vision answer has no JSON object")?;
     let end = content.rfind('}').ok_or("vision answer JSON is unterminated")?;
     let v: serde_json::Value = serde_json::from_str(&content[finish..=end])
@@ -333,13 +787,14 @@ pub fn parse_answer(body: &str) -> Result<VisionAnswer, String> {
 /// adaptations list) and the output cap uses the supported
 /// parameter name. Without a record, the legacy temperature and
 /// max_tokens pair is sent unchanged.
-pub fn chat_once(
-    cfg: &Config,
+fn chat_entry(
+    entry: &SlotEntry,
     model: &str,
     prompt: &str,
     image: Option<&image::RgbaImage>,
     record: Option<&CapabilityRecord>,
-) -> Result<(String, Option<String>, Vec<String>), String> {
+    max_tokens: u32,
+) -> Result<(String, Option<String>, Vec<String>, TokenUsage), String> {
     let mut content = vec![serde_json::json!({"type": "text", "text": prompt})];
     if let Some(img) = image {
         content.push(serde_json::json!({
@@ -356,13 +811,13 @@ pub fn chat_once(
     match record {
         None => {
             obj.insert("temperature".to_string(), serde_json::json!(0));
-            obj.insert("max_tokens".to_string(), serde_json::json!(300));
+            obj.insert("max_tokens".to_string(), serde_json::json!(max_tokens));
         }
         Some(rec) => {
             let sup = &rec.supported_parameters;
             if sup.is_empty() {
                 obj.insert("temperature".to_string(), serde_json::json!(0));
-                obj.insert("max_tokens".to_string(), serde_json::json!(300));
+                obj.insert("max_tokens".to_string(), serde_json::json!(max_tokens));
             } else {
                 if sup.iter().any(|p| p == "temperature") {
                     obj.insert("temperature".to_string(), serde_json::json!(0));
@@ -370,19 +825,90 @@ pub fn chat_once(
                     adaptations.push("dropped temperature (unsupported by model record)".to_string());
                 }
                 if sup.iter().any(|p| p == "max_completion_tokens") {
-                    obj.insert("max_completion_tokens".to_string(), serde_json::json!(300));
+                    obj.insert("max_completion_tokens".to_string(), serde_json::json!(max_tokens));
                 } else if sup.iter().any(|p| p == "max_tokens") {
-                    obj.insert("max_tokens".to_string(), serde_json::json!(300));
+                    obj.insert("max_tokens".to_string(), serde_json::json!(max_tokens));
                 } else {
                     adaptations.push("dropped output cap (no supported token parameter)".to_string());
                 }
             }
         }
     }
-    let url = format!("{}/chat/completions", provider_base(cfg));
-    let text = http_post(&url, body.to_string())?;
-    let (content_str, answered) = extract_content(&text)?;
-    Ok((content_str, answered, adaptations))
+    let url = format!("{}/chat/completions", entry.base);
+    let text = http_post_k(&url, body.to_string(), entry.key.clone())?;
+    let (content_str, answered, usage) = extract_content_usage(&text)?;
+    Ok((content_str, answered, adaptations, usage))
+}
+
+pub struct ChatOutcome {
+    pub content: String,
+    pub answered_model: String,
+    pub adaptations: Vec<String>,
+    pub attempts: Vec<ChainAttempt>,
+}
+
+/// One chat completion through the slot's fallback chain: entries
+/// are tried in order until one answers; every attempt is
+/// audit-logged. The answered model is named, from the entry
+/// that answered or the provider's own model name.
+pub fn chat_chain(
+    cfg: &Config,
+    kind: SlotKind,
+    prompt: &str,
+    image: Option<&image::RgbaImage>,
+) -> Result<ChatOutcome, String> {
+    let chain = slot_chain(cfg, kind);
+    if chain.is_empty() {
+        return Err(format!("{} model is not configured", kind.as_str()));
+    }
+    let mut attempts: Vec<ChainAttempt> = Vec::new();
+    for entry in &chain {
+        let record = get_capability_cached_base(&entry.base, &entry.model);
+        if image.is_some() {
+            if let Some(rec) = &record {
+                if !rec.input_modalities.iter().any(|m| m == "image") {
+                    attempts.push(ChainAttempt {
+                        model: entry.model.clone(),
+                        outcome: attempt_err(&format!(
+                            "model {} capability record says no image input",
+                            entry.model
+                        )),
+                    });
+                    continue;
+                }
+            }
+        }
+        let attempt_t0 = Instant::now();
+        match chat_entry(entry, &entry.model, prompt, image, record.as_ref(), 300) {
+            Ok((content, answered, adaptations, usage)) => {
+                record_usage(
+                    kind,
+                    entry.cred_index,
+                    &usage,
+                    attempt_t0.elapsed().as_millis() as u64,
+                    &crate::audit::now_iso8601(),
+                    false,
+                );
+                attempts.push(ChainAttempt {
+                    model: entry.model.clone(),
+                    outcome: "ok".to_string(),
+                });
+                audit_attempts(cfg, kind, &attempts);
+                return Ok(ChatOutcome {
+                    content,
+                    answered_model: answered.unwrap_or_else(|| entry.model.clone()),
+                    adaptations,
+                    attempts,
+                });
+            }
+            Err(e) => attempts.push(ChainAttempt {
+                model: entry.model.clone(),
+                outcome: attempt_err(&e),
+            }),
+        }
+    }
+    audit_attempts(cfg, kind, &attempts);
+    Err(chain_exhausted(kind, &attempts))
 }
 
 /// Escalate a find-text miss to the vision slot (hard read). The
@@ -398,26 +924,16 @@ pub fn escalate_adapted(
     if !cfg.escalation_enabled {
         return Err("escalation is disabled".to_string());
     }
-    let model = cfg.escalation_vision_model.trim();
-    if model.is_empty() {
-        return Err("vision model is not configured".to_string());
-    }
-    let record = get_capability_cached(model);
-    if let Some(rec) = &record {
-        if !rec.input_modalities.iter().any(|m| m == "image") {
-            return Err(format!(
-                "vision model {model} does not accept image input per its capability record (fetched {}); refusing to send the image",
-                rec.fetched_at
-            ));
-        }
-    }
     let prompt = format!(
         "Look at this screenshot and find the text \"{query}\". \
 Respond with JSON only: {{\"found\": bool, \"text\": string, \"x\": number, \"y\": number, \"confidence\": number}} \
 where text is the exact text you see for the match, x and y are the centre of the match in 0..1000 relative coordinates of THIS image, and confidence is 0..1. \
 If not present, respond with {{\"found\": false, \"text\": \"\", \"x\": 0, \"y\": 0, \"confidence\": 0}}."
     );
-    let (content, answered, adaptations) = chat_once(cfg, model, &prompt, Some(img), record.as_ref())?;
+    let outcome = chat_chain(cfg, SlotKind::Vision, &prompt, Some(img))?;
+    let content = outcome.content;
+    let answered = Some(outcome.answered_model.clone());
+    let adaptations = outcome.adaptations;
     let finish = content.find('{').ok_or("vision answer has no JSON object")?;
     let end = content.rfind('}').ok_or("vision answer JSON is unterminated")?;
     let v: serde_json::Value =
@@ -460,6 +976,7 @@ pub struct ModelRecord {
     pub supported_parameters: Vec<String>,
     pub pricing_prompt: Option<String>,
     pub pricing_completion: Option<String>,
+    pub pricing_cache_read: Option<String>,
     pub api_paths: Vec<String>,
 }
 
@@ -493,6 +1010,9 @@ fn parse_models_response(body: &str) -> Result<Vec<ModelRecord>, String> {
             supported_parameters: str_list(m.get("supported_parameters")),
             pricing_prompt: opt_str(m.get("pricing").and_then(|p| p.get("prompt"))),
             pricing_completion: opt_str(m.get("pricing").and_then(|p| p.get("completion"))),
+            pricing_cache_read: opt_str(
+                m.get("pricing").and_then(|p| p.get("input_cache_read")),
+            ),
             api_paths: str_list(m.get("endpoints")),
         });
     }
@@ -526,12 +1046,54 @@ pub fn slot_accepts_model(kind: SlotKind, rec: &ModelRecord) -> bool {
     slot_accepts_record(kind, &rec.input_modalities, &rec.output_modalities)
 }
 
+/// Vision picker rule: only VL-named models. A VL marker is
+/// a standalone `vl` token in the model id or name (split on
+/// non-alphanumerics), so `nemotron-3.5-super-vl:free` and
+/// `Qwen2.5 VL 32B` qualify but `llava` and `gpt-4o` do not.
+fn has_vl_marker(rec: &ModelRecord) -> bool {
+    let hay = format!("{} {}", rec.id, rec.name).to_lowercase();
+    hay.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| t == "vl")
+}
+
+/// Whether a catalog record is priced at zero on both prompt
+/// and completion (the picker's free-only filter, section 17).
+/// Pure.
+pub fn model_is_free(rec: &ModelRecord) -> bool {
+    fn zero(s: &Option<String>) -> bool {
+        match s {
+            None => false,
+            Some(v) => v.trim().parse::<f64>().map(|n| n == 0.0).unwrap_or(false),
+        }
+    }
+    zero(&rec.pricing_prompt) && zero(&rec.pricing_completion)
+}
+
 /// Fetch the live catalog for one slot category. The provider
 /// filters server-side where supported; results are filtered
 /// again locally so an unfiltered provider response still yields
 /// a category-correct picker list. Sorted by model id.
 pub fn fetch_models(cfg: &Config, kind: SlotKind) -> Result<Vec<ModelRecord>, String> {
-    let base = provider_base(cfg);
+    fetch_models_at(
+        &slot_endpoint(cfg, kind),
+        slot_key(cfg, kind),
+        kind,
+    )
+}
+
+/// Fetch the catalog for one fallback entry, at its own endpoint.
+pub fn fetch_models_entry(
+    entry: &SlotEntry,
+    kind: SlotKind,
+) -> Result<Vec<ModelRecord>, String> {
+    fetch_models_at(&entry.base, entry.key.clone(), kind)
+}
+
+fn fetch_models_at(
+    base: &str,
+    key: Option<String>,
+    kind: SlotKind,
+) -> Result<Vec<ModelRecord>, String> {
     let url = match kind {
         SlotKind::Vision => format!("{base}/models?output_modalities=text&input_modalities=image"),
         SlotKind::DecisionText => format!("{base}/models?output_modalities=decisions"),
@@ -540,10 +1102,13 @@ pub fn fetch_models(cfg: &Config, kind: SlotKind) -> Result<Vec<ModelRecord>, St
         }
         SlotKind::Embedding => format!("{base}/embeddings/models"),
     };
-    let body = http_get(&url)?;
+    let body = http_get_k(&url, key)?;
     let mut list: Vec<ModelRecord> = parse_models_response(&body)?
         .into_iter()
-        .filter(|r| slot_accepts_model(kind, r))
+        .filter(|r| {
+            slot_accepts_model(kind, r)
+                && (kind != SlotKind::Vision || has_vl_marker(r))
+        })
         .collect();
     list.sort_by(|a, b| a.id.cmp(&b.id));
     if list.is_empty() {
@@ -560,11 +1125,15 @@ pub struct ProviderRecord {
     pub name: String,
     pub quantization: Option<String>,
     pub uptime_last_30m: Option<f64>,
+    pub uptime_last_5m: Option<f64>,
+    pub uptime_last_1d: Option<f64>,
     pub latency_p50_ms: Option<f64>,
     pub context_length: Option<u64>,
     pub max_completion_tokens: Option<u64>,
     pub pricing_prompt: Option<String>,
     pub pricing_completion: Option<String>,
+    #[serde(default)]
+    pub pricing_cache_read: Option<String>,
     pub status: Option<String>,
 }
 
@@ -583,8 +1152,13 @@ pub struct CapabilityRecord {
     pub supported_parameters: Vec<String>,
     pub pricing_prompt: Option<String>,
     pub pricing_completion: Option<String>,
+    #[serde(default)]
+    pub pricing_cache_read: Option<String>,
     pub api_paths: Vec<String>,
     pub providers: Vec<ProviderRecord>,
+    /// Base URL the record was fetched from (empty for records
+    /// cached before per-slot endpoints existed).
+    pub source_base: String,
 }
 
 fn parse_capability_response(body: &str, fetched_at: String) -> Result<CapabilityRecord, String> {
@@ -601,10 +1175,14 @@ fn parse_capability_response(body: &str, fetched_at: String) -> Result<Capabilit
         .unwrap_or_default();
     let mut providers: Vec<ProviderRecord> = Vec::new();
     let mut min_max_tokens: Option<u64> = None;
+    let mut min_context: Option<u64> = None;
     for ep in &providers_raw {
         let max_tokens = ep.get("max_completion_tokens").and_then(|n| n.as_u64());
         if let Some(mt) = max_tokens {
             min_max_tokens = Some(min_max_tokens.map_or(mt, |cur: u64| cur.min(mt)));
+        }
+        if let Some(ctx) = ep.get("context_length").and_then(|n| n.as_u64()) {
+            min_context = Some(min_context.map_or(ctx, |cur: u64| cur.min(ctx)));
         }
         let latency_p50 = match ep.get("latency_last_30m") {
             Some(serde_json::Value::Number(n)) => n.as_f64(),
@@ -620,12 +1198,23 @@ fn parse_capability_response(body: &str, fetched_at: String) -> Result<Capabilit
                 .to_string(),
             quantization: opt_str(ep.get("quantization")),
             uptime_last_30m: ep.get("uptime_last_30m").and_then(|n| n.as_f64()),
+            uptime_last_5m: ep.get("uptime_last_5m").and_then(|n| n.as_f64()),
+            uptime_last_1d: ep.get("uptime_last_1d").and_then(|n| n.as_f64()),
             latency_p50_ms: latency_p50,
             context_length: ep.get("context_length").and_then(|n| n.as_u64()),
             max_completion_tokens: max_tokens,
             pricing_prompt: opt_str(ep.get("pricing").and_then(|p| p.get("prompt"))),
             pricing_completion: opt_str(ep.get("pricing").and_then(|p| p.get("completion"))),
-            status: opt_str(ep.get("status")),
+            pricing_cache_read: opt_str(
+                ep.get("pricing")
+                    .and_then(|p| p.get("input_cache_read")),
+            ),
+            status: ep.get("status").and_then(|v| {
+                v.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    .or_else(|| v.as_f64().map(|n| n.to_string()))
+            }),
         });
     }
     // Endpoint-level supported parameters, when the model-level
@@ -654,23 +1243,112 @@ fn parse_capability_response(body: &str, fetched_at: String) -> Result<Capabilit
         fetched_at,
         input_modalities: str_list(arch.and_then(|a| a.get("input_modalities"))),
         output_modalities: str_list(arch.and_then(|a| a.get("output_modalities"))),
-        context_length: data.get("context_length").and_then(|n| n.as_u64()),
+        context_length: data
+            .get("context_length")
+            .and_then(|n| n.as_u64())
+            .or(min_context),
         max_completion_tokens: min_max_tokens
             .or_else(|| data.get("max_completion_tokens").and_then(|n| n.as_u64())),
         supported_parameters: supported,
         pricing_prompt: opt_str(data.get("pricing").and_then(|p| p.get("prompt"))),
         pricing_completion: opt_str(data.get("pricing").and_then(|p| p.get("completion"))),
+        pricing_cache_read: opt_str(
+            data.get("pricing")
+                .and_then(|p| p.get("input_cache_read")),
+        ),
         api_paths: str_list(data.get("endpoints")),
         providers,
+        source_base: String::new(),
     })
 }
 
 /// Fetch a model's capability record from the provider.
 /// Errors carry the provider's own message (D7).
-pub fn fetch_capability(cfg: &Config, model_id: &str) -> Result<CapabilityRecord, String> {
-    let url = format!("{}/models/{model_id}/endpoints", provider_base(cfg));
-    let body = http_get(&url)?;
-    parse_capability_response(&body, crate::audit::now_iso8601())
+fn fetch_endpoints_record(
+    base: &str,
+    key: &Option<String>,
+    model_id: &str,
+) -> Result<CapabilityRecord, String> {
+    let url = format!("{base}/models/{model_id}/endpoints");
+    let body = http_get_k(&url, key.clone())?;
+    let mut rec = parse_capability_response(&body, crate::audit::now_iso8601())?;
+    rec.source_base = base.to_string();
+    Ok(rec)
+}
+
+/// Capability fetch with alias fallback: some catalog ids
+/// (tilde aliases such as ~perplexity/...-latest) return no
+/// provider endpoints from /models/{id}/endpoints. When that
+/// happens, resolve the single-model lookup (/model/{id}),
+/// which follows aliases: take pricing and context from it,
+/// and provider endpoints from the canonical slug's
+/// endpoints route when one is named. The record keeps the
+/// requested model id so cache lookups by that id still hit.
+fn fetch_capability_at(
+    base: &str,
+    key: Option<String>,
+    model_id: &str,
+) -> Result<CapabilityRecord, String> {
+    let mut rec = fetch_endpoints_record(base, &key, model_id)?;
+    if !rec.providers.is_empty() {
+        return Ok(rec);
+    }
+    let single_url = format!("{base}/model/{model_id}");
+    let Ok(body) = http_get_k(&single_url, key.clone()) else {
+        return Ok(rec);
+    };
+    let Ok(raw) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return Ok(rec);
+    };
+    let data = raw.get("data").cloned().unwrap_or(serde_json::Value::Null);
+    if let Some(slug) = data
+        .get("alias_target")
+        .and_then(|a| a.get("slug"))
+        .and_then(|v| v.as_str())
+    {
+        if slug != model_id {
+            if let Ok(canon) = fetch_endpoints_record(base, &key, slug) {
+                if !canon.providers.is_empty() {
+                    rec.providers = canon.providers;
+                    if rec.context_length.is_none() {
+                        rec.context_length = canon.context_length;
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(single) = parse_capability_response(&body, rec.fetched_at.clone()) {
+        if rec.pricing_prompt.is_none() {
+            rec.pricing_prompt = single.pricing_prompt;
+        }
+        if rec.pricing_completion.is_none() {
+            rec.pricing_completion = single.pricing_completion;
+        }
+        if rec.pricing_cache_read.is_none() {
+            rec.pricing_cache_read = single.pricing_cache_read;
+        }
+        if rec.context_length.is_none() {
+            rec.context_length = single.context_length;
+        }
+        if rec.max_completion_tokens.is_none() {
+            rec.max_completion_tokens = single.max_completion_tokens;
+        }
+        if rec.supported_parameters.is_empty() {
+            rec.supported_parameters = single.supported_parameters;
+        }
+        if rec.api_paths.is_empty() {
+            rec.api_paths = single.api_paths;
+        }
+    }
+    Ok(rec)
+}
+
+pub fn fetch_capability(
+    cfg: &Config,
+    kind: SlotKind,
+    model_id: &str,
+) -> Result<CapabilityRecord, String> {
+    fetch_capability_at(&slot_endpoint(cfg, kind), slot_key(cfg, kind), model_id)
 }
 
 fn capabilities_path() -> std::path::PathBuf {
@@ -679,26 +1357,58 @@ fn capabilities_path() -> std::path::PathBuf {
 
 static CAP_CACHE: Mutex<Option<HashMap<String, CapabilityRecord>>> = Mutex::new(None);
 
+/// Drop every cached capability record from memory
+/// (delete-my-data; the caller deletes the cache file).
+pub fn clear_capability_cache() {
+    if let Ok(mut slot) = CAP_CACHE.lock() {
+        *slot = Some(HashMap::new());
+    }
+}
+
 fn cap_cache_load() -> HashMap<String, CapabilityRecord> {
     let mut map = HashMap::new();
     if let Ok(text) = std::fs::read_to_string(capabilities_path()) {
-        if let Ok(records) = serde_json::from_str::<Vec<CapabilityRecord>>(&text) {
-            for r in records {
-                map.insert(r.id.clone(), r);
+        // Records cached before per-slot endpoints lack
+        // source_base; default it to empty on the way in.
+        if let Ok(mut values) = serde_json::from_str::<Vec<serde_json::Value>>(&text) {
+            for v in &mut values {
+                if let Some(o) = v.as_object_mut() {
+                    o.entry("source_base").or_insert_with(|| serde_json::json!(""));
+                }
+            }
+            if let Ok(records) =
+                serde_json::from_value::<Vec<CapabilityRecord>>(serde_json::Value::Array(values))
+            {
+                for r in records {
+                    map.insert(format!("{}|{}", r.source_base, r.id), r);
+                }
             }
         }
     }
     map
 }
 
-/// The cached capability record for a model, if one was fetched
-/// this install. No network access.
-pub fn get_capability_cached(model_id: &str) -> Option<CapabilityRecord> {
+/// The cached capability record for a model on a slot's
+/// effective endpoint, if one was fetched this install. No
+/// network access. Records cached before per-slot endpoints
+/// (empty source base) still match as a fallback.
+pub fn get_capability_cached_base(base: &str, model_id: &str) -> Option<CapabilityRecord> {
     let mut slot = CAP_CACHE.lock().unwrap();
     if slot.is_none() {
         *slot = Some(cap_cache_load());
     }
-    slot.as_ref().unwrap().get(model_id).cloned()
+    let map = slot.as_ref().unwrap();
+    map.get(&format!("{base}|{model_id}"))
+        .cloned()
+        .or_else(|| map.get(&format!("|{model_id}")).cloned())
+}
+
+pub fn get_capability_cached_for(
+    cfg: &Config,
+    kind: SlotKind,
+    model_id: &str,
+) -> Option<CapabilityRecord> {
+    get_capability_cached_base(&slot_endpoint(cfg, kind), model_id)
 }
 
 /// Fetch a capability record and store it in the local cache
@@ -706,15 +1416,36 @@ pub fn get_capability_cached(model_id: &str) -> Option<CapabilityRecord> {
 /// record for the model.
 pub fn fetch_and_cache_capability(
     cfg: &Config,
+    kind: SlotKind,
     model_id: &str,
 ) -> Result<CapabilityRecord, String> {
-    let rec = fetch_capability(cfg, model_id)?;
+    let rec = fetch_capability(cfg, kind, model_id)?;
     let mut slot = CAP_CACHE.lock().unwrap();
     if slot.is_none() {
         *slot = Some(cap_cache_load());
     }
     let map = slot.as_mut().unwrap();
-    map.insert(rec.id.clone(), rec.clone());
+    map.insert(format!("{}|{}", rec.source_base, rec.id), rec.clone());
+    let all: Vec<&CapabilityRecord> = map.values().collect();
+    if let Ok(text) = serde_json::to_string(&all) {
+        let _ = std::fs::write(capabilities_path(), text);
+    }
+    Ok(rec)
+}
+
+/// Fetch a capability record for one fallback entry at its
+/// own base and cache it beside the config.
+pub fn fetch_and_cache_capability_entry(
+    entry: &SlotEntry,
+    model_id: &str,
+) -> Result<CapabilityRecord, String> {
+    let rec = fetch_capability_at(&entry.base, entry.key.clone(), model_id)?;
+    let mut slot = CAP_CACHE.lock().unwrap();
+    if slot.is_none() {
+        *slot = Some(cap_cache_load());
+    }
+    let map = slot.as_mut().unwrap();
+    map.insert(format!("{}|{}", rec.source_base, rec.id), rec.clone());
     let all: Vec<&CapabilityRecord> = map.values().collect();
     if let Ok(text) = serde_json::to_string(&all) {
         let _ = std::fs::write(capabilities_path(), text);
@@ -791,36 +1522,155 @@ pub fn decisions_url(base: &str) -> String {
 /// `questions` follow the provider's decisions schema: state is
 /// text or content parts, questions maps ids to typed questions
 /// (noul, choice, score, box).
+fn decide_entry(
+    entry: &SlotEntry,
+    state: serde_json::Value,
+    questions: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let body = serde_json::json!({
+        "model": entry.model,
+        "state": state,
+        "questions": questions,
+    });
+    let url = decisions_url(&entry.base);
+    let text = http_post_k(&url, body.to_string(), entry.key.clone())?;
+    serde_json::from_str(&text).map_err(|e| format!("decisions response not JSON: {e}"))
+}
+
+pub struct DecideOutcome {
+    pub response: serde_json::Value,
+    pub answered_model: String,
+    pub attempts: Vec<ChainAttempt>,
+}
+
+/// Lowest confidence across a decisions response's answers, or
+/// None when no answer parses. Used for chain advance.
+fn decisions_min_confidence(
+    resp: &serde_json::Value,
+    questions: &serde_json::Value,
+) -> Option<f64> {
+    let mut min: Option<f64> = None;
+    let mut consider = |c: f64| {
+        min = Some(min.map(|m: f64| m.min(c)).unwrap_or(c));
+    };
+    if let Some(obj) = questions.as_object() {
+        for (qid, q) in obj {
+            match q.get("type").and_then(|t| t.as_str()) {
+                Some("noul") => {
+                    if let Some((_, _, c)) = parse_noul(resp, qid) {
+                        consider(c);
+                    }
+                }
+                Some("choice") => {
+                    if let Some((_, _, c)) = parse_choice(resp, qid) {
+                        consider(c);
+                    }
+                }
+                Some("score") => {
+                    if let Some((_, c)) = parse_score(resp, qid) {
+                        consider(c.unwrap_or(1.0));
+                    }
+                }
+                Some("box") => {
+                    if let Ok(b) = parse_box(resp, qid) {
+                        consider(b.confidence.unwrap_or(1.0));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    min
+}
+
+/// Decision call through the slot's fallback chain (section 21):
+/// provider errors advance the chain, and so does an answer
+/// below the 0.6 fallthrough threshold. Every attempt is
+/// audit-logged; the answering model is named.
+pub fn decide_chain(
+    cfg: &Config,
+    kind: SlotKind,
+    state: serde_json::Value,
+    questions: serde_json::Value,
+) -> Result<DecideOutcome, String> {
+    let chain = slot_chain(cfg, kind);
+    if chain.is_empty() {
+        return Err(format!("{} model is not configured", kind.as_str()));
+    }
+    let mut attempts: Vec<ChainAttempt> = Vec::new();
+    let last = chain.len() - 1;
+    for (i, entry) in chain.iter().enumerate() {
+        let attempt_t0 = Instant::now();
+        match decide_entry(entry, state.clone(), questions.clone()) {
+            Ok(resp) => {
+                record_usage(
+                    kind,
+                    entry.cred_index,
+                    &usage_from_value(&resp),
+                    attempt_t0.elapsed().as_millis() as u64,
+                    &crate::audit::now_iso8601(),
+                    false,
+                );
+                let conf = decisions_min_confidence(&resp, &questions);
+                let advance = match conf {
+                    None => i < last,
+                    Some(c) => c < 0.6 && i < last,
+                };
+                if advance {
+                    let why = match conf {
+                        None => "unparsable answer".to_string(),
+                        Some(c) => format!("below threshold ({c:.2})"),
+                    };
+                    attempts.push(ChainAttempt {
+                        model: entry.model.clone(),
+                        outcome: why,
+                    });
+                    continue;
+                }
+                attempts.push(ChainAttempt {
+                    model: entry.model.clone(),
+                    outcome: "ok".to_string(),
+                });
+                audit_attempts(cfg, kind, &attempts);
+                let answered = resp
+                    .get("model")
+                    .and_then(|m| m.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| entry.model.clone());
+                return Ok(DecideOutcome {
+                    response: resp,
+                    answered_model: answered,
+                    attempts,
+                });
+            }
+            Err(e) => attempts.push(ChainAttempt {
+                model: entry.model.clone(),
+                outcome: attempt_err(&e),
+            }),
+        }
+    }
+    audit_attempts(cfg, kind, &attempts);
+    Err(chain_exhausted(kind, &attempts))
+}
+
 pub fn decide(
     cfg: &Config,
     kind: SlotKind,
     state: serde_json::Value,
     questions: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let model = kind.model_of(cfg).trim();
-    if model.is_empty() {
-        return Err(format!("{} model is not configured", kind.as_str()));
-    }
-    let body = serde_json::json!({
-        "model": model,
-        "state": state,
-        "questions": questions,
-    });
-    let url = decisions_url(&provider_base(cfg));
-    let text = http_post(&url, body.to_string())?;
-    serde_json::from_str(&text).map_err(|e| format!("decisions response not JSON: {e}"))
+    Ok(decide_chain(cfg, kind, state, questions)?.response)
 }
 
 /// Embed one text with the embedding slot. Returns the vector;
 /// its length is the model's dimension (D7 reports it).
-pub fn embed(cfg: &Config, text: &str) -> Result<Vec<f64>, String> {
-    let model = cfg.escalation_embedding_model.trim();
-    if model.is_empty() {
-        return Err("embedding model is not configured".to_string());
-    }
-    let body = serde_json::json!({"model": model, "input": text});
-    let url = format!("{}/embeddings", provider_base(cfg));
-    let text = http_post(&url, body.to_string())?;
+fn embed_entry_usage(
+    entry: &SlotEntry,
+    text: &str,
+) -> Result<(Vec<f64>, TokenUsage), String> {
+    let body = serde_json::json!({"model": entry.model, "input": [text]});
+    let url = format!("{}/embeddings", entry.base);
+    let text = http_post_k(&url, body.to_string(), entry.key.clone())?;
     let outer: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("embeddings response not JSON: {e}"))?;
     let arr = outer
@@ -830,7 +1680,55 @@ pub fn embed(cfg: &Config, text: &str) -> Result<Vec<f64>, String> {
         .and_then(|d| d.get("embedding"))
         .and_then(|e| e.as_array())
         .ok_or_else(|| "embeddings response has no data[0].embedding array".to_string())?;
-    Ok(arr.iter().filter_map(|n| n.as_f64()).collect())
+    let usage = usage_from_value(&outer);
+    Ok((arr.iter().filter_map(|n| n.as_f64()).collect(), usage))
+}
+
+fn embed_entry(entry: &SlotEntry, text: &str) -> Result<Vec<f64>, String> {
+    embed_entry_usage(entry, text).map(|(v, _)| v)
+}
+
+/// Embed through the embedding slot's fallback chain.
+pub fn embed_chain(
+    cfg: &Config,
+    text: &str,
+) -> Result<(Vec<f64>, String, Vec<ChainAttempt>), String> {
+    let chain = slot_chain(cfg, SlotKind::Embedding);
+    if chain.is_empty() {
+        return Err("embedding model is not configured".to_string());
+    }
+    let mut attempts: Vec<ChainAttempt> = Vec::new();
+    for entry in &chain {
+        let t0 = Instant::now();
+        match embed_entry_usage(entry, text) {
+            Ok((v, usage)) => {
+                record_usage(
+                    SlotKind::Embedding,
+                    entry.cred_index,
+                    &usage,
+                    t0.elapsed().as_millis() as u64,
+                    &crate::audit::now_iso8601(),
+                    false,
+                );
+                attempts.push(ChainAttempt {
+                    model: entry.model.clone(),
+                    outcome: "ok".to_string(),
+                });
+                audit_attempts(cfg, SlotKind::Embedding, &attempts);
+                return Ok((v, entry.model.clone(), attempts));
+            }
+            Err(e) => attempts.push(ChainAttempt {
+                model: entry.model.clone(),
+                outcome: attempt_err(&e),
+            }),
+        }
+    }
+    audit_attempts(cfg, SlotKind::Embedding, &attempts);
+    Err(chain_exhausted(SlotKind::Embedding, &attempts))
+}
+
+pub fn embed(cfg: &Config, text: &str) -> Result<Vec<f64>, String> {
+    Ok(embed_chain(cfg, text)?.0)
 }
 
 // --- Slot test connections (D7) ---
@@ -847,12 +1745,19 @@ pub struct SlotTestResult {
 
 static LAST_TESTS: Mutex<Option<HashMap<String, SlotTestResult>>> = Mutex::new(None);
 
-fn store_last_test(kind: SlotKind, res: &SlotTestResult) {
+fn store_last_test_named(key: &str, res: &SlotTestResult) {
     let mut slot = LAST_TESTS.lock().unwrap();
     if slot.is_none() {
         *slot = Some(HashMap::new());
     }
-    slot.as_mut().unwrap().insert(kind.as_str().to_string(), res.clone());
+    slot.as_mut().unwrap().insert(key.to_string(), res.clone());
+}
+
+fn store_last_test(kind: SlotKind, cred_index: usize, res: &SlotTestResult) {
+    store_last_test_named(&format!("{}#{}", kind.as_str(), cred_index), res);
+    if cred_index == 0 {
+        store_last_test_named(kind.as_str(), res);
+    }
 }
 
 pub fn last_test(kind: SlotKind) -> Option<SlotTestResult> {
@@ -861,6 +1766,86 @@ pub fn last_test(kind: SlotKind) -> Option<SlotTestResult> {
         .unwrap()
         .as_ref()
         .and_then(|m| m.get(kind.as_str()).cloned())
+}
+
+/// Cumulative per-entry usage for the Settings model status
+/// block: tokens from tests, batteries, and live calls in
+/// this process, persisted beside the config.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct ModelUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub last_test_at: String,
+    pub last_latency_ms: u64,
+    pub last_throughput_tps: f64,
+}
+
+static USAGE_STORE: Mutex<Option<HashMap<String, ModelUsage>>> = Mutex::new(None);
+
+fn usage_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("model-usage.json")
+}
+
+fn usage_load() -> HashMap<String, ModelUsage> {
+    match std::fs::read_to_string(usage_path()) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(_) => HashMap::new(),
+    }
+}
+
+/// Drop every usage counter from memory (delete-my-data;
+/// the caller deletes the usage file).
+pub fn clear_usage_store() {
+    if let Ok(mut slot) = USAGE_STORE.lock() {
+        *slot = Some(HashMap::new());
+    }
+}
+
+pub fn usage_for(kind: SlotKind, cred_index: usize) -> Option<ModelUsage> {
+    let mut slot = USAGE_STORE.lock().unwrap();
+    if slot.is_none() {
+        *slot = Some(usage_load());
+    }
+    slot.as_ref()
+        .unwrap()
+        .get(&format!("{}#{}", kind.as_str(), cred_index))
+        .cloned()
+}
+
+fn record_usage(
+    kind: SlotKind,
+    cred_index: usize,
+    usage: &TokenUsage,
+    latency_ms: u64,
+    at: &str,
+    stamp_test: bool,
+) {
+    let snapshot = {
+        let mut slot = USAGE_STORE.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(usage_load());
+        }
+        let map = slot.as_mut().unwrap();
+        let e = map
+            .entry(format!("{}#{}", kind.as_str(), cred_index))
+            .or_default();
+        e.input_tokens += usage.input;
+        e.output_tokens += usage.output;
+        e.cache_read_tokens += usage.cache_read;
+        e.last_latency_ms = latency_ms;
+        if latency_ms > 0 && usage.output > 0 {
+            e.last_throughput_tps =
+                usage.output as f64 / (latency_ms as f64 / 1000.0);
+        }
+        if stamp_test {
+            e.last_test_at = at.to_string();
+        }
+        map.clone()
+    };
+    if let Ok(text) = serde_json::to_string_pretty(&snapshot) {
+        let _ = std::fs::write(usage_path(), text);
+    }
 }
 
 /// Last test result per slot for health reporting, always labeled
@@ -892,77 +1877,585 @@ pub fn last_tests_json() -> serde_json::Value {
 /// the answering model where the provider names one, vector
 /// dimension for embeddings, and verbatim provider errors.
 pub fn test_slot(cfg: &Config, kind: SlotKind) -> SlotTestResult {
+    let custom = if slot_custom_enabled(cfg, kind) {
+        slot_custom_endpoint(cfg, kind)
+    } else {
+        String::new()
+    };
+    let entry = make_entry(cfg, kind, 0, kind.model_of(cfg), &custom);
+    test_entry(cfg, kind, &entry)
+}
+
+/// Test the shared primary endpoint and key (the provider
+/// control in Settings): one catalog fetch against the shared
+/// provider base with the shared key.
+pub fn test_provider(cfg: &Config) -> SlotTestResult {
     let t0 = Instant::now();
-    let model = kind.model_of(cfg).trim().to_string();
-    let work: Result<(Option<String>, Option<usize>), String> = (|| {
+    let work: Result<(), String> = (|| {
+        let url = format!("{}/models", provider_base(cfg));
+        http_get(&url)?;
+        Ok(())
+    })();
+    let res = match work {
+        Ok(()) => SlotTestResult {
+            at: crate::audit::now_iso8601(),
+            ok: true,
+            latency_ms: t0.elapsed().as_millis() as u64,
+            error: None,
+            answered_model: None,
+            vector_dim: None,
+        },
+        Err(e) => SlotTestResult {
+            at: crate::audit::now_iso8601(),
+            ok: false,
+            latency_ms: t0.elapsed().as_millis() as u64,
+            error: Some(e),
+            answered_model: None,
+            vector_dim: None,
+        },
+    };
+    store_last_test_named("provider", &res);
+    res
+}
+
+/// Test one chain entry (primary or fallback) from settings.
+pub fn test_entry(_cfg: &Config, kind: SlotKind, entry: &SlotEntry) -> SlotTestResult {
+    let t0 = Instant::now();
+    let model = entry.model.clone();
+    let work: Result<(Option<String>, Option<usize>, TokenUsage), String> = (|| {
         if model.is_empty() {
             return Err(format!("{} model is not configured", kind.as_str()));
         }
+        let keyless_local = entry.base.starts_with("http://127.0.0.1")
+            || entry.base.starts_with("http://localhost");
+        if !keyless_local
+            && entry
+                .key
+                .as_deref()
+                .map(|k| k.trim().is_empty())
+                .unwrap_or(true)
+        {
+            return Err(
+                "no API key available for this entry; type a key in the shared, slot, or row key box and test again"
+                    .to_string(),
+            );
+        }
         match kind {
             SlotKind::Vision => {
-                let record = get_capability_cached(&model);
-                let (_content, answered, _) =
-                    chat_once(cfg, &model, "Reply with OK.", Some(&synthetic_test_image()), record.as_ref())?;
-                Ok((answered, None))
+                let record = get_capability_cached_base(&entry.base, &model);
+                let (_content, answered, _, usage) = chat_entry(
+                    entry,
+                    &model,
+                    "Reply with OK.",
+                    Some(&synthetic_test_image()),
+                    record.as_ref(),
+                    300,
+                )?;
+                Ok((answered, None, usage))
             }
             SlotKind::DecisionText => {
-                let resp = decide(
-                    cfg,
-                    kind,
+                let resp = decide_entry(
+                    entry,
                     serde_json::json!("The statement is: 2 + 2 = 4."),
                     serde_json::json!({"ok": {"type": "noul", "instructions": "Is the statement true?"}}),
                 )?;
+                let usage = usage_from_value(&resp);
                 if resp.get("answers").is_none() {
                     return Err(format!("decisions response has no answers: {}", resp.to_string().chars().take(200).collect::<String>()));
                 }
-                Ok((resp.get("model").and_then(|m| m.as_str()).map(|s| s.to_string()), None))
+                Ok((resp.get("model").and_then(|m| m.as_str()).map(|s| s.to_string()), None, usage))
             }
             SlotKind::DecisionImage => {
                 let state = serde_json::json!([
-                    {"type": "text", "text": "A synthetic test image."},
+                    "A synthetic test image.",
                     {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", png_b64(&synthetic_test_image()))}},
                 ]);
-                let resp = decide(
-                    cfg,
-                    kind,
+                let resp = decide_entry(
+                    entry,
                     state,
                     serde_json::json!({"ok": {"type": "noul", "instructions": "Does this image show a plain solid color?"}}),
                 )?;
+                let usage = usage_from_value(&resp);
                 if resp.get("answers").is_none() {
                     return Err(format!("decisions response has no answers: {}", resp.to_string().chars().take(200).collect::<String>()));
                 }
-                Ok((resp.get("model").and_then(|m| m.as_str()).map(|s| s.to_string()), None))
+                Ok((resp.get("model").and_then(|m| m.as_str()).map(|s| s.to_string()), None, usage))
             }
             SlotKind::Embedding => {
-                let v = embed(cfg, "connection test")?;
+                let (v, usage) = embed_entry_usage(entry, "connection test")?;
                 if v.is_empty() {
                     return Err("embedding response was empty".to_string());
                 }
-                Ok((None, Some(v.len())))
+                Ok((None, Some(v.len()), usage))
             }
         }
     })();
     let latency_ms = t0.elapsed().as_millis() as u64;
-    let res = match work {
-        Ok((answered_model, vector_dim)) => SlotTestResult {
-            ok: true,
-            latency_ms,
-            answered_model,
-            vector_dim,
-            error: None,
-            at: crate::audit::now_iso8601(),
-        },
-        Err(e) => SlotTestResult {
-            ok: false,
-            latency_ms,
-            answered_model: None,
-            vector_dim: None,
-            error: Some(e),
-            at: crate::audit::now_iso8601(),
-        },
+    let (res, test_usage) = match work {
+        Ok((answered_model, vector_dim, usage)) => {
+            (
+                SlotTestResult {
+                    ok: true,
+                    latency_ms,
+                    answered_model,
+                    vector_dim,
+                    error: None,
+                    at: crate::audit::now_iso8601(),
+                },
+                usage,
+            )
+        }
+        Err(e) => (
+            SlotTestResult {
+                ok: false,
+                latency_ms,
+                answered_model: None,
+                vector_dim: None,
+                error: Some(e),
+                at: crate::audit::now_iso8601(),
+            },
+            TokenUsage::default(),
+        ),
     };
-    store_last_test(kind, &res);
+    store_last_test(kind, entry.cred_index, &res);
+    record_usage(
+        kind,
+        entry.cred_index,
+        &test_usage,
+        latency_ms,
+        &res.at,
+        true,
+    );
     res
+}
+
+// --- Use-case batteries (section 14) ---
+
+#[derive(Clone, Debug)]
+pub struct BatteryCaseResult {
+    pub name: String,
+    pub pass: bool,
+    pub latency_ms: u64,
+    pub actual: String,
+    pub expected: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BatteryResult {
+    pub all_pass: bool,
+    pub at: String,
+    pub cases: Vec<BatteryCaseResult>,
+}
+
+static LAST_BATTERY: Mutex<Option<HashMap<String, BatteryResult>>> = Mutex::new(None);
+
+fn store_last_battery(kind: SlotKind, cred_index: usize, res: &BatteryResult) {
+    let mut slot = LAST_BATTERY.lock().unwrap();
+    if slot.is_none() {
+        *slot = Some(HashMap::new());
+    }
+    let map = slot.as_mut().unwrap();
+    map.insert(format!("{}#{}", kind.as_str(), cred_index), res.clone());
+    if cred_index == 0 {
+        map.insert(kind.as_str().to_string(), res.clone());
+    }
+}
+
+pub fn last_battery(kind: SlotKind, cred_index: usize) -> Option<BatteryResult> {
+    let slot = LAST_BATTERY.lock().unwrap();
+    let map = slot.as_ref()?;
+    map.get(&format!("{}#{}", kind.as_str(), cred_index))
+        .cloned()
+        .or_else(|| {
+            if cred_index == 0 {
+                map.get(kind.as_str()).cloned()
+            } else {
+                None
+            }
+        })
+}
+
+/// Last battery results for health, keyed by slot entry.
+pub fn last_batteries_json() -> serde_json::Value {
+    let slot = LAST_BATTERY.lock().unwrap();
+    let mut out = serde_json::Map::new();
+    if let Some(map) = slot.as_ref() {
+        for (k, v) in map {
+            let passed = v.cases.iter().filter(|c| c.pass).count();
+            out.insert(
+                k.clone(),
+                serde_json::json!({
+                    "all_pass": v.all_pass,
+                    "at": v.at,
+                    "passed": passed,
+                    "total": v.cases.len(),
+                }),
+            );
+        }
+    }
+    serde_json::Value::Object(out)
+}
+
+fn cosine(a: &[f64], b: &[f64]) -> Option<f64> {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return None;
+    }
+    let mut dot = 0f64;
+    let mut na = 0f64;
+    let mut nb = 0f64;
+    for i in 0..n {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    if na == 0.0 || nb == 0.0 {
+        return None;
+    }
+    Some(dot / (na.sqrt() * nb.sqrt()))
+}
+
+/// The synthetic text-card sentence for the vision battery:
+/// known letters in known positions, confusables included.
+pub const BATTERY_TEXT: &str = "WINMUSE TEST 123 L1I0O";
+
+fn battery_glyph(ch: char) -> [&'static str; 7] {
+    match ch {
+        'W' => ["#...#", "#...#", "#...#", "#.#.#", "#.#.#", "##.##", ".#.#."],
+        'I' => ["#####", "..#..", "..#..", "..#..", "..#..", "..#..", "#####"],
+        'N' => ["#...#", "##..#", "##..#", "#.#.#", "#..##", "#..##", "#...#"],
+        'M' => ["#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#", "#...#"],
+        'U' => ["#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
+        'S' => [".####", "#....", "#....", ".###.", "....#", "....#", "####."],
+        'E' => ["#####", "#....", "#....", "####.", "#....", "#....", "#####"],
+        'T' => ["#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."],
+        'L' => ["#....", "#....", "#....", "#....", "#....", "#....", "#####"],
+        'O' => [".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
+        '0' => [".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###."],
+        '1' => ["..#..", ".##..", "..#..", "..#..", "..#..", "..#..", "#####"],
+        '2' => [".###.", "#...#", "....#", "..##.", ".#...", "#....", "#####"],
+        '3' => ["#####", "....#", "...#.", "..##.", "....#", "....#", "#####"],
+        _ => [".....", ".....", ".....", ".....", ".....", ".....", "....."],
+    }
+}
+
+/// Render BATTERY_TEXT as a high-contrast synthetic card.
+pub fn synthetic_text_card() -> image::RgbaImage {
+    let scale = 6u32;
+    let tracking = 4u32;
+    let pad = 24u32;
+    let text_w =
+        BATTERY_TEXT.chars().count() as u32 * (5 * scale + tracking);
+    let (w, h) = (pad * 2 + text_w, pad * 2 + 7 * scale);
+    let mut img = image::RgbaImage::from_pixel(w, h, image::Rgba([245, 245, 240, 255]));
+    let ink = image::Rgba([20, 20, 20, 255]);
+    let mut cx = pad;
+    for ch in BATTERY_TEXT.chars() {
+        let g = battery_glyph(ch);
+        for (ry, row) in g.iter().enumerate() {
+            for (rx, c) in row.chars().enumerate() {
+                if c != '#' {
+                    continue;
+                }
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        img.put_pixel(
+                            cx + rx as u32 * scale + dx,
+                            pad + ry as u32 * scale + dy,
+                            ink,
+                        );
+                    }
+                }
+            }
+        }
+        cx += 5 * scale + tracking;
+    }
+    img
+}
+
+/// Run one battery chat case with a growing output budget:
+/// start at 1024 tokens, and while the case fails add 150
+/// tokens and try again, up to 4096. Reasoning VL models
+/// often spend the first budget on thinking and truncate
+/// the answer; the retry gives the answer room. Provider
+/// errors (auth, network) are not retried. Usage is
+/// recorded per attempt.
+fn battery_chat_try<F>(
+    entry: &SlotEntry,
+    kind: SlotKind,
+    prompt: &str,
+    img: &image::RgbaImage,
+    record: Option<&CapabilityRecord>,
+    judge: F,
+) -> Result<(bool, String), String>
+where
+    F: Fn(&str) -> Result<(bool, String), String>,
+{
+    let mut cap: u32 = 1024;
+    loop {
+        let t0 = Instant::now();
+        let (content, _, _, usage) =
+            chat_entry(entry, &entry.model, prompt, Some(img), record, cap)?;
+        record_usage(
+            kind,
+            entry.cred_index,
+            &usage,
+            t0.elapsed().as_millis() as u64,
+            &crate::audit::now_iso8601(),
+            false,
+        );
+        match judge(&content) {
+            Ok((true, actual)) => return Ok((true, actual)),
+            Ok((false, actual)) => {
+                if cap >= 4096 {
+                    return Ok((false, actual));
+                }
+            }
+            Err(e) => {
+                if cap >= 4096 {
+                    return Err(e);
+                }
+            }
+        }
+        cap += 150;
+    }
+}
+
+fn battery_case(
+    name: &str,
+    expected: &str,
+    f: impl FnOnce() -> Result<(bool, String), String>,
+) -> BatteryCaseResult {
+    let t0 = Instant::now();
+    let (pass, actual) = match f() {
+        Ok((p, a)) => (p, a),
+        Err(e) => (false, e),
+    };
+    BatteryCaseResult {
+        name: name.to_string(),
+        pass,
+        latency_ms: t0.elapsed().as_millis() as u64,
+        actual: actual.chars().take(160).collect(),
+        expected: expected.to_string(),
+    }
+}
+
+/// Run one entry's use-case battery (section 14): fixed
+/// synthetic cases with known answers and a stated pass bar,
+/// per case. The capability record is the provider's claim;
+/// the connection test proves the wire; the battery proves
+/// the model.
+pub fn run_battery_entry(
+    cfg: &Config,
+    kind: SlotKind,
+    entry: &SlotEntry,
+) -> BatteryResult {
+    let mut cases: Vec<BatteryCaseResult> = Vec::new();
+    match kind {
+        SlotKind::Vision => {
+            cases.push(battery_case(
+                "text-card transcription",
+                BATTERY_TEXT,
+                || {
+                    let img = synthetic_text_card();
+                    let record =
+                        get_capability_cached_base(&entry.base, &entry.model);
+                    let prompt = "Look at this image.\nQuestion: Transcribe the text in this image exactly. Answer with the transcribed text only.\nRespond with JSON only: {\"answer\": string, \"confidence\": number} where answer is the exact text shown, and confidence is 0..1.";
+                    battery_chat_try(entry, kind, prompt, &img, record.as_ref(), |content| {
+                        let answer = battery_answer_text(content);
+                        let hay = crate::ocr::fold_for_fuzzy(&answer);
+                        let needle = crate::ocr::fold_for_fuzzy(BATTERY_TEXT);
+                        let pass = hay == needle || hay.contains(&needle);
+                        Ok((pass, answer))
+                    })
+                },
+            ));
+            cases.push(battery_case(
+                "scene question",
+                "yes (dark square near center)",
+                || {
+                    let img = synthetic_test_image();
+                    let record =
+                        get_capability_cached_base(&entry.base, &entry.model);
+                    let prompt = "Look at this image.\nQuestion: Is there a small dark square near the center of this image? Answer yes or no.\nRespond with JSON only: {\"answer\": string, \"confidence\": number} where answer is yes or no, and confidence is 0..1.";
+                    battery_chat_try(entry, kind, prompt, &img, record.as_ref(), |content| {
+                        let answer = battery_answer_text(content);
+                        Ok((answer.to_lowercase().contains("yes"), answer))
+                    })
+                },
+            ));
+        }
+        SlotKind::DecisionText => {
+            for (label, stmt, want) in [
+                ("clear positive", "The statement is: 2 + 2 = 4.", true),
+                ("clear negative", "The statement is: 2 + 2 = 5.", false),
+            ] {
+                cases.push(battery_case(
+                    label,
+                    if want { "true, confidence >= 0.6" } else { "false, confidence >= 0.6" },
+                    || {
+                        let t0 = Instant::now();
+                        let resp = decide_entry(
+                            entry,
+                            serde_json::json!(stmt),
+                            serde_json::json!({"ok": {"type": "noul", "instructions": "Is the statement true?"}}),
+                        )?;
+                        record_usage(
+                            kind,
+                            entry.cred_index,
+                            &usage_from_value(&resp),
+                            t0.elapsed().as_millis() as u64,
+                            &crate::audit::now_iso8601(),
+                            false,
+                        );
+                        match parse_noul(&resp, "ok") {
+                            Some((ans, _p, conf)) => Ok((
+                                ans == want && conf >= 0.6,
+                                format!("answer={ans} confidence={conf:.2}"),
+                            )),
+                            None => Ok((false, "unparsable answer".to_string())),
+                        }
+                    },
+                ));
+            }
+        }
+        SlotKind::DecisionImage => {
+            cases.push(battery_case(
+                "visual yes/no",
+                "true, confidence >= 0.6",
+                || {
+                    let img = image::RgbaImage::from_pixel(
+                        512,
+                        512,
+                        image::Rgba([237, 201, 81, 255]),
+                    );
+                    let state = serde_json::json!([
+                        "A synthetic test image.",
+                        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", png_b64(&img))}},
+                    ]);
+                    let t0 = Instant::now();
+                    let resp = decide_entry(
+                        entry,
+                        state,
+                        serde_json::json!({"ok": {"type": "noul", "instructions": "Is this image a single solid color?"}}),
+                    )?;
+                    record_usage(
+                        kind,
+                        entry.cred_index,
+                        &usage_from_value(&resp),
+                        t0.elapsed().as_millis() as u64,
+                        &crate::audit::now_iso8601(),
+                        false,
+                    );
+                    match parse_noul(&resp, "ok") {
+                        Some((ans, _p, conf)) => Ok((
+                            ans && conf >= 0.6,
+                            format!("answer={ans} confidence={conf:.2}"),
+                        )),
+                        None => Ok((false, "unparsable answer".to_string())),
+                    }
+                },
+            ));
+            if model_supports_box(&entry.model) {
+            cases.push(battery_case(
+                "box contains center",
+                "box containing (500,500)",
+                || {
+                    let img = synthetic_test_image();
+                    let state = serde_json::json!([
+                        "A synthetic test image.",
+                        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", png_b64(&img))}},
+                    ]);
+                    let t0 = Instant::now();
+                    let resp = decide_entry(
+                        entry,
+                        state,
+                        serde_json::json!({"target": {"type": "box", "instructions": "Where is the small dark square?"}}),
+                    )?;
+                    record_usage(
+                        kind,
+                        entry.cred_index,
+                        &usage_from_value(&resp),
+                        t0.elapsed().as_millis() as u64,
+                        &crate::audit::now_iso8601(),
+                        false,
+                    );
+                    match parse_box(&resp, "target") {
+                        Ok(b) => {
+                            let inside = b.left <= 500.0
+                                && 500.0 <= b.right
+                                && b.top <= 500.0
+                                && 500.0 <= b.bottom;
+                            Ok((
+                                inside,
+                                format!(
+                                    "box {}x{}-{}x{}",
+                                    b.left, b.top, b.right, b.bottom
+                                ),
+                            ))
+                        }
+                        Err(e) => Ok((false, e)),
+                    }
+                },
+            ));
+            }
+        }
+        SlotKind::Embedding => {
+            cases.push(battery_case(
+                "similar pair ranks closer",
+                "sim(similar) > sim(dissimilar)",
+                || {
+                    let t0 = Instant::now();
+                    let (a, ua) = embed_entry_usage(entry, "the cat sits on the mat")?;
+                    let la = t0.elapsed().as_millis() as u64;
+                    let t0 = Instant::now();
+                    let (b, ub) = embed_entry_usage(entry, "a cat is sitting on a mat")?;
+                    let lb = t0.elapsed().as_millis() as u64;
+                    let t0 = Instant::now();
+                    let (c, uc) = embed_entry_usage(
+                        entry,
+                        "quarterly finance report shows revenue growth",
+                    )?;
+                    let lc = t0.elapsed().as_millis() as u64;
+                    for (u, l) in [(&ua, la), (&ub, lb), (&uc, lc)] {
+                        record_usage(
+                            kind,
+                            entry.cred_index,
+                            u,
+                            l,
+                            &crate::audit::now_iso8601(),
+                            false,
+                        );
+                    }
+                    match (cosine(&a, &b), cosine(&a, &c)) {
+                        (Some(sab), Some(sac)) => Ok((
+                            sab > sac,
+                            format!("sim(similar)={sab:.3} sim(dissimilar)={sac:.3}"),
+                        )),
+                        _ => Ok((false, "zero-length embedding".to_string())),
+                    }
+                },
+            ));
+        }
+    }
+    let res = BatteryResult {
+        all_pass: !cases.is_empty() && cases.iter().all(|c| c.pass),
+        at: crate::audit::now_iso8601(),
+        cases,
+    };
+    store_last_battery(kind, entry.cred_index, &res);
+    res
+}
+
+/// Run the primary entry's battery for a slot.
+pub fn run_battery(cfg: &Config, kind: SlotKind) -> BatteryResult {
+    let custom = if slot_custom_enabled(cfg, kind) {
+        slot_custom_endpoint(cfg, kind)
+    } else {
+        String::new()
+    };
+    let entry = make_entry(cfg, kind, 0, kind.model_of(cfg), &custom);
+    run_battery_entry(cfg, kind, &entry)
 }
 
 // --- Decision answer parsing (D6) ---
@@ -1033,6 +2526,30 @@ pub struct JudgmentBox {
     pub model: Option<String>,
 }
 
+/// Box questions are served by TypeSafe Jev endpoints only,
+/// and only Jev 1.14+ answers them (Decisions API reference;
+/// Multimodal Decisions guide). Every other provider rejects
+/// a box question with 400, so the battery only asks one
+/// where the model can answer it. Pure.
+fn model_supports_box(model_id: &str) -> bool {
+    let id = model_id.to_lowercase();
+    let Some(pos) = id.find("jev-") else {
+        return false;
+    };
+    let rest = &id[pos + 4..];
+    if rest.starts_with("latest") {
+        return true;
+    }
+    let mut parts = rest.split('.');
+    let major: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let digits: String = parts
+        .next()
+        .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect())
+        .unwrap_or_default();
+    let minor: u32 = digits.parse().unwrap_or(0);
+    major > 1 || (major == 1 && minor >= 14)
+}
+
 pub fn parse_box(resp: &serde_json::Value, id: &str) -> Result<JudgmentBox, String> {
     let ans = answer_for(resp, id)
         .ok_or_else(|| format!("decisions answer '{id}' missing"))?;
@@ -1047,11 +2564,22 @@ pub fn parse_box(resp: &serde_json::Value, id: &str) -> Result<JudgmentBox, Stri
             .and_then(|n| n.as_f64())
             .ok_or_else(|| format!("box missing {k}"))
     };
+    let (mut left, mut top, mut right, mut bottom) =
+        (num("left")?, num("top")?, num("right")?, num("bottom")?);
+    // Box edges arrive as fractions of the image (Decisions
+    // API reference); normalize to 0..1000 so every caller
+    // scales one way.
+    if right <= 1.0 && bottom <= 1.0 {
+        left *= 1000.0;
+        top *= 1000.0;
+        right *= 1000.0;
+        bottom *= 1000.0;
+    }
     Ok(JudgmentBox {
-        left: num("left")?,
-        top: num("top")?,
-        right: num("right")?,
-        bottom: num("bottom")?,
+        left,
+        top,
+        right,
+        bottom,
         confidence: ans
             .get("confidence")
             .and_then(|c| c.as_f64())
@@ -1073,12 +2601,12 @@ pub fn decide_box(
     question: &str,
 ) -> Result<JudgmentBox, String> {
     let state = serde_json::json!([
-        {"type": "text", "text": "Screenshot."},
+        "Screenshot.",
         {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", png_b64(img))}},
     ]);
     let questions = serde_json::json!({"target": {"type": "box", "instructions": question}});
-    let resp = decide(cfg, SlotKind::DecisionImage, state, questions)?;
-    parse_box(&resp, "target")
+    let out = decide_chain(cfg, SlotKind::DecisionImage, state, questions)?;
+    parse_box(&out.response, "target")
 }
 
 #[cfg(test)]
@@ -1103,6 +2631,7 @@ mod tests {
             supported_parameters: vec![],
             pricing_prompt: None,
             pricing_completion: None,
+            pricing_cache_read: None,
             api_paths: vec![],
         }
     }
@@ -1119,8 +2648,10 @@ mod tests {
             supported_parameters: vec![],
             pricing_prompt: None,
             pricing_completion: None,
+            pricing_cache_read: None,
             api_paths: vec![],
             providers: vec![],
+            source_base: String::new(),
         }
     }
 
@@ -1156,6 +2687,270 @@ mod tests {
         assert!(a.found);
         assert_eq!(a.text, "Save");
         assert_eq!(a.answered_model.as_deref(), Some("vendor/vision-1"));
+    }
+
+    #[test]
+    fn vision_picker_requires_vl_marker() {
+        let mk = |id: &str, name: &str| ModelRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            context_length: None,
+            input_modalities: vec!["text".to_string(), "image".to_string()],
+            output_modalities: vec!["text".to_string()],
+            supported_parameters: Vec::new(),
+            pricing_prompt: None,
+            pricing_completion: None,
+            pricing_cache_read: None,
+            api_paths: Vec::new(),
+        };
+        assert!(has_vl_marker(&mk("nvidia/nemotron-3.5-super-vl:free", "NVIDIA: Nemotron 3.5 Super VL (free)")));
+        assert!(has_vl_marker(&mk("qwen/qwen2.5-vl-32b", "Qwen2.5 VL")));
+        assert!(!has_vl_marker(&mk("openai/gpt-4o", "GPT-4o")));
+        assert!(!has_vl_marker(&mk("vendor/llava-v1.6", "LLaVA")));
+    }
+
+    #[test]
+    fn decision_picker_modalities_are_strict() {
+        let text_only = (vec!["text".to_string()], vec!["decisions".to_string()]);
+        let image_dec = (
+            vec!["text".to_string(), "image".to_string()],
+            vec!["decisions".to_string()],
+        );
+        assert!(slot_accepts_record(SlotKind::DecisionText, &text_only.0, &text_only.1));
+        assert!(!slot_accepts_record(SlotKind::DecisionText, &image_dec.0, &image_dec.1));
+        assert!(slot_accepts_record(SlotKind::DecisionImage, &image_dec.0, &image_dec.1));
+        assert!(!slot_accepts_record(SlotKind::DecisionImage, &text_only.0, &text_only.1));
+    }
+
+    #[test]
+    fn capability_endpoints_response_parses_live_shape() {
+        let body = r#"{"data":{"id":"openai/gpt-4o","name":"OpenAI: GPT-4o","architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"endpoints":[{"provider_name":"OpenAI","context_length":128000,"max_completion_tokens":16384,"pricing":{"prompt":"0.0000025","completion":"0.00001","input_cache_read":"0.00000125"},"supported_parameters":["tools","max_tokens"],"quantization":"unknown","status":0,"uptime_last_1d":100}]}}"#;
+        let rec = parse_capability_response(body, "2026-01-01T00:00:00Z".to_string())
+            .expect("live-shaped endpoints response must parse");
+        assert_eq!(rec.context_length, Some(128000));
+        assert_eq!(rec.max_completion_tokens, Some(16384));
+        assert_eq!(rec.providers.len(), 1);
+        assert_eq!(
+            rec.providers[0].pricing_cache_read.as_deref(),
+            Some("0.00000125")
+        );
+        assert_eq!(rec.providers[0].uptime_last_1d, Some(100.0));
+    }
+
+    #[test]
+    fn models_list_parses_cache_read_price() {
+        let body = r#"{"data":[{"id":"openai/gpt-4o","name":"OpenAI: GPT-4o","context_length":128000,"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"pricing":{"prompt":"0.0000025","completion":"0.00001","input_cache_read":"0.00000125"},"supported_parameters":["tools"],"endpoints":["/api/v1/chat/completions"]}]}"#;
+        let list = parse_models_response(body).expect("live-shaped list response must parse");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].pricing_cache_read.as_deref(), Some("0.00000125"));
+        assert_eq!(list[0].context_length, Some(128000));
+    }
+
+    #[test]
+    fn battery_answer_text_handles_vl_styles() {
+        assert_eq!(
+            battery_answer_text("<think>checking {braces}</think>{\"answer\": \"yes\", \"confidence\": 0.9}"),
+            "yes"
+        );
+        assert_eq!(
+            battery_answer_text("```json\n{\"answer\": \"WINMUSE TEST 123 L1I0O\", \"confidence\": 1}\n```"),
+            "WINMUSE TEST 123 L1I0O"
+        );
+        assert_eq!(
+            battery_answer_text("Yes, there is a small dark square near the center."),
+            "Yes, there is a small dark square near the center."
+        );
+        assert_eq!(battery_answer_text("`yes`"), "yes");
+    }
+
+    #[test]
+    fn box_fraction_edges_normalize_to_1000() {
+        let resp = serde_json::json!({
+            "answers": {
+                "target": {
+                    "box": {"left": 0.4, "top": 0.4, "right": 0.6, "bottom": 0.6}
+                }
+            }
+        });
+        let b = parse_box(&resp, "target").expect("fraction box must parse");
+        assert_eq!((b.left, b.top, b.right, b.bottom), (400.0, 400.0, 600.0, 600.0));
+        let resp1000 = serde_json::json!({
+            "answers": {
+                "target": {
+                    "box": {"left": 400, "top": 400, "right": 600, "bottom": 600}
+                }
+            }
+        });
+        let b2 = parse_box(&resp1000, "target").expect("1000 box must parse");
+        assert_eq!((b2.left, b2.right), (400.0, 600.0));
+    }
+
+    #[test]
+    fn box_support_only_jev_114_plus() {
+        assert!(model_supports_box("typesafe/jev-1.14"));
+        assert!(model_supports_box("~typesafe/jev-latest"));
+        assert!(model_supports_box("typesafe/jev-1.15"));
+        assert!(!model_supports_box("typesafe/jev-1.4"));
+        assert!(!model_supports_box("typesafe/jev-1.13"));
+        assert!(!model_supports_box("perplexity/pplx-decider-v1.3"));
+        assert!(!model_supports_box("microsoft/microsoft-decision-1.1"));
+    }
+
+    #[test]
+    fn synthetic_test_image_meets_jev_minimum_size() {
+        let img = synthetic_test_image();
+        assert!(img.width() >= 256 && img.height() >= 256);
+        let c = img.get_pixel(img.width() / 2, img.height() / 2).0;
+        assert!(c[0] < 80 && c[1] < 80 && c[2] < 80);
+    }
+
+    #[test]
+    fn slot_endpoint_routing_cases() {
+        let mut cfg = Config::default();
+        // Empty custom endpoints fall back to the shared provider.
+        assert_eq!(
+            slot_endpoint(&cfg, SlotKind::Vision),
+            provider_base(&cfg)
+        );
+        assert!(slot_custom_endpoint(&cfg, SlotKind::Embedding).is_empty());
+        // A filled custom box alone is ignored until the opt-in
+        // is on; with it on, the slot reads only the custom box.
+        cfg.escalation_embedding_endpoint = "http://127.0.0.1:11434/v1/".to_string();
+        assert_eq!(
+            slot_endpoint(&cfg, SlotKind::Embedding),
+            provider_base(&cfg)
+        );
+        cfg.escalation_embedding_custom = true;
+        assert_eq!(
+            slot_endpoint(&cfg, SlotKind::Embedding),
+            "http://127.0.0.1:11434/v1"
+        );
+        assert_eq!(slot_endpoint(&cfg, SlotKind::Vision), provider_base(&cfg));
+        // Per-slot credential targets are distinct.
+        let targets: Vec<&str> = SlotKind::ALL.iter().map(|k| slot_cred_target(*k)).collect();
+        let mut dedup = targets.clone();
+        dedup.sort();
+        dedup.dedup();
+        assert_eq!(dedup.len(), 4);
+    }
+
+    #[test]
+    fn free_and_battery_primitive_cases() {
+        let rec = |pp: Option<&str>, pc: Option<&str>| ModelRecord {
+            id: "m".into(),
+            name: "m".into(),
+            context_length: None,
+            input_modalities: vec![],
+            output_modalities: vec![],
+            supported_parameters: vec![],
+            pricing_prompt: pp.map(|s| s.to_string()),
+            pricing_completion: pc.map(|s| s.to_string()),
+            pricing_cache_read: None,
+            api_paths: vec![],
+        };
+        assert!(model_is_free(&rec(Some("0"), Some("0.0"))));
+        assert!(!model_is_free(&rec(Some("0.000001"), Some("0"))));
+        assert!(!model_is_free(&rec(None, Some("0"))));
+        // Cosine ordering sanity.
+        let a = vec![1.0, 0.0];
+        let b = vec![0.9, 0.1];
+        let c = vec![0.0, 1.0];
+        assert!(cosine(&a, &b).unwrap() > cosine(&a, &c).unwrap());
+        // Synthetic text card renders with ink on the expected
+        // sentence geometry (wide, short).
+        let card = synthetic_text_card();
+        assert!(card.width() > 600 && card.height() < 120);
+        let mut ink = 0u64;
+        for p in card.pixels() {
+            if p[0] < 80 {
+                ink += 1;
+            }
+        }
+        assert!(ink > 1000, "ink pixels: {ink}");
+    }
+
+    #[test]
+    fn plain_error_reason_cases() {
+        assert_eq!(
+            plain_error_reason("decision_text model is not configured"),
+            "model is not configured"
+        );
+        assert_eq!(
+            plain_error_reason("provider returned HttpStatusCode(401): {\"error\":{\"message\":\"Failed to authenticate request with Clerk\"}}"),
+            "provider rejected the API key"
+        );
+        assert_eq!(
+            plain_error_reason("chat completion: timed out after 30s"),
+            "model did not answer in time"
+        );
+        assert_eq!(
+            plain_error_reason("connect 127.0.0.1:9 failed: refused"),
+            "provider unreachable"
+        );
+        assert_eq!(
+            plain_error_reason("something odd"),
+            "provider returned an error"
+        );
+    }
+
+    #[test]
+    fn gate_cases() {
+        let mut cfg = cfg_with(&["manual_only"], "vision-model");
+        // Manual-only: only explicit requests fire.
+        assert!(!gate_allows(&cfg, false, GateSignal::FindMiss));
+        assert!(gate_allows(&cfg, true, GateSignal::FindMiss));
+        // Trigger mapping.
+        cfg.escalation_triggers = vec!["low_confidence".to_string()];
+        assert!(gate_allows(&cfg, false, GateSignal::Confusable));
+        assert!(gate_allows(&cfg, false, GateSignal::NothingReadable));
+        assert!(!gate_allows(&cfg, false, GateSignal::FindMiss));
+        assert!(!gate_allows(&cfg, false, GateSignal::Disagreement));
+        cfg.escalation_triggers = vec!["disagreement".to_string()];
+        assert!(gate_allows(&cfg, false, GateSignal::Disagreement));
+        // Disabled escalation never fires.
+        cfg.escalation_enabled = false;
+        assert!(!gate_allows(&cfg, true, GateSignal::FindMiss));
+        // Confusable question names the differing characters.
+        let q = confusable_question("hello-a1", "hello-al");
+        assert!(q.contains("'1' or 'l'"), "question: {q}");
+    }
+
+    #[test]
+    fn slot_chain_cases() {
+        let mut cfg = Config::default();
+        cfg.escalation_vision_model = "primary".to_string();
+        cfg.escalation_vision_fallbacks = vec![
+            crate::config::EscalationFallback {
+                model: "fb1".into(),
+                endpoint: "http://127.0.0.1:9/v1".into(),
+                custom: true,
+            },
+            crate::config::EscalationFallback {
+                model: "fb2".into(),
+                endpoint: String::new(),
+                custom: false,
+            },
+        ];
+        let chain = slot_chain(&cfg, SlotKind::Vision);
+        let models: Vec<&str> = chain.iter().map(|e| e.model.as_str()).collect();
+        assert_eq!(models, vec!["primary", "fb1", "fb2"]);
+        assert_eq!(chain[0].cred_index, 0);
+        assert_eq!(chain[1].cred_index, 1);
+        assert_eq!(chain[1].base, "http://127.0.0.1:9/v1");
+        assert_eq!(chain[2].cred_index, 2);
+        assert_eq!(chain[2].base, provider_base(&cfg));
+        assert_eq!(entry_cred_target(SlotKind::Vision, 0), "winmuse-escalation-api-vision");
+        assert_eq!(entry_cred_target(SlotKind::Vision, 2), "winmuse-escalation-api-vision-f2");
+        // Empty primary with a fallback still forms a chain.
+        let mut cfg2 = Config::default();
+        cfg2.escalation_embedding_fallbacks = vec![crate::config::EscalationFallback {
+            model: "only-fb".into(),
+            endpoint: String::new(),
+            custom: false,
+        }];
+        let chain2 = slot_chain(&cfg2, SlotKind::Embedding);
+        assert_eq!(chain2.len(), 1);
+        assert_eq!(chain2[0].model, "only-fb");
     }
 
     #[test]
@@ -1247,15 +3042,19 @@ mod tests {
              "max_completion_tokens":16384,
              "pricing":{"prompt":"0.000001","completion":"0.000002"},"status":"active"},
             {"provider_name":"Other","uptime_last_30m":0.98,
-             "max_completion_tokens":8192}
+             "max_completion_tokens":8192},
+            {"provider_name":"Third","uptime_last_1d":71.39,"uptime_last_30m":0,"status":-5}
           ]}}"#;
         let rec = parse_capability_response(body, "2026-12-11T00:00:00Z".to_string()).unwrap();
         assert_eq!(rec.id, "v/1");
         assert_eq!(rec.fetched_at, "2026-12-11T00:00:00Z");
-        assert_eq!(rec.providers.len(), 2);
+        assert_eq!(rec.providers.len(), 3);
         assert_eq!(rec.providers[0].name, "Vertex");
         assert_eq!(rec.providers[0].latency_p50_ms, Some(412.5));
         assert_eq!(rec.providers[0].uptime_last_30m, Some(1.0));
+        // Percent-scale 1-day uptime and numeric status parse raw.
+        assert_eq!(rec.providers[2].uptime_last_1d, Some(71.39));
+        assert_eq!(rec.providers[2].status.as_deref(), Some("-5"));
         // Record-level cap is the tightest endpoint cap.
         assert_eq!(rec.max_completion_tokens, Some(8192));
         assert!(slot_gate_warning(SlotKind::Vision, &rec).is_none());

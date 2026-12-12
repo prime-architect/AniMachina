@@ -284,8 +284,10 @@ pub fn key_chord_sequential(spec: &str) -> Result<String, String> {
 
 /// Paste text via the clipboard (Ctrl+V), like the Python server:
 /// Unicode-safe. Fork spec section 4: the prior clipboard text
-/// contents are restored afterwards (a non-text prior clipboard
-/// is left replaced; best-effort). This backs paste_text (B3);
+/// contents are restored afterwards only if the clipboard still
+/// holds what we put there (sequence-number guard, section 8.3;
+/// a non-text prior clipboard is left replaced; best-effort
+/// otherwise). This backs paste_text (B3);
 /// type_text below is true keystroke-by-keystroke typing.
 pub fn paste_text(text: &str) -> Result<usize, String> {
     let prior: Option<String> = arboard::Clipboard::new()
@@ -296,16 +298,29 @@ pub fn paste_text(text: &str) -> Result<usize, String> {
         cb.set_text(text.to_string())
             .map_err(|e| format!("clipboard set: {e}"))?;
     }
+    // Restore guard (section 8.3): record the sequence number
+    // of our own write; restore the prior clipboard only if
+    // the clipboard still holds exactly that write.
+    let ours = crate::clipboard::clipboard_sequence();
     sleep(Duration::from_millis(40));
     let pasted = key_press("ctrl+v");
     sleep(Duration::from_millis(40));
     if let Some(prior_text) = prior {
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            let _ = cb.set_text(prior_text);
+        if should_restore(ours, crate::clipboard::clipboard_sequence()) {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_text(prior_text);
+            }
         }
     }
     pasted?;
     Ok(text.chars().count())
+}
+
+/// Clipboard restore guard (section 8.3): restore the prior
+/// clipboard only when the sequence number is unchanged
+/// since our own write. 0 (unavailable) never restores. Pure.
+fn should_restore(ours: u32, now: u32) -> bool {
+    ours != 0 && ours == now
 }
 
 fn unicode_input(unit: u16, up: bool) -> INPUT {
@@ -534,5 +549,20 @@ mod tests {
                 KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod paste_guard_tests {
+    use super::should_restore;
+
+    #[test]
+    fn restore_only_when_sequence_unchanged() {
+        assert!(should_restore(7, 7));
+        assert!(!should_restore(7, 8));
+        assert!(!should_restore(7, 6));
+        // Unavailable sequence (0) never restores, even if both sides are 0.
+        assert!(!should_restore(0, 0));
+        assert!(!should_restore(0, 9));
     }
 }

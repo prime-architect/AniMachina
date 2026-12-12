@@ -4,7 +4,7 @@
 //! client never polls captures to notice them. One background
 //! watcher thread diffs cheap state snapshots at 2 Hz.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,12 +42,13 @@ pub fn narration_due(frac: f64, last: Option<Instant>, now: Instant) -> bool {
             .unwrap_or(true)
 }
 
-/// Ask the vision slot for a one-line description of the changed
-/// region image and push it as a follow-up region_changed event
-/// to the narrating sessions. Runs on its own thread so the
-/// watcher loop never blocks on the network. Any failure (no
-/// model, provider error) is silent: the plain event already
-/// went out with the changed fraction.
+/// Region-change narration (section 14): the image decision
+/// slot picks one category from the closed set (never free
+/// prose from a decision model), and the server composes the
+/// line from the category plus held facts. Low confidence or
+/// something_else delivers the event undescribed. Runs on its
+/// own thread so the watcher loop never blocks on the network.
+/// Any failure is silent: the plain event already went out.
 fn spawn_narration(
     shared: Arc<Shared>,
     img: image::RgbaImage,
@@ -57,50 +58,197 @@ fn spawn_narration(
 ) {
     std::thread::spawn(move || {
         let cfg = shared.config.read().unwrap().clone();
-        if !cfg.escalation_enabled || cfg.escalation_vision_model.trim().is_empty() {
+        if !cfg.escalation_enabled
+            || crate::escalation::slot_chain(
+                &cfg,
+                crate::escalation::SlotKind::DecisionImage,
+            )
+            .is_empty()
+        {
             return;
         }
-        let record =
-            crate::escalation::get_capability_cached(&cfg.escalation_vision_model);
-        let prompt = "Describe in one short line what changed in this screen region. Output only the one line, no JSON.";
-        let Ok((content, _, _)) = crate::escalation::chat_once(
+        let criteria = serde_json::json!({
+            "dialog_appeared": "A dialog, popup, or blocking window appeared.",
+            "text_changed": "Text content changed (typing, labels, values).",
+            "content_changed": "Page or document content changed without a layout shift.",
+            "media_changed": "Images or video changed (photo, playback, animation).",
+            "layout_moved": "Elements moved or the layout reflowed.",
+            "progress_changed": "A progress bar, spinner, or completion state changed.",
+            "something_else": "None of the above categories describes the change."
+        });
+        let state = serde_json::json!([
+            {"type": "text", "text": "Screenshot of a screen region after a change."},
+            {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", crate::escalation::png_b64(&img))}},
+        ]);
+        let questions = serde_json::json!({"change": {"type": "choice", "instructions": "What changed in this screen region? Choose the single best category.", "criteria": criteria}});
+        let Ok(out) = crate::escalation::decide_chain(
             &cfg,
-            &cfg.escalation_vision_model,
-            prompt,
-            Some(&img),
-            record.as_ref(),
+            crate::escalation::SlotKind::DecisionImage,
+            state,
+            questions,
         ) else {
             return;
         };
-        let line: String = content.trim().chars().take(240).collect();
-        if line.is_empty() {
-            return;
-        }
-        let Some(handle) = shared.tokio_handle() else {
+        let Some((cat, _probs, conf)) =
+            crate::escalation::parse_choice(&out.response, "change")
+        else {
             return;
         };
+        if conf < 0.6 || cat == "something_else" {
+            return;
+        }
+        let line = format!(
+            "region change: {cat} ({:.0}% of region {}x{} at {},{})",
+            frac * 100.0,
+            region[2] - region[0],
+            region[3] - region[1],
+            region[0],
+            region[1]
+        );
         for sid in sids {
-            let Some(peer) = shared.session_peer(&sid) else {
-                continue;
-            };
-            let notif = rmcp::model::ServerNotification::CustomNotification(
-                rmcp::model::CustomNotification::new(
-                    "winmuse/event",
-                    Some(json!({
-                        "event": "region_changed",
-                        "region": region,
-                        "changed_fraction": frac,
-                        "narration": line,
-                    })),
-                ),
+            enqueue_event(
+                &shared,
+                &sid,
+                json!({
+                    "event": "region_changed",
+                    "region": region,
+                    "changed_fraction": frac,
+                    "narration": line.clone(),
+                }),
             );
-            let shared2 = shared.clone();
-            let sid2 = sid.clone();
-            handle.spawn(async move {
-                if peer.send_notification(notif).await.is_err() {
-                    shared2.drop_subscription(&sid2);
+        }
+    });
+}
+
+/// Bounded per-session outbound event queue (subscription
+/// backpressure, section 5.3): when events outpace a slow
+/// consumer the oldest queued events are dropped and counted,
+/// and the next delivery leads with a dropped-events notice.
+/// Events never accumulate without bound.
+pub const EVENT_QUEUE_CAP: usize = 256;
+
+#[derive(Debug)]
+pub struct EventQueue {
+    pending: VecDeque<Value>,
+    dropped: u64,
+    draining: bool,
+}
+
+impl EventQueue {
+    pub fn new() -> Self {
+        EventQueue {
+            pending: VecDeque::new(),
+            dropped: 0,
+            draining: false,
+        }
+    }
+
+    /// Queue one event params payload, dropping the oldest
+    /// queued event when the cap is reached.
+    pub fn push(&mut self, params: Value) {
+        if self.pending.len() >= EVENT_QUEUE_CAP {
+            self.pending.pop_front();
+            self.dropped += 1;
+        }
+        self.pending.push_back(params);
+    }
+
+    /// Take every pending event plus the dropped count (reset).
+    /// Used by the drainer before sending.
+    pub fn take_all(&mut self) -> (u64, Vec<Value>) {
+        let dropped = self.dropped;
+        self.dropped = 0;
+        (dropped, self.pending.drain(..).collect())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+/// Queue one event for a session and kick its drainer if none
+/// is running. The drainer sends sequentially, leading with a
+/// dropped-events notice (with count) whenever drops happened.
+fn enqueue_event(shared: &Arc<Shared>, sid: &str, params: Value) {
+    let Some(handle) = shared.tokio_handle() else {
+        return;
+    };
+    let Some(peer) = shared.session_peer(sid) else {
+        return;
+    };
+    let kick = {
+        let mut qs = shared.event_queues.lock().unwrap();
+        let q = qs.entry(sid.to_string()).or_insert_with(EventQueue::new);
+        q.push(params);
+        if q.draining {
+            false
+        } else {
+            q.draining = true;
+            true
+        }
+    };
+    if !kick {
+        return;
+    }
+    let shared2 = shared.clone();
+    let sid2 = sid.to_string();
+    handle.spawn(async move {
+        loop {
+            let (dropped, batch) = {
+                let mut qs = shared2.event_queues.lock().unwrap();
+                match qs.get_mut(&sid2) {
+                    Some(q) => q.take_all(),
+                    None => (0, Vec::new()),
                 }
-            });
+            };
+            let mut seq: Vec<Value> = Vec::new();
+            if dropped > 0 {
+                seq.push(json!({
+                    "event": "events_dropped",
+                    "dropped_count": dropped,
+                }));
+            }
+            seq.extend(batch);
+            if seq.is_empty() {
+                let more = {
+                    let mut qs = shared2.event_queues.lock().unwrap();
+                    match qs.get_mut(&sid2) {
+                        Some(q) if !q.is_empty() => true,
+                        Some(q) => {
+                            q.draining = false;
+                            false
+                        }
+                        None => false,
+                    }
+                };
+                if !more {
+                    break;
+                }
+                continue;
+            }
+            let mut failed = false;
+            for params in seq {
+                let notif = rmcp::model::ServerNotification::CustomNotification(
+                    rmcp::model::CustomNotification::new(
+                        "winmuse/event",
+                        Some(params),
+                    ),
+                );
+                if peer.send_notification(notif).await.is_err() {
+                    failed = true;
+                    break;
+                }
+            }
+            if failed {
+                {
+                    let mut qs = shared2.event_queues.lock().unwrap();
+                    if let Some(q) = qs.get_mut(&sid2) {
+                        q.draining = false;
+                    }
+                }
+                shared2.drop_subscription(&sid2);
+                break;
+            }
         }
     });
 }
@@ -325,7 +473,7 @@ pub fn spawn_events_watcher(shared: Arc<Shared>) {
             region_prev.retain(|r, _| regions.contains(r));
             if !events.is_empty() && !subs_snapshot.is_empty() {
                 match shared.tokio_handle() {
-                    Some(handle) => {
+                    Some(_) => {
                         for (topic, params, region) in &events {
                             for (sid, set) in &subs_snapshot {
                                 if !set.topics.contains(topic) {
@@ -334,22 +482,7 @@ pub fn spawn_events_watcher(shared: Arc<Shared>) {
                                 if *topic == "region_changed" && set.region != *region {
                                     continue;
                                 }
-                                let Some(peer) = shared.session_peer(sid) else {
-                                    continue;
-                                };
-                                let notif = rmcp::model::ServerNotification::CustomNotification(
-                                    rmcp::model::CustomNotification::new(
-                                        "winmuse/event",
-                                        Some(params.clone()),
-                                    ),
-                                );
-                                let shared2 = shared.clone();
-                                let sid2 = sid.clone();
-                                handle.spawn(async move {
-                                    if peer.send_notification(notif).await.is_err() {
-                                        shared2.drop_subscription(&sid2);
-                                    }
-                                });
+                                enqueue_event(&shared, sid, params.clone());
                             }
                         }
                     }
@@ -408,5 +541,38 @@ mod tests {
         assert_eq!(region_changed_fraction(&a, &b), 0.25);
         let c = image::RgbaImage::from_pixel(3, 3, image::Rgba([0, 0, 0, 255]));
         assert_eq!(region_changed_fraction(&a, &c), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn queue_drops_oldest_and_counts() {
+        let mut q = EventQueue::new();
+        for i in 0..(EVENT_QUEUE_CAP + 5) {
+            q.push(json!({"n": i}));
+        }
+        assert_eq!(q.pending.len(), EVENT_QUEUE_CAP);
+        let (dropped, rest) = q.take_all();
+        assert_eq!(dropped, 5);
+        assert_eq!(rest.len(), EVENT_QUEUE_CAP);
+        // Oldest five dropped: first surviving event is n=5.
+        assert_eq!(rest[0]["n"], 5);
+        assert_eq!(rest[EVENT_QUEUE_CAP - 1]["n"], EVENT_QUEUE_CAP + 4);
+        // Dropped counter resets on take.
+        let (d2, rest2) = q.take_all();
+        assert_eq!(d2, 0);
+        assert!(rest2.is_empty());
+    }
+
+    #[test]
+    fn queue_under_cap_drops_nothing() {
+        let mut q = EventQueue::new();
+        q.push(json!({"event": "window_opened"}));
+        let (dropped, rest) = q.take_all();
+        assert_eq!(dropped, 0);
+        assert_eq!(rest.len(), 1);
     }
 }

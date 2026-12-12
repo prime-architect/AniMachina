@@ -14,6 +14,7 @@
 //! sessions (no extra crates, blocking calls with deadlines).
 
 use std::io::{Read, Write};
+use std::process::{Command, Stdio};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
@@ -198,6 +199,195 @@ pub fn browser_version(port: u16) -> Option<String> {
     v.get("Browser")
         .and_then(|x| x.as_str())
         .map(|s| s.to_string())
+}
+
+/// One attached Chromium instance identity (section 4.9): the
+/// browser product from /json/version plus the listening
+/// process's --user-data-dir. profile_dir is "" when the process
+/// command line cannot be read.
+#[derive(Clone, Debug)]
+pub struct BrowserInstance {
+    pub browser: String,
+    pub profile_dir: String,
+    pub port: u16,
+    pub reachable: bool,
+}
+
+/// Scoped runtime grant (section 4.9): task grants end with the
+/// operation; session grants end with the client session.
+/// Permanent ("always") policy is Settings-only, never a grant.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BrowserGrantScope {
+    Task,
+    Session,
+}
+
+impl BrowserGrantScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BrowserGrantScope::Task => "task",
+            BrowserGrantScope::Session => "session",
+        }
+    }
+}
+
+/// Which channel browser work may use for one instance.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Channel {
+    Gui,
+    Cdp,
+}
+
+/// Effective channel (section 4.9): CDP preferred needs no grant;
+/// attach needs an active grant; GUI only never yields CDP at
+/// runtime. Unreachable always means GUI fallback.
+pub fn effective_channel(
+    mode: crate::config::BrowserPolicyMode,
+    has_grant: bool,
+    reachable: bool,
+) -> Channel {
+    use crate::config::BrowserPolicyMode as M;
+    if !reachable {
+        return Channel::Gui;
+    }
+    match mode {
+        M::GuiOnly => Channel::Gui,
+        M::Attach => {
+            if has_grant {
+                Channel::Cdp
+            } else {
+                Channel::Gui
+            }
+        }
+        M::CdpPreferred => Channel::Cdp,
+    }
+}
+
+/// What a browser_authorize call may do for one policy mode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GrantOutcome {
+    Granted,
+    NotNeeded,
+    RefusedGuiOnly,
+}
+
+pub fn authorize_decision(mode: crate::config::BrowserPolicyMode) -> GrantOutcome {
+    use crate::config::BrowserPolicyMode as M;
+    match mode {
+        M::GuiOnly => GrantOutcome::RefusedGuiOnly,
+        M::Attach => GrantOutcome::Granted,
+        M::CdpPreferred => GrantOutcome::NotNeeded,
+    }
+}
+
+/// Extract --user-data-dir from a process command line. Handles
+/// `--user-data-dir=PATH`, `--user-data-dir PATH`, and quoted
+/// paths containing spaces. "" when absent. Pure.
+pub fn parse_user_data_dir(cmdline: &str) -> String {
+    let flag = "--user-data-dir";
+    let Some(start) = cmdline.find(flag) else {
+        return String::new();
+    };
+    let rest = &cmdline[start + flag.len()..];
+    let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    if let Some(quoted) = rest.strip_prefix('"') {
+        return quoted.split('"').next().unwrap_or_default().to_string();
+    }
+    rest.split_whitespace().next().unwrap_or_default().to_string()
+}
+
+/// Whether a process command line targets the given debug port
+/// (--remote-debugging-port=PORT or space form). Pure.
+pub fn cmdline_targets_port(cmdline: &str, port: u16) -> bool {
+    let flag = "--remote-debugging-port";
+    let mut search_from = 0usize;
+    while search_from < cmdline.len() {
+        let Some(rel) = cmdline[search_from..].find(flag) else {
+            break;
+        };
+        let after = &cmdline[search_from + rel + flag.len()..];
+        let after = after.strip_prefix('=').unwrap_or(after).trim_start();
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty()
+            && digits.parse::<u16>().map(|p| p == port).unwrap_or(false)
+        {
+            return true;
+        }
+        search_from += rel + flag.len();
+    }
+    false
+}
+
+static PROFILE_DIR_CACHE: std::sync::Mutex<Option<(Instant, u16, String)>> =
+    std::sync::Mutex::new(None);
+
+/// --user-data-dir of the process listening with the given debug
+/// port, found through CIM (Win32_Process command lines). Cached
+/// for 10 seconds per port; "" when not found. Best-effort: any
+/// failure simply yields "".
+fn profile_dir_for_port(port: u16) -> String {
+    {
+        let guard = PROFILE_DIR_CACHE.lock().unwrap();
+        if let Some((at, p, dir)) = guard.as_ref() {
+            if *p == port && at.elapsed() < Duration::from_secs(10) {
+                return dir.clone();
+            }
+        }
+    }
+    let dir = profile_dir_for_port_uncached(port);
+    if let Ok(mut guard) = PROFILE_DIR_CACHE.lock() {
+        *guard = Some((Instant::now(), port, dir.clone()));
+    }
+    dir
+}
+
+fn profile_dir_for_port_uncached(port: u16) -> String {
+    let mut cmd = Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-Command",
+        "(Get-CimInstance Win32_Process -Filter \"Name like '%chrome%' OR Name like '%msedge%'\" | Select-Object -ExpandProperty CommandLine) -join \"`n\"",
+    ]);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = match cmd.output() {
+        Ok(o) => o,
+        Err(_) => return String::new(),
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if cmdline_targets_port(line, port) {
+            return parse_user_data_dir(line);
+        }
+    }
+    String::new()
+}
+
+/// Identify the instance behind a debug port: product string from
+/// /json/version (before '/'), listening process profile dir, and
+/// reachability via /json/list.
+pub fn probe_instance(port: u16) -> BrowserInstance {
+    let reachable = list_tabs(port).is_ok();
+    let browser = browser_version(port)
+        .map(|v| v.split('/').next().unwrap_or("").trim().to_string())
+        .unwrap_or_default();
+    let profile_dir = if reachable {
+        profile_dir_for_port(port)
+    } else {
+        String::new()
+    };
+    BrowserInstance {
+        browser,
+        profile_dir,
+        port,
+        reachable,
+    }
 }
 
 /// Resolve a tab selector (target id string, or 0-based index into the
@@ -909,5 +1099,64 @@ mod tests {
         assert_eq!(resolve_tab(&tabs, Some(&json!(1))).unwrap().id, "BBB");
         assert_eq!(resolve_tab(&tabs, Some(&json!("BBB"))).unwrap().id, "BBB");
         assert!(resolve_tab(&tabs, Some(&json!(7))).is_err());
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use crate::config::BrowserPolicyMode as M;
+
+    #[test]
+    fn effective_channel_table() {
+        // GUI only: never CDP, grant or not.
+        assert_eq!(effective_channel(M::GuiOnly, false, true), Channel::Gui);
+        assert_eq!(effective_channel(M::GuiOnly, true, true), Channel::Gui);
+        // Attach: CDP only with a grant.
+        assert_eq!(effective_channel(M::Attach, false, true), Channel::Gui);
+        assert_eq!(effective_channel(M::Attach, true, true), Channel::Cdp);
+        // CDP preferred: always CDP when reachable.
+        assert_eq!(effective_channel(M::CdpPreferred, false, true), Channel::Cdp);
+        assert_eq!(effective_channel(M::CdpPreferred, true, true), Channel::Cdp);
+        // Unreachable: GUI fallback in every mode.
+        for mode in [M::GuiOnly, M::Attach, M::CdpPreferred] {
+            assert_eq!(effective_channel(mode, true, false), Channel::Gui);
+            assert_eq!(effective_channel(mode, false, false), Channel::Gui);
+        }
+    }
+
+    #[test]
+    fn authorize_decision_table() {
+        assert_eq!(authorize_decision(M::GuiOnly), GrantOutcome::RefusedGuiOnly);
+        assert_eq!(authorize_decision(M::Attach), GrantOutcome::Granted);
+        assert_eq!(authorize_decision(M::CdpPreferred), GrantOutcome::NotNeeded);
+    }
+
+    #[test]
+    fn parse_user_data_dir_cases() {
+        assert_eq!(
+            parse_user_data_dir(r#"chrome.exe --user-data-dir=C:\Profiles\Agent --flag"#),
+            r"C:\Profiles\Agent"
+        );
+        assert_eq!(
+            parse_user_data_dir(r#"chrome.exe --user-data-dir C:\Profiles\Agent --flag"#),
+            r"C:\Profiles\Agent"
+        );
+        assert_eq!(
+            parse_user_data_dir(r#"chrome.exe --user-data-dir="C:\My Profiles\Agent" --flag"#),
+            r"C:\My Profiles\Agent"
+        );
+        assert_eq!(parse_user_data_dir("chrome.exe --other=1"), "");
+        assert_eq!(parse_user_data_dir(""), "");
+    }
+
+    #[test]
+    fn cmdline_targets_port_cases() {
+        assert!(cmdline_targets_port("chrome --remote-debugging-port=9222", 9222));
+        assert!(cmdline_targets_port("chrome --remote-debugging-port 9222", 9222));
+        assert!(!cmdline_targets_port("chrome --remote-debugging-port=9222", 9223));
+        // Port prefix trap: 92220 must not match 9222.
+        assert!(!cmdline_targets_port("chrome --remote-debugging-port=92220", 9222));
+        assert!(!cmdline_targets_port("chrome --other", 9222));
     }
 }

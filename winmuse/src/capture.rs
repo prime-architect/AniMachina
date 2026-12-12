@@ -21,13 +21,31 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, GetWindowRect, IsWindow, SM_CXSCREEN, SM_CYSCREEN,
+    GetSystemMetrics, GetWindowRect, IsIconic, IsWindow, SM_CXSCREEN, SM_CYSCREEN,
 };
 
 use crate::monitors::{list_monitors, MonitorInfo};
 use crate::state::Shared;
 
 pub const MAX_WIDTH: u32 = 1280;
+/// Pixel ceiling for downscaled captures (response-size
+/// discipline, section 4): tall windows and virtual-desktop
+/// stitches shrink even when already under MAX_WIDTH.
+pub const MAX_PIXELS: u64 = 2_073_600; // 1920 x 1080
+
+/// Combined downscale factor: width cap and pixel cap,
+/// whichever binds harder. 1.0 = no downscale. Pure.
+fn capped_scale(w: u32, h: u32) -> f64 {
+    let mut s = 1.0f64;
+    if w > MAX_WIDTH {
+        s = s.min(MAX_WIDTH as f64 / w as f64);
+    }
+    let px = w as u64 * h as u64;
+    if px > MAX_PIXELS {
+        s = s.min((MAX_PIXELS as f64 / px as f64).sqrt());
+    }
+    s
+}
 
 /// Serializes DXGI work: one device/context pair at a time.
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -133,6 +151,10 @@ pub struct Screenshot {
     pub scaled_w: u32,
     pub scaled_h: u32,
     pub scale: f64,
+    /// Frame-honesty flag (section 22.4): Some(reason) when the
+    /// picture is all-black (protected content) or stale
+    /// (minimized window), never an ordinary desktop picture.
+    pub degraded: Option<String>,
 }
 
 /// Primary display size (kept for callers that only need the size).
@@ -161,15 +183,25 @@ fn resolve_monitor(target: &CaptureTarget) -> Result<MonitorInfo, String> {
 }
 
 /// Full-resolution RGBA capture of a target plus its real-pixel
-/// origin (virtual-desktop coordinates of the image's top-left).
-/// No scaling, no shared-state updates.
-pub fn grab_fullres(target: &CaptureTarget) -> Result<(image::RgbaImage, i32, i32), String> {
+/// origin (virtual-desktop coordinates of the image's top-left)
+/// and an optional frame-honesty degradation reason (section
+/// 22.4). No scaling, no shared-state updates.
+pub fn grab_fullres(
+    target: &CaptureTarget,
+) -> Result<(image::RgbaImage, i32, i32, Option<String>), String> {
     match target {
         CaptureTarget::Window(hwnd) => {
-            let img = capture_window_rgba(*hwnd)
-                .ok_or_else(|| format!("window {hwnd} capture failed (gone, degenerate, or blank)"))?;
+            let (img, degraded) = match capture_window_rgba(*hwnd) {
+                WindowGrab::Image(img) => (img, None),
+                WindowGrab::Degraded(img, why) => (img, Some(why.to_string())),
+                WindowGrab::Gone => {
+                    return Err(format!(
+                        "window {hwnd} capture failed (gone, degenerate, or blank)"
+                    ));
+                }
+            };
             let (l, t, _, _) = window_rect(*hwnd).ok_or_else(|| format!("window {hwnd} is gone"))?;
-            Ok((img, l, t))
+            Ok((img, l, t, degraded))
         }
         CaptureTarget::VirtualDesktop => {
             let monitors = list_monitors();
@@ -200,12 +232,22 @@ pub fn grab_fullres(target: &CaptureTarget) -> Result<(image::RgbaImage, i32, i3
                         .copy_from_slice(&raw[src_off..src_off + cols as usize * 4]);
                 }
             }
-            Ok((canvas, vl, vt))
+            let degraded = if image_is_black(&canvas) {
+                Some("all-black: protected content".to_string())
+            } else {
+                None
+            };
+            Ok((canvas, vl, vt, degraded))
         }
         _ => {
             let m = resolve_monitor(target)?;
             let img = grab_monitor(&m)?;
-            Ok((img, m.left, m.top))
+            let degraded = if image_is_black(&img) {
+                Some("all-black: protected content".to_string())
+            } else {
+                None
+            };
+            Ok((img, m.left, m.top, degraded))
         }
     }
 }
@@ -323,11 +365,15 @@ pub fn probe_monitors() -> Vec<MonitorProbe> {
 /// per-target scale state so subsequent mouse coordinates (given in
 /// this image's pixel space) map back to real pixels exactly.
 pub fn grab(shared: &Arc<Shared>, target: &CaptureTarget, scale_down: bool) -> Result<Screenshot, String> {
-    let (img, ox, oy) = grab_fullres(target)?;
+    let (img, ox, oy, degraded) = grab_fullres(target)?;
     let (w, h) = (img.width(), img.height());
-    let (sw, sh, scale) = if scale_down && w > MAX_WIDTH {
-        let s = MAX_WIDTH as f64 / w as f64;
-        (MAX_WIDTH, ((h as f64) * s).round() as u32, s)
+    let s = if scale_down { capped_scale(w, h) } else { 1.0 };
+    let (sw, sh, scale) = if s < 1.0 {
+        (
+            ((w as f64 * s).round().max(1.0)) as u32,
+            ((h as f64 * s).round().max(1.0)) as u32,
+            s,
+        )
     } else {
         (w, h, 1.0)
     };
@@ -362,6 +408,7 @@ pub fn grab(shared: &Arc<Shared>, target: &CaptureTarget, scale_down: bool) -> R
         scaled_w: sw,
         scaled_h: sh,
         scale,
+        degraded,
     })
 }
 
@@ -770,33 +817,42 @@ pub fn capture_region_rgba(left: i32, top: i32, w: i32, h: i32) -> Result<image:
     }
 }
 
+/// Outcome of one window capture attempt (frame honesty,
+/// section 22.4): a real picture, a picture that must be
+/// flagged degraded, or no picture at all.
+pub(crate) enum WindowGrab {
+    Image(image::RgbaImage),
+    Degraded(image::RgbaImage, &'static str),
+    Gone,
+}
+
 /// Capture one window's own content with PrintWindow
 /// (PW_RENDERFULLCONTENT), which reads the window even while it is
-/// behind others. Returns None when the window is gone, degenerate,
-/// or renders all-black (some protected surfaces).
-pub(crate) fn capture_window_rgba(raw: isize) -> Option<image::RgbaImage> {
+/// behind others.
+pub(crate) fn capture_window_rgba(raw: isize) -> WindowGrab {
     unsafe {
         let hwnd = HWND(raw as *mut core::ffi::c_void);
         if !IsWindow(Some(hwnd)).as_bool() {
-            return None;
+            return WindowGrab::Gone;
         }
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_err() {
-            return None;
+            return WindowGrab::Gone;
         }
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
         if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
-            return None;
+            return WindowGrab::Gone;
         }
+        let minimized = IsIconic(hwnd).as_bool();
         let screen_dc = GetDC(None);
         if screen_dc.is_invalid() {
-            return None;
+            return WindowGrab::Gone;
         }
         let mem_dc = CreateCompatibleDC(Some(screen_dc));
         let bmp = CreateCompatibleBitmap(screen_dc, w, h);
         let old = SelectObject(mem_dc, HGDIOBJ(bmp.0));
         let ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
-        let mut result = None;
+        let mut result = WindowGrab::Gone;
         if ok {
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -821,20 +877,18 @@ pub(crate) fn capture_window_rgba(raw: isize) -> Option<image::RgbaImage> {
                 DIB_RGB_COLORS,
             );
             if lines > 0 {
-                // Reject an all-black frame (protected content).
-                let mut any_light = false;
-                for px in buf.chunks_exact(4).step_by(97) {
-                    if px[0] > 8 || px[1] > 8 || px[2] > 8 {
-                        any_light = true;
-                        break;
-                    }
+                for px in buf.chunks_exact_mut(4) {
+                    px.swap(0, 2); // BGRA -> RGBA
+                    px[3] = 255;
                 }
-                if any_light {
-                    for px in buf.chunks_exact_mut(4) {
-                        px.swap(0, 2); // BGRA -> RGBA
-                        px[3] = 255;
-                    }
-                    result = image::RgbaImage::from_raw(w as u32, h as u32, buf);
+                if let Some(img) = image::RgbaImage::from_raw(w as u32, h as u32, buf) {
+                    result = if minimized {
+                        WindowGrab::Degraded(img, "stale: window minimized")
+                    } else if image_is_black(&img) {
+                        WindowGrab::Degraded(img, "all-black: protected content")
+                    } else {
+                        WindowGrab::Image(img)
+                    };
                 }
             }
         }
@@ -871,11 +925,14 @@ fn fit_preview(img: image::RgbaImage) -> (Vec<u8>, u32, u32) {
 /// monitor. Does NOT touch the shared scale state.
 pub fn grab_preview_rgba(target_hwnd: isize) -> Option<(Vec<u8>, u32, u32)> {
     if target_hwnd != 0 {
-        if let Some(img) = capture_window_rgba(target_hwnd) {
-            return Some(fit_preview(img));
+        match capture_window_rgba(target_hwnd) {
+            WindowGrab::Image(img) | WindowGrab::Degraded(img, _) => {
+                return Some(fit_preview(img));
+            }
+            WindowGrab::Gone => {}
         }
     }
-    let (img, _, _) = grab_fullres(&CaptureTarget::Primary).ok()?;
+    let (img, _, _, _) = grab_fullres(&CaptureTarget::Primary).ok()?;
     Some(fit_preview(img))
 }
 
@@ -891,5 +948,34 @@ mod tests {
         assert_eq!(BackendPref::parse("wgc"), None);
         assert_eq!(BackendPref::parse(""), None);
         assert_eq!(BackendPref::Gdi.as_str(), "gdi");
+    }
+
+    #[test]
+    fn capped_scale_cases() {
+        // Under both caps (and at the width cap): no downscale.
+        assert_eq!(capped_scale(1280, 720), 1.0);
+        assert_eq!(capped_scale(800, 600), 1.0);
+        // Width cap binds on a wide image.
+        let s = capped_scale(3840, 2160);
+        assert!((s - 1280.0 / 3840.0).abs() < 1e-9, "s={s}");
+        // Pixel cap binds on a tall narrow image under MAX_WIDTH.
+        let s = capped_scale(800, 4000);
+        assert!((s - (2_073_600f64 / 3_200_000f64).sqrt()).abs() < 1e-9, "s={s}");
+        // Both caps exceeded: the harder binding wins.
+        let s = capped_scale(2560, 1440);
+        assert!((s - 0.5).abs() < 1e-9, "s={s}");
+    }
+
+    #[test]
+    fn image_is_black_cases() {
+        let black = image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 255]));
+        assert!(image_is_black(&black));
+        // Boundary: channel value 8 is still black, 9 is not.
+        let edge8 = image::RgbaImage::from_pixel(8, 8, image::Rgba([8, 8, 8, 255]));
+        assert!(image_is_black(&edge8));
+        // Sampling always includes pixel 0.
+        let mut lit = image::RgbaImage::from_pixel(40, 40, image::Rgba([0, 0, 0, 255]));
+        lit.put_pixel(0, 0, image::Rgba([9, 0, 0, 255]));
+        assert!(!image_is_black(&lit));
     }
 }

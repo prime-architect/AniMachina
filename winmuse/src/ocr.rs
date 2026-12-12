@@ -14,6 +14,10 @@ pub struct TextMatch {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    /// True when the match was exact (case-insensitive), false
+    /// when it matched only through confusable folding. The
+    /// vision quality gate adjudicates fuzzy-only matches.
+    pub exact: bool,
 }
 
 impl TextMatch {
@@ -113,17 +117,20 @@ pub fn find_text_full(
             ly = ly.min(rect.Y as f64);
             rx = rx.max(rect.X as f64 + rect.Width as f64);
             by = by.max(rect.Y as f64 + rect.Height as f64);
-            if wt.to_lowercase().contains(&q) || fuzzy_contains(&wt, &q_folded) {
+            let exact_w = wt.to_lowercase().contains(&q);
+            if exact_w || fuzzy_contains(&wt, &q_folded) {
                 word_matches.push(TextMatch {
                     text: wt,
                     x: rect.X as f64,
                     y: rect.Y as f64,
                     width: rect.Width as f64,
                     height: rect.Height as f64,
+                    exact: exact_w,
                 });
             }
         }
-        if line_text.to_lowercase().contains(&q) || fuzzy_contains(&line_text, &q_folded) {
+        let exact_l = line_text.to_lowercase().contains(&q);
+        if exact_l || fuzzy_contains(&line_text, &q_folded) {
             if lx != f64::MAX {
                 matches.push(TextMatch {
                     text: line_text,
@@ -131,6 +138,7 @@ pub fn find_text_full(
                     y: ly,
                     width: (rx - lx).max(0.0),
                     height: (by - ly).max(0.0),
+                    exact: exact_l,
                 });
             }
         } else {
@@ -154,6 +162,38 @@ pub fn find_text(img: &image::RgbaImage, query: &str) -> Result<Vec<TextMatch>, 
     Ok(find_text_with_stats(img, query)?.0)
 }
 
+/// Heuristic for the vision quality gate: does this image
+/// look like it contains text (pixel variance well above a
+/// flat field)? Pure.
+pub fn image_text_like(img: &image::RgbaImage) -> bool {
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let step_x = (w / 64).max(1);
+    let step_y = (h / 64).max(1);
+    let (mut sum, mut sumsq, mut n) = (0f64, 0f64, 0f64);
+    let mut y = 0;
+    while y < h {
+        let mut x = 0;
+        while x < w {
+            let p = img.get_pixel(x, y);
+            let g = (p[0] as f64 + p[1] as f64 + p[2] as f64) / 3.0;
+            sum += g;
+            sumsq += g * g;
+            n += 1.0;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if n == 0.0 {
+        return false;
+    }
+    let mean = sum / n;
+    let var = (sumsq / n - mean * mean).max(0.0);
+    var.sqrt() > 12.0
+}
+
 fn make_bitmap(bgra: &[u8], w: u32, h: u32) -> Result<SoftwareBitmap, String> {
     let buffer = Buffer::Create(bgra.len() as u32).map_err(|e| format!("OCR buffer: {e}"))?;
     let access: IBufferByteAccess = buffer.cast().map_err(|e| format!("OCR buffer cast: {e}"))?;
@@ -172,6 +212,20 @@ fn make_bitmap(bgra: &[u8], w: u32, h: u32) -> Result<SoftwareBitmap, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_text_like_cases() {
+        let flat = image::RgbaImage::from_pixel(64, 64, image::Rgba([10, 10, 10, 255]));
+        assert!(!image_text_like(&flat));
+        let mut checker = image::RgbaImage::new(64, 64);
+        for y in 0..64 {
+            for x in 0..64 {
+                let v = if (x + y) % 2 == 0 { 240u8 } else { 15u8 };
+                checker.put_pixel(x, y, image::Rgba([v, v, v, 255]));
+            }
+        }
+        assert!(image_text_like(&checker));
+    }
 
     #[test]
     fn fold_confusables_cases() {

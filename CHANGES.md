@@ -177,3 +177,44 @@ that implements it.
     does not depend on it) installs Microsoft's Win32-OpenSSH
     server from the official GitHub release, key-only auth, and
     a tailnet-scoped firewall rule for port 22.
+
+## Addendum 2/3 implementation stages W4-W9 (post-core)
+
+- W4: four-slot model picker with per-slot free-only filtering,
+  capability records, uptime/latency/cost/token display, and
+  per-slot use-case batteries with pass/fail results.
+- W5: Appendix A result codes, expiring focus lease
+  (`focus_expired`), `session_review`.
+- W6: EDID-based display identity, identity-keyed layout
+  signatures, post-launch window verification.
+- W7: operating popup, `diagnostics_bundle`, `delete_my_data`,
+  health data `footprint`.
+- W8: response-size discipline (pixel ceiling beside the width
+  cap), frame honesty (`degraded` flags), exec output through
+  marked trimming, bounded subscription queues with
+  dropped-event notices, clipboard sequence-number restore guard.
+- W9: `scripts/live-checks.py` extended with W5-W8 check groups
+  (result codes, session review, footprint, diagnostics bundle,
+  delete guard, operating popup, downscale reporting, stale-frame
+  flag, exec timeout partial output and oversized completeness);
+  CI now runs `cargo test` and syntax-checks the harness;
+  README tool table updated (68 tools; 69 after section 4.9 below).
+- Section 4.9: per-instance browser policy (gui_only / attach /
+  cdp_preferred, keyed by browser + profile directory, set in
+  Settings only), browser_authorize task/session grants bound by
+  policy and audit-logged, module_unavailable preference detail
+  for CDP-shaped tasks, immediate mid-task channel switching.
+
+## W10 gate fixes
+
+- Fallback rows persist verbatim through save and load (no
+  empty-row compaction), so per-fallback credential indices
+  never shift after a save.
+- Live decision calls (both decision slots and box questions)
+  now record token usage like vision and embedding calls.
+- Dead client sessions are evicted (on send failure and by the
+  600s age prune), clearing their subscriptions, event queues,
+  marks, and browser grants.
+- `screen_info` monitors now carry the EDID `identity` field
+  (layout reports already did); the harness gained a w6-edid
+  check.

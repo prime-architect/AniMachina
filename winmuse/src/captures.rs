@@ -96,6 +96,20 @@ impl CaptureCache {
         }
     }
 
+    /// Remove every cached capture (memory and disk).
+    /// Returns how many entries were dropped.
+    pub fn clear_all(&self) -> usize {
+        let entries: Vec<CaptureEntry> = {
+            let mut guard = self.entries.lock().unwrap();
+            guard.drain().map(|(_, e)| e).collect()
+        };
+        let n = entries.len();
+        for e in entries {
+            let _ = std::fs::remove_file(&e.path);
+        }
+        n
+    }
+
     pub fn get(&self, id: &str) -> Option<CaptureEntry> {
         self.entries.lock().unwrap().get(id).cloned()
     }

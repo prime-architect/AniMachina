@@ -10,3 +10,18 @@ desktop.ini
 .venv/
 .vscode/
 *.pdb
+
+# Test artifacts and scratch (not part of the build)
+patch_*.py
+probe_*.py
+fix_*.py
+test-results/
+artifacts/
+*.tmp
+*.bak
+*.orig
+*~
+winmuse-*-backup-*
+coverage/
+/*.png
+/*.exe

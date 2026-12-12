@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-    GetClipboardFormatNameW, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    GetClipboardFormatNameW, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 
 };
 use windows::Win32::System::Memory::{
@@ -37,6 +37,13 @@ pub struct ClipboardSnapshot {
     pub text: Option<String>,
     pub files: Option<Vec<String>>,
     pub image_png: Option<Vec<u8>>,
+}
+
+/// Current clipboard sequence number: increments on every
+/// clipboard change system-wide. 0 means unavailable. Used
+/// by the paste restore guard (section 8.3).
+pub fn clipboard_sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 struct OpenGuard;

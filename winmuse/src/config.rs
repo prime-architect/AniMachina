@@ -33,6 +33,46 @@ impl Profile {
     }
 }
 
+/// Per-instance browser policy (section 4.9): how the CDP
+/// channel may be used for one browser + profile directory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BrowserPolicyMode {
+    /// CDP never usable; runtime grants refused. GUI tools only.
+    GuiOnly,
+    /// CDP usable only under an active task/session grant.
+    Attach,
+    /// CDP usable without a grant (the preferred channel).
+    CdpPreferred,
+}
+
+impl BrowserPolicyMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BrowserPolicyMode::GuiOnly => "gui_only",
+            BrowserPolicyMode::Attach => "attach",
+            BrowserPolicyMode::CdpPreferred => "cdp_preferred",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "gui_only" | "gui-only" => Some(BrowserPolicyMode::GuiOnly),
+            "attach" | "attach_when_available" => Some(BrowserPolicyMode::Attach),
+            "cdp_preferred" | "cdp-preferred" => Some(BrowserPolicyMode::CdpPreferred),
+            _ => None,
+        }
+    }
+}
+
+/// One persisted per-instance browser policy entry, keyed by
+/// browser product + profile directory (section 4.9).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrowserPolicy {
+    pub browser: String,
+    pub profile_dir: String,
+    pub mode: BrowserPolicyMode,
+}
+
 /// Presence gate (fork spec section 5): a dimension alongside the
 /// profiles. While the gate is active, GUI action tools refuse
 /// with `GATED:` so the agent falls back to non-GUI tools.
@@ -80,6 +120,22 @@ impl SuspendScope {
     }
 }
 
+/// One fallback entry in a slot's model chain (Addendum 3
+/// section 21): its own model id and optional custom endpoint.
+/// The entry's API key, when its endpoint is custom, lives in
+/// Credential Manager under the entry's numbered target.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EscalationFallback {
+    pub model: String,
+    pub endpoint: String,
+    /// Custom-endpoint opt-in for this fallback (parity with
+    /// the slot toggle): when true the fallback reads only its
+    /// own endpoint and key; when false its boxes are ignored
+    /// and it inherits the slot resolution. Legacy entries
+    /// without the key derive it from a non-empty endpoint.
+    pub custom: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub profile: Profile,
@@ -108,6 +164,7 @@ pub struct Config {
     pub loopback_only: bool,
     /// [overlay] presentation settings.
     pub overlay_enabled: bool,
+    pub operating_popup_enabled: bool,
     /// [preview] action preview window (top-right, no focus steal).
     pub preview_enabled: bool,
     /// [files] jail roots for read_file/write_file/list_dir, in
@@ -159,8 +216,8 @@ pub struct Config {
     pub escalation_enabled: bool,
     pub escalation_provider: String,
     pub escalation_vision_model: String,
-    pub escalation_decision_text_model: String,
-    pub escalation_decision_image_model: String,
+    pub escalation_decision_model: String,
+    pub escalation_image_decision_model: String,
     pub escalation_embedding_model: String,
     pub escalation_region_only: bool,
     pub escalation_triggers: Vec<String>,
@@ -169,7 +226,29 @@ pub struct Config {
     pub escalation_trim_threshold_chars: u64,
     /// [escalation] route trimming through the vision slot model
     /// instead of deterministic trimming (fallback: deterministic).
-    pub escalation_trim_via_vision: bool,
+    pub escalation_assist_trimming: bool,
+    /// Per-slot custom endpoints (Addendum 3 section 1): empty
+    /// means the shared provider base URL. A slot with a custom
+    /// endpoint uses its own Credential Manager key.
+    pub escalation_vision_endpoint: String,
+    pub escalation_decision_endpoint: String,
+    pub escalation_image_decision_endpoint: String,
+    pub escalation_embedding_endpoint: String,
+    /// Custom-endpoint opt-in per slot: when false the slot
+    /// ignores its custom endpoint and key entirely and uses
+    /// the shared primary endpoint and key. When true the slot
+    /// reads only its custom endpoint and key boxes.
+    pub escalation_vision_custom: bool,
+    pub escalation_decision_custom: bool,
+    pub escalation_image_decision_custom: bool,
+    pub escalation_embedding_custom: bool,
+    /// Fallback chains (Addendum 3 section 21): ordered extra
+    /// models per slot, tried when the primary fails, times out,
+    /// or (decision slots) answers below the fallthrough threshold.
+    pub escalation_vision_fallbacks: Vec<EscalationFallback>,
+    pub escalation_decision_fallbacks: Vec<EscalationFallback>,
+    pub escalation_image_decision_fallbacks: Vec<EscalationFallback>,
+    pub escalation_embedding_fallbacks: Vec<EscalationFallback>,
     /// [browser] D1 browser module (CDP, attach-only): a settings
     /// opt-in to attach to an operator-launched Chromium debug
     /// endpoint. The server never launches a browser with
@@ -177,6 +256,10 @@ pub struct Config {
     /// module reports itself unavailable and GUI tools take over.
     pub browser_cdp_enabled: bool,
     pub browser_cdp_port: u16,
+    /// Per-instance browser policies (section 4.9), persisted
+    /// as [[browser.policy]] entries. Instances with no entry
+    /// default to Attach (the grantable state).
+    pub browser_policies: Vec<BrowserPolicy>,
     /// Human-readable note about the config source, for status.
     pub source_note: String,
 }
@@ -200,6 +283,7 @@ impl Default for Config {
             // retained but default OFF; the app lives in the tray
             // unless the user opens it.
             overlay_enabled: false,
+            operating_popup_enabled: true,
             preview_enabled: false,
             file_roots: Vec::new(),
             gui_gate: GuiGate::Auto,
@@ -224,15 +308,28 @@ impl Default for Config {
             escalation_enabled: false,
             escalation_provider: "https://openrouter.ai/api/v1".to_string(),
             escalation_vision_model: String::new(),
-            escalation_decision_text_model: String::new(),
-            escalation_decision_image_model: String::new(),
+            escalation_decision_model: String::new(),
+            escalation_image_decision_model: String::new(),
             escalation_embedding_model: String::new(),
             escalation_region_only: true,
             escalation_triggers: vec!["find_miss".to_string()],
             escalation_trim_threshold_chars: 12000,
-            escalation_trim_via_vision: false,
+            escalation_assist_trimming: false,
+            escalation_vision_endpoint: String::new(),
+            escalation_decision_endpoint: String::new(),
+            escalation_image_decision_endpoint: String::new(),
+            escalation_embedding_endpoint: String::new(),
+            escalation_vision_custom: false,
+            escalation_decision_custom: false,
+            escalation_image_decision_custom: false,
+            escalation_embedding_custom: false,
+            escalation_vision_fallbacks: Vec::new(),
+            escalation_decision_fallbacks: Vec::new(),
+            escalation_image_decision_fallbacks: Vec::new(),
+            escalation_embedding_fallbacks: Vec::new(),
             browser_cdp_enabled: false,
             browser_cdp_port: 9222,
+            browser_policies: Vec::new(),
             source_note: "no config file; running in observe".to_string(),
         }
     }
@@ -256,6 +353,20 @@ impl Config {
     /// token is set, and also when loopback-only mode is off
     /// (in which case a missing token refuses serving outright).
     /// Only loopback-only mode without a token serves openly.
+    /// Effective policy for one instance key (browser + profile
+    /// directory, case-insensitive). No entry = Attach, the
+    /// grantable default (section 4.9).
+    pub fn policy_for(&self, browser: &str, profile_dir: &str) -> BrowserPolicyMode {
+        for p in &self.browser_policies {
+            if p.browser.eq_ignore_ascii_case(browser)
+                && p.profile_dir.eq_ignore_ascii_case(profile_dir)
+            {
+                return p.mode;
+            }
+        }
+        BrowserPolicyMode::Attach
+    }
+
     pub fn auth_required(&self) -> bool {
         self.has_token() || !self.loopback_only
     }
@@ -304,6 +415,7 @@ struct RawServer {
 #[derive(Deserialize, Default)]
 struct RawOverlay {
     enabled: Option<bool>,
+    operating_popup: Option<bool>,
     // Legacy toast keys (lang/title/sub) have no fields here and
     // are ignored on load: the A6 amendment removed the toast
     // and every toast text setting.
@@ -373,19 +485,47 @@ struct RawEscalation {
     enabled: Option<bool>,
     provider: Option<String>,
     vision_model: Option<String>,
-    decision_text_model: Option<String>,
-    decision_image_model: Option<String>,
+    decision_model: Option<String>,
+    image_decision_model: Option<String>,
     embedding_model: Option<String>,
     region_only: Option<bool>,
     triggers: Option<Vec<String>>,
     trim_threshold_chars: Option<u64>,
-    trim_via_vision: Option<bool>,
+    assist_trimming: Option<bool>,
+    vision_endpoint: Option<String>,
+    decision_endpoint: Option<String>,
+    image_decision_endpoint: Option<String>,
+    embedding_endpoint: Option<String>,
+    vision_custom: Option<bool>,
+    decision_custom: Option<bool>,
+    image_decision_custom: Option<bool>,
+    embedding_custom: Option<bool>,
+    vision_fallbacks: Option<Vec<RawEscalationFallback>>,
+    decision_fallbacks: Option<Vec<RawEscalationFallback>>,
+    image_decision_fallbacks: Option<Vec<RawEscalationFallback>>,
+    embedding_fallbacks: Option<Vec<RawEscalationFallback>>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawEscalationFallback {
+    model: Option<String>,
+    endpoint: Option<String>,
+    custom: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
 struct RawBrowser {
     enabled: Option<bool>,
     port: Option<u16>,
+    #[serde(default)]
+    policy: Vec<RawBrowserPolicy>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawBrowserPolicy {
+    browser: Option<String>,
+    profile_dir: Option<String>,
+    mode: Option<String>,
 }
 
 /// The winmuse data directory: %LOCALAPPDATA%\winmuse.
@@ -494,6 +634,9 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
     if let Some(ov) = raw.overlay {
         if let Some(b) = ov.enabled {
             cfg.overlay_enabled = b;
+        }
+        if let Some(b) = ov.operating_popup {
+            cfg.operating_popup_enabled = b;
         }
     }
     if let Some(pv) = raw.preview {
@@ -648,11 +791,11 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
         if let Some(s) = v.vision_model {
             cfg.escalation_vision_model = s;
         }
-        if let Some(s) = v.decision_text_model {
-            cfg.escalation_decision_text_model = s;
+        if let Some(s) = v.decision_model {
+            cfg.escalation_decision_model = s;
         }
-        if let Some(s) = v.decision_image_model {
-            cfg.escalation_decision_image_model = s;
+        if let Some(s) = v.image_decision_model {
+            cfg.escalation_image_decision_model = s;
         }
         if let Some(s) = v.embedding_model {
             cfg.escalation_embedding_model = s;
@@ -670,8 +813,60 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
         if let Some(n) = v.trim_threshold_chars {
             cfg.escalation_trim_threshold_chars = n;
         }
-        if let Some(b) = v.trim_via_vision {
-            cfg.escalation_trim_via_vision = b;
+        if let Some(b) = v.assist_trimming {
+            cfg.escalation_assist_trimming = b;
+        }
+        if let Some(s) = v.vision_endpoint {
+            cfg.escalation_vision_endpoint = s;
+        }
+        if let Some(s) = v.decision_endpoint {
+            cfg.escalation_decision_endpoint = s;
+        }
+        if let Some(s) = v.image_decision_endpoint {
+            cfg.escalation_image_decision_endpoint = s;
+        }
+        if let Some(s) = v.embedding_endpoint {
+            cfg.escalation_embedding_endpoint = s;
+        }
+        if let Some(b) = v.vision_custom {
+            cfg.escalation_vision_custom = b;
+        }
+        if let Some(b) = v.decision_custom {
+            cfg.escalation_decision_custom = b;
+        }
+        if let Some(b) = v.image_decision_custom {
+            cfg.escalation_image_decision_custom = b;
+        }
+        if let Some(b) = v.embedding_custom {
+            cfg.escalation_embedding_custom = b;
+        }
+        let fb = |list: Vec<RawEscalationFallback>| -> Vec<EscalationFallback> {
+            list.into_iter()
+                .map(|f| {
+                    let endpoint = f.endpoint.unwrap_or_default().trim().to_string();
+                    // Legacy default: a set endpoint meant custom.
+                    let custom = f.custom.unwrap_or_else(|| !endpoint.is_empty());
+                    EscalationFallback {
+                        model: f.model.unwrap_or_default().trim().to_string(),
+                        custom,
+                        endpoint,
+                    }
+                })
+                // No empty-model filtering: row positions are
+                // credential indices and must stay stable.
+                .collect()
+        };
+        if let Some(l) = v.vision_fallbacks {
+            cfg.escalation_vision_fallbacks = fb(l);
+        }
+        if let Some(l) = v.decision_fallbacks {
+            cfg.escalation_decision_fallbacks = fb(l);
+        }
+        if let Some(l) = v.image_decision_fallbacks {
+            cfg.escalation_image_decision_fallbacks = fb(l);
+        }
+        if let Some(l) = v.embedding_fallbacks {
+            cfg.escalation_embedding_fallbacks = fb(l);
         }
     }
     if let Some(v) = raw.browser {
@@ -680,6 +875,18 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
         }
         if let Some(n) = v.port {
             cfg.browser_cdp_port = n.max(1);
+        }
+        for p in v.policy {
+            let mode = p
+                .mode
+                .as_deref()
+                .and_then(BrowserPolicyMode::parse)
+                .unwrap_or(BrowserPolicyMode::Attach);
+            cfg.browser_policies.push(BrowserPolicy {
+                browser: p.browser.unwrap_or_default(),
+                profile_dir: p.profile_dir.unwrap_or_default(),
+                mode,
+            });
         }
     }
     Ok(cfg)
@@ -748,6 +955,7 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     }
     out.push_str("\n[overlay]\n");
     out.push_str(&format!("enabled = {}\n", cfg.overlay_enabled));
+    out.push_str(&format!("operating_popup = {}\n", cfg.operating_popup_enabled));
     out.push_str("\n[preview]\n");
     out.push_str(&format!("enabled = {}\n", cfg.preview_enabled));
     out.push_str("\n[operator]\n");
@@ -789,8 +997,8 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     out.push_str(&format!("enabled = {}\n", cfg.escalation_enabled));
     out.push_str(&format!("provider = \"{}\"\n", esc(&cfg.escalation_provider)));
     out.push_str(&format!("vision_model = \"{}\"\n", esc(&cfg.escalation_vision_model)));
-    out.push_str(&format!("decision_text_model = \"{}\"\n", esc(&cfg.escalation_decision_text_model)));
-    out.push_str(&format!("decision_image_model = \"{}\"\n", esc(&cfg.escalation_decision_image_model)));
+    out.push_str(&format!("decision_model = \"{}\"\n", esc(&cfg.escalation_decision_model)));
+    out.push_str(&format!("image_decision_model = \"{}\"\n", esc(&cfg.escalation_image_decision_model)));
     out.push_str(&format!("embedding_model = \"{}\"\n", esc(&cfg.escalation_embedding_model)));
     out.push_str(&format!("region_only = {}\n", cfg.escalation_region_only));
     out.push_str(&format!(
@@ -798,9 +1006,27 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
         cfg.escalation_trim_threshold_chars
     ));
     out.push_str(&format!(
-        "trim_via_vision = {}\n",
-        cfg.escalation_trim_via_vision
+        "assist_trimming = {}\n",
+        cfg.escalation_assist_trimming
     ));
+    out.push_str(&format!("vision_endpoint = \"{}\"\n", esc(&cfg.escalation_vision_endpoint)));
+    out.push_str(&format!("decision_endpoint = \"{}\"\n", esc(&cfg.escalation_decision_endpoint)));
+    out.push_str(&format!("image_decision_endpoint = \"{}\"\n", esc(&cfg.escalation_image_decision_endpoint)));
+    out.push_str(&format!("embedding_endpoint = \"{}\"\n", esc(&cfg.escalation_embedding_endpoint)));
+    out.push_str(&format!("vision_custom = {}\n", cfg.escalation_vision_custom));
+    out.push_str(&format!("decision_custom = {}\n", cfg.escalation_decision_custom));
+    out.push_str(&format!("image_decision_custom = {}\n", cfg.escalation_image_decision_custom));
+    out.push_str(&format!("embedding_custom = {}\n", cfg.escalation_embedding_custom));
+    let fb_toml = |list: &[EscalationFallback]| -> String {
+        list.iter()
+            .map(|f| format!("{{ model = \"{}\", endpoint = \"{}\", custom = {} }}", esc(&f.model), esc(&f.endpoint), f.custom))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    out.push_str(&format!("vision_fallbacks = [{}]\n", fb_toml(&cfg.escalation_vision_fallbacks)));
+    out.push_str(&format!("decision_fallbacks = [{}]\n", fb_toml(&cfg.escalation_decision_fallbacks)));
+    out.push_str(&format!("image_decision_fallbacks = [{}]\n", fb_toml(&cfg.escalation_image_decision_fallbacks)));
+    out.push_str(&format!("embedding_fallbacks = [{}]\n", fb_toml(&cfg.escalation_embedding_fallbacks)));
     out.push_str(&format!(
         "triggers = [{}]\n",
         cfg.escalation_triggers
@@ -812,6 +1038,12 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     out.push_str("\n[browser]\n");
     out.push_str(&format!("enabled = {}\n", cfg.browser_cdp_enabled));
     out.push_str(&format!("port = {}\n", cfg.browser_cdp_port));
+    for p in &cfg.browser_policies {
+        out.push_str("\n[[browser.policy]]\n");
+        out.push_str(&format!("browser = \"{}\"\n", esc(&p.browser)));
+        out.push_str(&format!("profile_dir = \"{}\"\n", esc(&p.profile_dir)));
+        out.push_str(&format!("mode = \"{}\"\n", p.mode.as_str()));
+    }
     out.push_str("\n[protected]\n");
     out.push_str(&format!("tier1_hard_deny = {}\n", cfg.protected_tier1_hard_deny));
     out.push_str(&format!("quarantine = {}\n", cfg.protected_quarantine));
@@ -914,4 +1146,156 @@ pub fn spawn_watcher(shared: Arc<Shared>, path: PathBuf) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_load_roundtrip_preserves_escalation() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("winmuse-cfg-test-{}.toml", std::process::id()));
+        let mut cfg = Config::default();
+        cfg.auth_token = Some("test-token-123".to_string());
+        cfg.escalation_enabled = true;
+        cfg.escalation_vision_model = "vision/one".to_string();
+        cfg.escalation_vision_endpoint = "http://127.0.0.1:11434/v1".to_string();
+        cfg.escalation_vision_custom = true;
+        cfg.escalation_decision_model = "dec/two".to_string();
+        cfg.escalation_image_decision_model = "dec/img".to_string();
+        cfg.escalation_embedding_endpoint = "https://embed.example/v1".to_string();
+        cfg.escalation_vision_fallbacks = vec![EscalationFallback {
+            model: "fb/one".to_string(),
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            custom: true,
+        }];
+        save(&path, &cfg).unwrap();
+        let loaded = load(&path).expect("saved config must reparse");
+        assert_eq!(loaded.auth_token.as_deref(), Some("test-token-123"));
+        assert_eq!(loaded.escalation_vision_endpoint, "http://127.0.0.1:11434/v1");
+        assert!(loaded.escalation_vision_custom);
+        assert_eq!(loaded.escalation_decision_model, "dec/two");
+        assert_eq!(loaded.escalation_image_decision_model, "dec/img");
+        assert_eq!(loaded.escalation_embedding_endpoint, "https://embed.example/v1");
+        assert_eq!(loaded.escalation_vision_fallbacks.len(), 1);
+        assert_eq!(loaded.escalation_vision_fallbacks[0].model, "fb/one");
+        assert_eq!(loaded.escalation_vision_fallbacks[0].endpoint, "http://127.0.0.1:9/v1");
+        assert!(loaded.escalation_vision_fallbacks[0].custom);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod browser_policy_tests {
+    use super::*;
+
+    #[test]
+    fn policy_mode_parse_cases() {
+        assert_eq!(BrowserPolicyMode::parse("gui_only"), Some(BrowserPolicyMode::GuiOnly));
+        assert_eq!(BrowserPolicyMode::parse("attach"), Some(BrowserPolicyMode::Attach));
+        assert_eq!(
+            BrowserPolicyMode::parse("CDP_PREFERRED"),
+            Some(BrowserPolicyMode::CdpPreferred)
+        );
+        assert_eq!(BrowserPolicyMode::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn policy_for_exact_and_default() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            cfg.policy_for("Chrome", r"C:\Profiles\Agent"),
+            BrowserPolicyMode::Attach
+        );
+        cfg.browser_policies.push(BrowserPolicy {
+            browser: "Chrome".to_string(),
+            profile_dir: r"C:\Profiles\Agent".to_string(),
+            mode: BrowserPolicyMode::GuiOnly,
+        });
+        assert_eq!(
+            cfg.policy_for("chrome", r"c:\profiles\agent"),
+            BrowserPolicyMode::GuiOnly
+        );
+        // Different profile dir: no entry, default attach.
+        assert_eq!(
+            cfg.policy_for("Chrome", r"C:\Profiles\Main"),
+            BrowserPolicyMode::Attach
+        );
+    }
+
+    #[test]
+    fn browser_policies_roundtrip() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("winmuse-cfg-policy-{}.toml", std::process::id()));
+        let mut cfg = Config::default();
+        cfg.browser_policies.push(BrowserPolicy {
+            browser: "Chrome".to_string(),
+            profile_dir: r"C:\Profiles\Agent".to_string(),
+            mode: BrowserPolicyMode::CdpPreferred,
+        });
+        save(&path, &cfg).unwrap();
+        let back = load(&path).expect("saved config must reparse");
+        assert_eq!(back.browser_policies.len(), 1);
+        assert_eq!(back.browser_policies[0].mode, BrowserPolicyMode::CdpPreferred);
+        assert_eq!(back.browser_policies[0].profile_dir, r"C:\Profiles\Agent");
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod fb_custom_tests {
+    use super::*;
+
+    #[test]
+    fn fallback_custom_legacy_default() {
+        // Legacy entries without a custom key derive it from the
+        // endpoint: set endpoint = custom, empty = inherit. This
+        // preserves pre-toggle behavior exactly.
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("winmuse-cfg-fbcustom-{}.toml", std::process::id()));
+        std::fs::write(
+            &path,
+            "[escalation]\nvision_fallbacks = [{ model = \"fb/a\", endpoint = \"http://127.0.0.1:9/v1\" }, { model = \"fb/b\", endpoint = \"\" }]\n",
+        )
+        .unwrap();
+        let cfg = load(&path).expect("legacy config must parse");
+        assert_eq!(cfg.escalation_vision_fallbacks.len(), 2);
+        assert!(cfg.escalation_vision_fallbacks[0].custom);
+        assert!(!cfg.escalation_vision_fallbacks[1].custom);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod fb_position_tests {
+    use super::*;
+
+    #[test]
+    fn fallback_rows_keep_positions_through_save() {
+        // Blank fallback rows persist verbatim so credential
+        // indices never shift across a save (keys are stored by
+        // row position in Credential Manager).
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("winmuse-cfg-fbpos-{}.toml", std::process::id()));
+        let mut cfg = Config::default();
+        cfg.escalation_vision_fallbacks = vec![
+            EscalationFallback {
+                model: String::new(),
+                endpoint: String::new(),
+                custom: false,
+            },
+            EscalationFallback {
+                model: "fb/keyed".to_string(),
+                endpoint: "http://127.0.0.1:9/v1".to_string(),
+                custom: true,
+            },
+        ];
+        save(&path, &cfg).unwrap();
+        let back = load(&path).expect("saved config must reparse");
+        assert_eq!(back.escalation_vision_fallbacks.len(), 2);
+        assert_eq!(back.escalation_vision_fallbacks[1].model, "fb/keyed");
+        assert!(back.escalation_vision_fallbacks[1].custom);
+        let _ = std::fs::remove_file(&path);
+    }
 }
