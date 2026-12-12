@@ -5650,7 +5650,7 @@ impl ServerHandler for CuServer {
             .get::<axum::http::request::Parts>()
             .and_then(|p| p.headers.get("authorization"))
             .and_then(|v| v.to_str().ok())
-            .map(|h| h.strip_prefix("Bearer ").unwrap_or(h).trim().to_string())
+            .map(|h| bearer_token(h).to_string())
             .unwrap_or_default();
         let cred = self
             .shared
@@ -5821,6 +5821,40 @@ pub fn detect_binds(cfg: &Config) -> Vec<(String, u16)> {
 
 /// Constant-time byte comparison for the bearer token, so the
 /// check does not leak how much of a guessed token was right.
+/// The token from an `Authorization` value. The `Bearer` scheme is
+/// case-insensitive (RFC 9110 section 11.4.1), and some clients send
+/// it lowercase; a bare token with no scheme is also accepted.
+fn bearer_token(header: &str) -> &str {
+    let h = header.trim();
+    match h.get(7..).filter(|_| h.get(..7).map_or(false, |s| s.eq_ignore_ascii_case("Bearer "))) {
+        Some(rest) => rest.trim(),
+        None => h,
+    }
+}
+
+/// This machine's tailnet DNS name (e.g. `home.tailxxxx.ts.net`),
+/// from `tailscale status --json`. Needed in the MCP host allowlist
+/// so requests arriving via `tailscale serve` (which preserves the
+/// public hostname in the Host header while proxying to loopback)
+/// are not refused by the transport host check.
+fn tailnet_dns_name() -> Option<String> {
+    let out = std::process::Command::new("tailscale")
+        .args(["status", "--json"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let name = v
+        .get("Self")?
+        .get("DNSName")?
+        .as_str()?
+        .trim_end_matches('.')
+        .to_string();
+    (!name.is_empty()).then_some(name)
+}
+
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -5856,7 +5890,7 @@ async fn auth(
             .headers()
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .map(|h| h.strip_prefix("Bearer ").unwrap_or(h).trim())
+            .map(bearer_token)
             .unwrap_or("");
         let legacy_ok = token
             .as_deref()
@@ -5883,6 +5917,20 @@ async fn auth(
     next.run(req).await
 }
 
+/// Unauthenticated liveness probe (`GET /health`): reports only that
+/// the server is up and its version -- no profile, no token material.
+/// The detailed `health` MCP tool (which does require the token)
+/// reports capture/UIA/config detail.
+async fn http_health(
+    axum::extract::State(shared): axum::extract::State<Arc<Shared>>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "status": "ok",
+        "serving": shared.control.running.load(std::sync::atomic::Ordering::Relaxed),
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
 /// Build the axum app for one serving run (fresh MCP sessions per
 /// run; clients re-initialize after a stop/start).
 pub fn build_router(shared: Arc<Shared>, host: &str, port: u16) -> axum::Router {
@@ -5903,6 +5951,13 @@ pub fn build_router(shared: Arc<Shared>, host: &str, port: u16) -> axum::Router 
             allowed_hosts.push(format!("{t}:{port}"));
         }
     }
+    // Requests via `tailscale serve` arrive with the public tailnet
+    // hostname as Host while proxying to 127.0.0.1; without this the
+    // transport refuses them (403) even with a valid token.
+    if let Some(dns) = tailnet_dns_name() {
+        allowed_hosts.push(dns.clone());
+        allowed_hosts.push(format!("{dns}:{port}"));
+    }
     http_config.allowed_hosts = allowed_hosts;
     // File-transfer chunks (C8) ride inside JSON: a 16 MiB write
     // chunk is ~22 MiB of base64. The transport default (4 MiB)
@@ -5918,9 +5973,15 @@ pub fn build_router(shared: Arc<Shared>, host: &str, port: u16) -> axum::Router 
         Arc::new(LocalSessionManager::default()),
         http_config,
     );
-    axum::Router::new()
+    let authed = axum::Router::<Arc<Shared>>::new()
         .nest_service("/mcp", service)
-        .layer(axum::middleware::from_fn_with_state(shared, auth))
+        .layer(axum::middleware::from_fn_with_state(shared.clone(), auth));
+    authed
+        .merge(
+            axum::Router::<Arc<Shared>>::new()
+                .route("/health", axum::routing::get(http_health)),
+        )
+        .with_state(shared)
 }
 #[cfg(test)]
 mod fg_tests {
@@ -5934,6 +5995,18 @@ mod fg_tests {
             foreground_title: hwnd.map(|_| "T".to_string()),
             foreground_process: hwnd.map(|_| "a.exe".to_string()),
         }
+    }
+
+    #[test]
+    fn bearer_token_cases() {
+        assert_eq!(bearer_token("Bearer abc123"), "abc123");
+        assert_eq!(bearer_token("bearer abc123"), "abc123");
+        assert_eq!(bearer_token("BEARER  abc123 "), "abc123");
+        assert_eq!(bearer_token("abc123"), "abc123");
+        assert_eq!(bearer_token("  abc123  "), "abc123");
+        assert_eq!(bearer_token(""), "");
+        assert_eq!(bearer_token("Bearer"), "Bearer");
+        assert_eq!(bearer_token("Bearerx abc"), "Bearerx abc");
     }
 
     #[test]

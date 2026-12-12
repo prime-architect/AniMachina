@@ -359,6 +359,12 @@ method (§8.2). No application is hardcoded anywhere in the server.
   permissions failure, regardless of what the client attempts.
 - Tokens are issued, listed, and revoked in the tray settings; values are
   shown once at issue and stored hashed.
+- The legacy `Authorization` scheme match is case-insensitive. An
+  unauthenticated `GET /health` liveness route reports only serving
+  state and version; the detailed `health` tool stays on `/mcp`
+  behind the token. The MCP host allowlist includes the machine's
+  tailnet DNS name so `tailscale serve` HTTPS proxying to loopback
+  is accepted, not refused as a foreign Host.
 
 ### 6.4 Protected paths (the walled garden)
 

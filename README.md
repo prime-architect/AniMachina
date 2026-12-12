@@ -393,6 +393,14 @@ can stand in for it.
   reach — start Tailscale and restart winmuse, or pin the address
   with `[server] host` in the config. Also make sure no other
   program is holding port 18081.
+- **`401` on every request.** That is correct without a token:
+  send `Authorization: Bearer <token>` (the token from Settings,
+  saved with Save, or `client.py --token ...`). `GET /health`
+  needs no token and returns `{"status":"ok",...}`; the detailed
+  health report is the `health` MCP tool on `/mcp`.
+- **`403` over the `https://*.ts.net` Serve address.** Fixed by
+  allowing the tailnet DNS hostname in the MCP host check; if you
+  see it, restart winmuse so the running build picks it up.
 - **Every action returns `REFUSED`.** The active profile is
   `observe`, or (in `guided`) the target app is not on the
   allowlist. `operation_status` reports the live profile and

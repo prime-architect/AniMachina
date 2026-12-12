@@ -243,7 +243,7 @@ const EN: Txt = Txt {
     token_gen: "Generate",
     token_clear: "Clear",
     token_note: "A bearer token is required to serve, unless loopback-only mode is enabled below. Clients send: Authorization: Bearer <token>.",
-    token_client: "Client: client.py --token <your token> (the token itself is not shown here)",
+    token_client: "Client: client.py --token <your token>. Generate makes a new token (not saved yet); use Copy to put it in your client, then Save. The token itself is not shown here.",
     tokens_heading: "Scoped client tokens",
     tokens_note: "Extra tokens, each capped at its own profile (the server profile above still caps every token). Only a hash is stored; the value is shown once when issued. Changes apply without a restart.",
     token_name_label: "Name:",
@@ -1659,6 +1659,9 @@ impl eframe::App for SettingsApp {
                     }
                     if ui.button(t.token_clear).clicked() {
                         self.token.clear();
+                    }
+                    if ui.add_enabled(!self.token.trim().is_empty(), egui::Button::new(t.token_copy)).clicked() {
+                        ui.ctx().copy_text(self.token.trim().to_string());
                     }
                 });
                 ui.label(t.token_note);
