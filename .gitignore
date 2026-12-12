@@ -10,7 +10,6 @@ desktop.ini
 .venv/
 .vscode/
 *.pdb
-
 # Test artifacts and scratch (not part of the build)
 patch_*.py
 probe_*.py
@@ -25,3 +24,7 @@ winmuse-*-backup-*
 coverage/
 /*.png
 /*.exe
+CHANGES.md
+SANITIZATION-REPORT.md
+SECURITY.md
+winmuse-addendum-3.md
