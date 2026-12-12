@@ -409,6 +409,8 @@ pub struct Shared {
     pub transfers: crate::transfers::TransferRegistry,
     /// Scoped client token store (C7).
     pub tokens: crate::tokens::TokenStore,
+    /// OAuth clients and issued tokens (integrated MCP OAuth).
+    pub oauth: crate::oauth::OAuthStore,
     /// Fallback session counter when no transport id is visible.
     pub anon_seq: AtomicU64,
     /// Raw texts of trimmed tool results by result id, with the
@@ -518,6 +520,7 @@ impl Shared {
             tokio_handle: Mutex::new(None),
             transfers: crate::transfers::TransferRegistry::new(),
             tokens: crate::tokens::TokenStore::new(crate::tokens::store_path()),
+            oauth: crate::oauth::OAuthStore::new(crate::oauth::store_path()),
             anon_seq: AtomicU64::new(0),
             trim_store: Mutex::new(Default::default()),
             trim_seq: AtomicU64::new(0),

@@ -84,6 +84,10 @@ default_method = "sendinput"
 # serve_loopback = false  (set to stop also binding 127.0.0.1)
 # loopback_only = true  (explicit opt-in: bind 127.0.0.1 only and
 # make the bearer token optional)
+# public_url = "https://home.tailxxxx.ts.net"  (canonical base URL
+# for MCP OAuth discovery: issuer and protected-resource metadata.
+# Empty derives it from the Tailscale DNS name, else the primary
+# bind. The Settings GUI field carries the same value.)
 
 [overlay]
 # The operation overlay (glow frame + toast). Default OFF in the

@@ -171,6 +171,12 @@ pub struct Config {
     /// the tailnet address keeps working. Default true. Ignored when
     /// loopback_only is set or the primary is already loopback/any.
     pub serve_loopback: bool,
+    /// [server] public_url: canonical public base URL used for MCP
+    /// OAuth discovery (issuer and protected-resource metadata),
+    /// e.g. https://home.tail0.ts.net. None = derive it: the
+    /// Tailscale DNS name over HTTPS when present, else the
+    /// primary bind address.
+    pub server_public_url: Option<String>,
     /// [overlay] presentation settings.
     pub overlay_enabled: bool,
     pub operating_popup_enabled: bool,
@@ -294,6 +300,7 @@ impl Default for Config {
             server_port: None,
             loopback_only: false,
             serve_loopback: true,
+            server_public_url: None,
             // Fork change (spec section 2): overlay and preview are
             // retained but default OFF; the app lives in the tray
             // unless the user opens it.
@@ -426,6 +433,7 @@ struct RawServer {
     port: Option<u16>,
     loopback_only: Option<bool>,
     serve_loopback: Option<bool>,
+    public_url: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -660,6 +668,10 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
         if let Some(b) = sv.serve_loopback {
             cfg.serve_loopback = b;
         }
+        cfg.server_public_url = sv
+            .public_url
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
     }
     if let Some(ov) = raw.overlay {
         if let Some(b) = ov.enabled {
@@ -976,7 +988,7 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     out.push_str(&format!("frames_enabled = {}\n", cfg.audit_frames));
     out.push_str(&format!("frame_max_count = {}\n", cfg.audit_frame_max));
     out.push_str(&format!("max_bytes = {}\n", cfg.audit_max_bytes));
-    if cfg.server_host.is_some() || cfg.server_port.is_some() || cfg.loopback_only || !cfg.serve_loopback {
+    if cfg.server_host.is_some() || cfg.server_port.is_some() || cfg.loopback_only || !cfg.serve_loopback || cfg.server_public_url.is_some() {
         out.push_str("\n[server]\n");
         if let Some(h) = &cfg.server_host {
             out.push_str(&format!("host = \"{}\"\n", esc(h)));
@@ -989,6 +1001,9 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
         }
         if !cfg.serve_loopback {
             out.push_str("serve_loopback = false\n");
+        }
+        if let Some(u) = &cfg.server_public_url {
+            out.push_str(&format!("public_url = \"{}\"\n", esc(u)));
         }
     }
     out.push_str("\n[overlay]\n");

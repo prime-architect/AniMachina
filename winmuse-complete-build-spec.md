@@ -359,6 +359,21 @@ method (§8.2). No application is hardcoded anywhere in the server.
   permissions failure, regardless of what the client attempts.
 - Tokens are issued, listed, and revoked in the tray settings; values are
   shown once at issue and stored hashed.
+- MCP clients can also negotiate a token instead of being
+  pre-loaded with one: the server is its own OAuth 2.1
+  authorization server. Unauthenticated `/mcp` requests answer
+  `401` with a `WWW-Authenticate` header naming protected-resource
+  metadata (RFC 9728); the metadata documents are served at
+  `/.well-known/oauth-protected-resource[/mcp]` and
+  `/.well-known/oauth-authorization-server`. Clients register
+  dynamically (public clients, no secret), the operator approves
+  the client and one profile scope (observe/guided/full) on a
+  browser consent page, and the code exchange is PKCE S256 only.
+  Access tokens live one hour with a rotating 30-day refresh
+  token; only hashes are stored (`oauth.toml`). The canonical
+  issuer/resource base URL is `[server] public_url` when set,
+  else the Tailscale DNS name over HTTPS, else the primary bind.
+  Static legacy and scoped tokens remain accepted as a fallback.
 - The legacy `Authorization` scheme match is case-insensitive. An
   unauthenticated `GET /health` liveness route reports only serving
   state and version; the detailed `health` tool stays on `/mcp`

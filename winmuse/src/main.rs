@@ -39,6 +39,7 @@ mod server;
 mod state;
 mod status;
 mod tokens;
+mod oauth;
 mod transfers;
 mod escalation;
 mod tray;

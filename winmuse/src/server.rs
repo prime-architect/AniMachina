@@ -5682,6 +5682,7 @@ impl ServerHandler for CuServer {
             .shared
             .tokens
             .resolve(&presented)
+            .or_else(|| self.shared.oauth.resolve(&presented))
             .unwrap_or_else(crate::tokens::Credential::legacy);
         let result = tokio::task::spawn_blocking(move || {
             server.dispatch(&name, arguments.as_ref(), &move || ct.is_cancelled(), &session_key, &cred)
@@ -5933,23 +5934,36 @@ async fn auth(
         let legacy_ok = token
             .as_deref()
             .map_or(false, |t| ct_eq(presented.as_bytes(), t.as_bytes()));
-        let scoped_ok = shared.tokens.resolve(presented).is_some();
+        let scoped_ok = shared.tokens.resolve(presented).is_some()
+            || shared.oauth.resolve(presented).is_some();
         if !legacy_ok && !scoped_ok {
-            let none_configured =
-                token.is_none() && shared.tokens.records().is_empty();
-            return (
-                if none_configured {
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE
-                } else {
-                    axum::http::StatusCode::UNAUTHORIZED
-                },
-                if none_configured {
-                    "server misconfigured: no auth_token is set and no scoped tokens are issued (refusing unauthenticated requests)\n"
-                } else {
-                    "unauthorized: a bearer token is required\n"
-                },
-            )
-                .into_response();
+            let none_configured = token.is_none()
+                && shared.tokens.records().is_empty()
+                && shared.oauth.is_empty();
+            let (status, body) = if none_configured {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "server misconfigured: no auth_token is set and no scoped tokens are issued (refusing unauthenticated requests)\n",
+                )
+            } else {
+                (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    "unauthorized: a bearer token is required\n",
+                )
+            };
+            let mut resp = (status, body).into_response();
+            // MCP OAuth discovery (RFC 9728): point clients at the
+            // protected-resource metadata so they can negotiate a
+            // token instead of requiring a manually pasted secret.
+            let header = {
+                let cfg = shared.config.read().unwrap();
+                www_authenticate(&cfg, !presented.trim().is_empty())
+            };
+            if let Ok(v) = axum::http::HeaderValue::from_str(&header) {
+                resp.headers_mut()
+                    .insert(axum::http::header::WWW_AUTHENTICATE, v);
+            }
+            return resp;
         }
     }
     let resp = next.run(req).await;
@@ -5972,6 +5986,529 @@ async fn http_health(
         "version": env!("CARGO_PKG_VERSION"),
     }))
 }
+
+// ---------------------------------------------------------------------------
+// Integrated OAuth 2.1 authorization server (MCP token negotiation).
+// Discovery documents, dynamic client registration, a browser consent
+// page, and the token/revocation endpoints live in the same router as
+// /mcp but outside the bearer-token auth layer. Issued tokens resolve
+// through the same Credential profile caps as static scoped tokens.
+// ---------------------------------------------------------------------------
+
+/// Canonical public base URL for OAuth discovery: the configured
+/// [server] public_url, else the Tailscale DNS name over HTTPS,
+/// else the primary bind address of this serving run.
+fn public_base_url(cfg: &Config) -> String {
+    if let Some(u) = &cfg.server_public_url {
+        let u = u.trim().trim_end_matches('/');
+        if !u.is_empty() {
+            return u.to_string();
+        }
+    }
+    if let Some(dns) = tailnet_dns_name() {
+        return format!("https://{dns}");
+    }
+    let port = std::env::var("WINMUSE_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .or(cfg.server_port)
+        .unwrap_or(18081);
+    let host = cfg
+        .server_host
+        .clone()
+        .or_else(|| tailnet_ipv4())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    format!("http://{host}:{port}")
+}
+
+fn mcp_resource_url(cfg: &Config) -> String {
+    format!("{}/mcp", public_base_url(cfg))
+}
+
+/// RFC 9728 challenge for 401 responses: points clients at the
+/// protected-resource metadata so they can negotiate a token.
+fn www_authenticate(cfg: &Config, invalid_token: bool) -> String {
+    let meta = format!(
+        "{}/.well-known/oauth-protected-resource/mcp",
+        public_base_url(cfg)
+    );
+    let mut value = format!(
+        "Bearer resource_metadata=\"{meta}\", scope=\"observe guided full\""
+    );
+    if invalid_token {
+        value = format!(
+            "Bearer error=\"invalid_token\", resource_metadata=\"{meta}\", scope=\"observe guided full\""
+        );
+    }
+    value
+}
+
+fn oauth_error_response(err: crate::oauth::OAuthError) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let status = axum::http::StatusCode::from_u16(err.status)
+        .unwrap_or(axum::http::StatusCode::BAD_REQUEST);
+    (
+        status,
+        axum::Json(serde_json::json!({
+            "error": err.error,
+            "error_description": err.description,
+        })),
+    )
+        .into_response()
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn redirect_response(uri: &str, params: &[(&str, &str)]) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let sep = if uri.contains('?') { '&' } else { '?' };
+    let mut location = uri.to_string();
+    for (i, (k, v)) in params.iter().enumerate() {
+        location.push(if i == 0 { sep } else { '&' });
+        location.push_str(&pct_encode(k));
+        location.push('=');
+        location.push_str(&pct_encode(v));
+    }
+    let mut resp = axum::http::StatusCode::FOUND.into_response();
+    if let Ok(v) = axum::http::HeaderValue::from_str(&location) {
+        resp.headers_mut().insert(axum::http::header::LOCATION, v);
+    }
+    resp
+}
+
+async fn http_protected_resource_metadata(
+    axum::extract::State(shared): axum::extract::State<Arc<Shared>>,
+) -> axum::Json<serde_json::Value> {
+    let cfg = shared.config.read().unwrap();
+    axum::Json(serde_json::json!({
+        "resource": mcp_resource_url(&cfg),
+        "authorization_servers": [public_base_url(&cfg)],
+        "scopes_supported": crate::oauth::SCOPES_SUPPORTED,
+        "bearer_methods_supported": ["header"],
+        "resource_name": "winmuse",
+    }))
+}
+
+async fn http_authorization_server_metadata(
+    axum::extract::State(shared): axum::extract::State<Arc<Shared>>,
+) -> axum::Json<serde_json::Value> {
+    let cfg = shared.config.read().unwrap();
+    let base = public_base_url(&cfg);
+    axum::Json(serde_json::json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/oauth/authorize"),
+        "token_endpoint": format!("{base}/oauth/token"),
+        "registration_endpoint": format!("{base}/oauth/register"),
+        "revocation_endpoint": format!("{base}/oauth/revoke"),
+        "response_types_supported": ["code"],
+        "response_modes_supported": ["query"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "scopes_supported": crate::oauth::SCOPES_SUPPORTED,
+        "token_endpoint_auth_methods_supported": ["none"],
+        "revocation_endpoint_auth_methods_supported": ["none"],
+    }))
+}
+
+async fn http_oauth_register(
+    axum::extract::State(shared): axum::extract::State<Arc<Shared>>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let err = |desc: &str| {
+        oauth_error_response(crate::oauth::OAuthError::invalid_request(desc.to_string()))
+    };
+    if let Some(m) = body.get("token_endpoint_auth_method").and_then(|v| v.as_str()) {
+        if m != "none" {
+            return err("only public clients are supported (token_endpoint_auth_method=none)");
+        }
+    }
+    let Some(uris) = body.get("redirect_uris").and_then(|v| v.as_array()) else {
+        return err("redirect_uris is required");
+    };
+    let redirect_uris: Vec<String> = uris
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+        .collect();
+    if redirect_uris.len() != uris.len() {
+        return err("redirect_uris must be an array of strings");
+    }
+    let client_name = body
+        .get("client_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let scope = body.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+    match shared.oauth.register_client(client_name, &redirect_uris, scope) {
+        Ok(rec) => (
+            axum::http::StatusCode::CREATED,
+            axum::Json(serde_json::json!({
+                "client_id": rec.client_id,
+                "client_name": rec.client_name,
+                "redirect_uris": rec.redirect_uris,
+                "scope": rec.scope,
+                "token_endpoint_auth_method": "none",
+                "client_id_issued_at": rec.created_at,
+            })),
+        )
+            .into_response(),
+        Err(e) => oauth_error_response(e),
+    }
+}
+
+struct AuthorizeParams {
+    client: crate::oauth::ClientRecord,
+    redirect_uri: String,
+    code_challenge: String,
+    requested_max: crate::config::Profile,
+    scope_raw: String,
+    state: String,
+}
+
+fn authorize_error_redirect(
+    redirect_uri: &str,
+    error: &str,
+    description: &str,
+    state: &str,
+) -> axum::response::Response {
+    let mut params: Vec<(&str, &str)> =
+        vec![("error", error), ("error_description", description)];
+    if !state.is_empty() {
+        params.push(("state", state));
+    }
+    redirect_response(redirect_uri, &params)
+}
+
+/// Validate authorize parameters. client_id and redirect_uri are
+/// validated before any redirect error is produced, so errors
+/// are never redirected to an untrusted URI.
+fn validate_authorize(
+    shared: &Shared,
+    params: &std::collections::HashMap<String, String>,
+) -> Result<AuthorizeParams, axum::response::Response> {
+    use axum::response::IntoResponse;
+    let bad_request = |text: String| {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::response::Html(format!("<html><body><p>{}</p></body></html>", html_escape(&text))),
+        )
+            .into_response()
+    };
+    let client_id = params.get("client_id").map(|s| s.as_str()).unwrap_or("");
+    let Some(client) = shared.oauth.client(client_id) else {
+        return Err(bad_request("unknown or missing client_id".into()));
+    };
+    let redirect_uri = params
+        .get("redirect_uri")
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    if !client.redirect_uris.iter().any(|u| u == redirect_uri) {
+        return Err(bad_request(
+            "redirect_uri is not registered for this client".into(),
+        ));
+    }
+    let state = params.get("state").cloned().unwrap_or_default();
+    let scope_raw = params.get("scope").cloned().unwrap_or_default();
+    let response_type = params.get("response_type").map(|s| s.as_str()).unwrap_or("");
+    if response_type != "code" {
+        return Err(authorize_error_redirect(
+            redirect_uri,
+            "unsupported_response_type",
+            "only response_type=code is supported",
+            &state,
+        ));
+    }
+    let challenge = params
+        .get("code_challenge")
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    let method = params
+        .get("code_challenge_method")
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    if challenge.is_empty() || method != "S256" {
+        return Err(authorize_error_redirect(
+            redirect_uri,
+            "invalid_request",
+            "code_challenge with code_challenge_method=S256 is required",
+            &state,
+        ));
+    }
+    let requested = match crate::oauth::requested_profile(&scope_raw) {
+        Ok(r) => r,
+        Err(e) => {
+            return Err(authorize_error_redirect(
+                redirect_uri,
+                e.error,
+                &e.description,
+                &state,
+            ))
+        }
+    };
+    Ok(AuthorizeParams {
+        requested_max: crate::oauth::profile_for_scopes(&requested),
+        client,
+        redirect_uri: redirect_uri.to_string(),
+        code_challenge: challenge.to_string(),
+        scope_raw,
+        state,
+    })
+}
+
+async fn http_oauth_authorize_form(
+    axum::extract::State(shared): axum::extract::State<Arc<Shared>>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let p = match validate_authorize(&shared, &params) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let rank = |prof: crate::config::Profile| match prof {
+        crate::config::Profile::Observe => 0,
+        crate::config::Profile::Guided => 1,
+        crate::config::Profile::Full => 2,
+    };
+    let mut radios = String::new();
+    for prof in [
+        crate::config::Profile::Observe,
+        crate::config::Profile::Guided,
+        crate::config::Profile::Full,
+    ] {
+        if rank(prof) > rank(p.requested_max) {
+            continue;
+        }
+        let checked = if prof == p.requested_max { " checked" } else { "" };
+        let label = match prof {
+            crate::config::Profile::Observe => "observe (read-only)",
+            crate::config::Profile::Guided => "guided (actions with guardrails)",
+            crate::config::Profile::Full => "full (unrestricted)",
+        };
+        radios.push_str(&format!(
+            "<label><input type=\"radio\" name=\"profile\" value=\"{}\"{}> {}</label><br>",
+            crate::oauth::scope_for_profile(prof),
+            checked,
+            label
+        ));
+    }
+    let hidden = |name: &str, value: &str| {
+        format!(
+            "<input type=\"hidden\" name=\"{}\" value=\"{}\">",
+            name,
+            html_escape(value)
+        )
+    };
+    let body = format!(
+        "<!DOCTYPE html><html><head><title>winmuse authorization</title></head><body>\
+         <h1>Authorize MCP client</h1>\
+         <p><strong>{}</strong> is asking to control this PC through winmuse.</p>\
+         <form method=\"post\" action=\"/oauth/authorize\">\
+         {} {} {} {} {} {} {}\
+         <p>Access level for this client:</p>{}\
+         <p><button type=\"submit\" name=\"decision\" value=\"approve\">Approve</button> \
+         <button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></p>\
+         </form></body></html>",
+        html_escape(&p.client.client_name),
+        hidden("client_id", &p.client.client_id),
+        hidden("redirect_uri", &p.redirect_uri),
+        hidden("code_challenge", &p.code_challenge),
+        hidden("code_challenge_method", "S256"),
+        hidden("response_type", "code"),
+        hidden("scope", &p.scope_raw),
+        hidden("state", &p.state),
+        radios,
+    );
+    axum::response::Html(body).into_response()
+}
+
+async fn http_oauth_authorize_submit(
+    axum::extract::State(shared): axum::extract::State<Arc<Shared>>,
+    axum::extract::Form(form): axum::extract::Form<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let p = match validate_authorize(&shared, &form) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let decision = form.get("decision").map(|s| s.as_str()).unwrap_or("");
+    if decision != "approve" {
+        return authorize_error_redirect(
+            &p.redirect_uri,
+            "access_denied",
+            "the operator denied this request",
+            &p.state,
+        );
+    }
+    let rank = |prof: crate::config::Profile| match prof {
+        crate::config::Profile::Observe => 0,
+        crate::config::Profile::Guided => 1,
+        crate::config::Profile::Full => 2,
+    };
+    let chosen_raw = form.get("profile").map(|s| s.as_str()).unwrap_or("");
+    let chosen = crate::oauth::parse_scope(chosen_raw).unwrap_or(p.requested_max);
+    if rank(chosen) > rank(p.requested_max) {
+        return authorize_error_redirect(
+            &p.redirect_uri,
+            "invalid_scope",
+            "approved scope exceeds the requested scope",
+            &p.state,
+        );
+    }
+    match shared.oauth.issue_code(
+        &p.client.client_id,
+        &p.redirect_uri,
+        &p.code_challenge,
+        chosen,
+    ) {
+        Ok(code) => {
+            let mut params: Vec<(&str, &str)> = vec![("code", &code)];
+            if !p.state.is_empty() {
+                params.push(("state", &p.state));
+            }
+            redirect_response(&p.redirect_uri, &params)
+        }
+        Err(e) => authorize_error_redirect(&p.redirect_uri, e.error, &e.description, &p.state),
+    }
+}
+
+fn resource_accepted(shared: &Shared, resource: Option<&String>) -> bool {
+    let Some(resource) = resource else {
+        return true;
+    };
+    let cfg = shared.config.read().unwrap();
+    let base = public_base_url(&cfg);
+    let r = resource.trim().trim_end_matches('/');
+    r == mcp_resource_url(&cfg) || r == base
+}
+
+async fn http_oauth_token(
+    axum::extract::State(shared): axum::extract::State<Arc<Shared>>,
+    axum::extract::Form(form): axum::extract::Form<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let get = |k: &str| form.get(k).map(|s| s.as_str()).unwrap_or("");
+    if !resource_accepted(&shared, form.get("resource")) {
+        return oauth_error_response(crate::oauth::OAuthError::invalid_target(
+            "resource does not match this server",
+        ));
+    }
+    let grant_type = get("grant_type");
+    let pair = match grant_type {
+        "authorization_code" => {
+            let client_id = get("client_id");
+            if client_id.is_empty() {
+                return oauth_error_response(crate::oauth::OAuthError::invalid_client(
+                    "client_id is required",
+                ));
+            }
+            match shared.oauth.exchange_code(
+                get("code"),
+                client_id,
+                get("redirect_uri"),
+                get("code_verifier"),
+            ) {
+                Ok(p) => p,
+                Err(e) => return oauth_error_response(e),
+            }
+        }
+        "refresh_token" => {
+            let client_id = get("client_id");
+            let client_opt = if client_id.is_empty() {
+                None
+            } else {
+                Some(client_id)
+            };
+            match shared.oauth.refresh(get("refresh_token"), client_opt) {
+                Ok(p) => p,
+                Err(e) => return oauth_error_response(e),
+            }
+        }
+        "" => {
+            return oauth_error_response(crate::oauth::OAuthError::invalid_request(
+                "grant_type is required",
+            ))
+        }
+        other => {
+            return oauth_error_response(crate::oauth::OAuthError::unsupported_grant_type(
+                format!("grant_type '{other}' is not supported"),
+            ))
+        }
+    };
+    axum::Json(serde_json::json!({
+        "access_token": pair.access_token,
+        "token_type": "Bearer",
+        "expires_in": pair.expires_in,
+        "refresh_token": pair.refresh_token,
+        "scope": crate::oauth::scope_for_profile(pair.profile),
+    }))
+    .into_response()
+}
+
+async fn http_oauth_revoke(
+    axum::extract::State(shared): axum::extract::State<Arc<Shared>>,
+    axum::extract::Form(form): axum::extract::Form<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if let Some(token) = form.get("token") {
+        let client_id = form.get("client_id").map(|s| s.as_str());
+        shared.oauth.revoke(token, client_id);
+    }
+    axum::http::StatusCode::OK.into_response()
+}
+
+fn oauth_router(shared: Arc<Shared>) -> axum::Router<Arc<Shared>> {
+    axum::Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource",
+            axum::routing::get(http_protected_resource_metadata),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            axum::routing::get(http_protected_resource_metadata),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            axum::routing::get(http_authorization_server_metadata),
+        )
+        .route(
+            "/.well-known/openid-configuration",
+            axum::routing::get(http_authorization_server_metadata),
+        )
+        .route("/oauth/register", axum::routing::post(http_oauth_register))
+        .route(
+            "/oauth/authorize",
+            axum::routing::get(http_oauth_authorize_form)
+                .post(http_oauth_authorize_submit),
+        )
+        .route("/oauth/token", axum::routing::post(http_oauth_token))
+        .route("/oauth/revoke", axum::routing::post(http_oauth_revoke))
+        .with_state(shared)
+}
+
 
 /// Build the axum app for one serving run (fresh MCP sessions per
 /// run; clients re-initialize after a stop/start).
@@ -6023,6 +6560,7 @@ pub fn build_router(shared: Arc<Shared>, host: &str, port: u16) -> axum::Router 
             axum::Router::<Arc<Shared>>::new()
                 .route("/health", axum::routing::get(http_health)),
         )
+        .merge(oauth_router(shared.clone()))
         .with_state(shared)
 }
 #[cfg(test)]

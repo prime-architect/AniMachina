@@ -112,6 +112,7 @@ struct Txt {
     serve_loopback: &'static str,
     server_host_label: &'static str,
     server_port_label: &'static str,
+    server_public_url_label: &'static str,
     server_bind_note: &'static str,
     overlay_heading: &'static str,
     overlay_enable: &'static str,
@@ -203,6 +204,7 @@ const JA: Txt = Txt {
     serve_loopback: "Also serve on loopback (127.0.0.1) for local clients / Tailscale Serve",
     server_host_label: "Bind host (empty = auto Tailscale):",
     server_port_label: "Port (empty = 18081):",
+    server_public_url_label: "Public URL (empty = auto, for MCP OAuth):",
     server_bind_note: "Host may be 127.0.0.1, a Tailscale 100.x address, or 0.0.0.0 (all interfaces; bearer token still required outside loopback-only). Bind changes apply after Stop/Start server in the tray, or a restart.",
     overlay_heading: "オーバーレイ",
     overlay_enable: "操作中オーバーレイ（発光フレームのみ）を表示する",
@@ -294,6 +296,7 @@ const EN: Txt = Txt {
     serve_loopback: "Also serve on loopback (127.0.0.1) for local clients / Tailscale Serve",
     server_host_label: "Bind host (empty = auto Tailscale):",
     server_port_label: "Port (empty = 18081):",
+    server_public_url_label: "Public URL (empty = auto, for MCP OAuth):",
     server_bind_note: "Host may be 127.0.0.1, a Tailscale 100.x address, or 0.0.0.0 (all interfaces; bearer token still required outside loopback-only). Bind changes apply after Stop/Start server in the tray, or a restart.",
     overlay_heading: "Overlay",
     overlay_enable: "Show the operation overlay (glow frame)",
@@ -427,6 +430,7 @@ struct SettingsApp {
     serve_loopback: bool,
     server_host: String,
     server_port: String,
+    server_public_url: String,
     overlay_enabled: bool,
     operating_popup_enabled: bool,
     preview_enabled: bool,
@@ -721,6 +725,7 @@ impl SettingsApp {
             serve_loopback: cfg.serve_loopback,
             server_host: cfg.server_host.clone().unwrap_or_default(),
             server_port: cfg.server_port.map(|p| p.to_string()).unwrap_or_default(),
+            server_public_url: cfg.server_public_url.clone().unwrap_or_default(),
             overlay_enabled: cfg.overlay_enabled,
             operating_popup_enabled: cfg.operating_popup_enabled,
             preview_enabled: cfg.preview_enabled,
@@ -967,6 +972,8 @@ impl SettingsApp {
         let sh = self.server_host.trim().to_string();
         cfg.server_host = if sh.is_empty() { None } else { Some(sh) };
         cfg.server_port = self.server_port.trim().parse::<u16>().ok().filter(|p| *p != 0);
+        let pu = self.server_public_url.trim().trim_end_matches('/').to_string();
+        cfg.server_public_url = if pu.is_empty() { None } else { Some(pu) };
         cfg.overlay_enabled = self.overlay_enabled;
         cfg.operating_popup_enabled = self.operating_popup_enabled;
         cfg.preview_enabled = self.preview_enabled;
@@ -1680,6 +1687,10 @@ impl eframe::App for SettingsApp {
                 ui.horizontal(|ui| {
                     ui.label(t.server_port_label);
                     ui.add(egui::TextEdit::singleline(&mut self.server_port).desired_width(80.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t.server_public_url_label);
+                    ui.add(egui::TextEdit::singleline(&mut self.server_public_url).desired_width(260.0));
                 });
                 ui.label(t.server_bind_note);
 
