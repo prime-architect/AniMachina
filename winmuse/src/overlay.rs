@@ -338,7 +338,7 @@ fn run(shared: Arc<Shared>) {
         f9_was_down = f9_down || f9_hit;
         esc_was_down = esc_down || esc_hit;
 
-        let mut popup_on = read_cfg(&shared).operating_popup_enabled;
+        let popup_on = read_cfg(&shared).operating_popup_enabled;
         let want = {
             // Read the config value BEFORE taking the op lock and
             // drop the guard at the semicolon: holding op while

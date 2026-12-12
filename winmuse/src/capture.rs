@@ -485,11 +485,10 @@ unsafe fn dxgi_grab_monitor_unsafe(mon: &MonitorInfo) -> Result<image::RgbaImage
             }
         }
     }
-    // Device creation uses the default adapter (see
-    // dxgi_create_device), so one attempt per matched output is
-    // enough. Outputs on a non-default adapter may reject
-    // duplication with E_INVALIDARG; the caller then falls back
-    // to a GDI region capture for that monitor.
+    // The device must be created on the output's own adapter:
+    // duplication rejects a device from another adapter with
+    // E_INVALIDARG (multi-GPU systems). One attempt per matched
+    // output, each on its own adapter.
     for (target_ai, target_name, target_output) in &outputs {
         let adapter: windows::Win32::Graphics::Dxgi::IDXGIAdapter = {
             use windows::core::Interface;
@@ -524,7 +523,7 @@ unsafe fn dxgi_grab_monitor_unsafe(mon: &MonitorInfo) -> Result<image::RgbaImage
 }
 
 fn dxgi_create_device(
-    _adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter,
+    adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter,
 ) -> Result<
     (
         windows::Win32::Graphics::Direct3D11::ID3D11Device,
@@ -534,7 +533,7 @@ fn dxgi_create_device(
 > {
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D::{
-        D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+        D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
@@ -546,9 +545,12 @@ fn dxgi_create_device(
     let mut context: Option<ID3D11DeviceContext> = None;
     let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
     unsafe {
+        // An explicit adapter requires DRIVER_TYPE_UNKNOWN;
+        // HARDWARE with an adapter, or the default adapter for
+        // an output on another GPU, fails duplication.
         D3D11CreateDevice(
-            None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
-            D3D_DRIVER_TYPE_HARDWARE,
+            Some(adapter),
+            D3D_DRIVER_TYPE_UNKNOWN,
             windows::Win32::Foundation::HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             Some(&feature_levels),

@@ -511,7 +511,9 @@ def main():
     mons = (data or {}).get("monitors", [])
     h.report(
         "w6-edid",
-        bool(mons) and all(m.get("identity") for m in mons),
+        bool(mons) and all(m.get("identity") for m in mons)
+        and all(m.get("identity") != m.get("device") for m in mons)
+        and all(m.get("identity_certain") for m in mons),
         f"monitors={len(mons)} identities={[m.get('identity') for m in mons][:4]}",
     )
 

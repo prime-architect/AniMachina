@@ -147,13 +147,18 @@ pub fn parse_edid_identity(edid: &[u8]) -> Option<String> {
     })
 }
 
-/// Split a DISPLAY_DEVICE DeviceID
-/// (`MONITOR\<hw>\{guid}\<tail>`) into hardware id and tail.
-/// Pure.
+/// Split a monitor DISPLAY_DEVICE DeviceID into hardware
+/// id and instance tail. Two shapes occur in the wild:
+/// `MONITOR\<hw>\{guid}\<tail>` and `MONITOR\<hw>\<tail>`.
+/// The tail is the registry instance segment under
+/// Enum\DISPLAY\<hw>. Adapter DeviceIDs (PCI...) are not
+/// monitor ids and return None. Pure.
 fn parse_device_id(device_id: &str) -> Option<(String, String)> {
     let parts: Vec<&str> = device_id.split('\\').collect();
     if parts.len() >= 4 {
         Some((parts[1].to_string(), parts[3].to_string()))
+    } else if parts.len() == 3 && parts[0].eq_ignore_ascii_case("MONITOR") {
+        Some((parts[1].to_string(), parts[2].to_string()))
     } else {
         None
     }
@@ -246,11 +251,94 @@ fn edid_for_device(hw_id: &str, tail: &str) -> Option<Vec<u8>> {
     found
 }
 
-/// Device name -> stable identity for every enumerated
-/// display adapter output (EDID where reachable, else the
-/// device-id vendor instance).
+/// GDI device name -> (EDID hardware id, registry instance)
+/// from the DisplayConfig target device path
+/// (`\\\\?\\DISPLAY#<hw>#<instance>#{guid}`). This is the
+/// mapping EnumDisplayDevices cannot give: it ties a GDI
+/// name (\\.\\DISPLAY11) to the exact Enum\\DISPLAY
+/// instance whose EDID belongs to that physical output, so
+/// two identical panels stay distinct.
+fn display_config_instances() -> HashMap<String, (String, String)> {
+    use windows::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+        QDC_ONLY_ACTIVE_PATHS,
+    };
+    let mut out = HashMap::new();
+    unsafe {
+        let (mut n_paths, mut n_modes) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut n_paths,
+            &mut n_modes,
+        )
+        .0 != 0
+        {
+            return out;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n_paths as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); n_modes as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut n_paths,
+            paths.as_mut_ptr(),
+            &mut n_modes,
+            modes.as_mut_ptr(),
+            None,
+        )
+        .0 != 0
+        {
+            return out;
+        }
+        paths.truncate(n_paths as usize);
+        for path in &paths {
+            let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            src.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            };
+            if DisplayConfigGetDeviceInfo(&mut src.header) != 0 {
+                continue;
+            }
+            let gdi_name = wide_to_string(&src.viewGdiDeviceName);
+            let mut tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            tgt.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            };
+            if DisplayConfigGetDeviceInfo(&mut tgt.header) != 0 {
+                continue;
+            }
+            let device_path = wide_to_string(&tgt.monitorDevicePath);
+            // \\?\DISPLAY#SAM76DF#5&26ab65c&0&UID4609#{guid}
+            let segs: Vec<&str> = device_path.split('#').collect();
+            if segs.len() >= 3 && !gdi_name.is_empty() {
+                out.insert(
+                    gdi_name,
+                    (segs[1].to_string(), segs[2].to_string()),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Device name -> (stable identity, adapter description)
+/// for every enumerated display. Monitors are enumerated
+/// through their adapter (EnumDisplayDevicesW with the
+/// adapter name), because only the monitor-level DeviceID
+/// carries the MONITOR\\<hw>\\<instance> identity the EDID
+/// registry lookup keys on; adapter-level DeviceIDs are PCI
+/// ids and never resolve to an EDID identity.
 fn device_identities() -> HashMap<String, (String, String)> {
     let mut map = HashMap::new();
+    let dc_instances = display_config_instances();
     let mut i = 0u32;
     loop {
         let mut dd = DISPLAY_DEVICEW::default();
@@ -269,18 +357,53 @@ fn device_identities() -> HashMap<String, (String, String)> {
         }
         i += 1;
         let name = wide_to_string(&dd.DeviceName);
-        let did = wide_to_string(&dd.DeviceID);
-        if name.is_empty() || did.is_empty() {
+        if name.is_empty() {
             continue;
         }
-        let identity = parse_device_id(&did)
-            .and_then(|(hw, tail)| {
+        let adapter_desc = wide_to_string(&dd.DeviceString);
+        // Exact instance from DisplayConfig when available.
+        if let Some((hw, instance)) = dc_instances.get(&name) {
+            let identity = edid_for_device(hw, instance)
+                .and_then(|edid| parse_edid_identity(&edid))
+                .unwrap_or_else(|| format!("{hw}\\{instance}"));
+            map.insert(name, (identity, adapter_desc));
+            continue;
+        }
+        // Monitor level for this adapter (fallback).
+        let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut j = 0u32;
+        let mut identity: Option<String> = None;
+        loop {
+            let mut md = DISPLAY_DEVICEW::default();
+            md.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+            let mok = unsafe {
+                EnumDisplayDevicesW(
+                    PCWSTR(name_w.as_ptr()),
+                    j,
+                    &mut md,
+                    0,
+                )
+                .as_bool()
+            };
+            if !mok {
+                break;
+            }
+            j += 1;
+            let did = wide_to_string(&md.DeviceID);
+            if did.is_empty() {
+                continue;
+            }
+            identity = parse_device_id(&did).and_then(|(hw, tail)| {
                 edid_for_device(&hw, &tail)
                     .and_then(|edid| parse_edid_identity(&edid))
                     .or_else(|| Some(format!("{hw}\\{tail}")))
-            })
-            .unwrap_or_else(|| name.clone());
-        map.insert(name, (identity, wide_to_string(&dd.DeviceString)));
+            });
+            if identity.is_some() {
+                break;
+            }
+        }
+        let identity = identity.unwrap_or_else(|| name.clone());
+        map.insert(name, (identity, adapter_desc));
     }
     map
 }
