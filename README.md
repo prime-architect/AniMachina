@@ -395,6 +395,10 @@ idle, blue = operating, amber = waiting for local arm, red =
 cancelled. Its menu offers Settings, Start/Stop serving, the audit
 log, the config folder, and Quit. Double-clicking the icon — or
 launching `winmuse.exe` again while it is resident — opens Settings.
+If Explorer's notification area is not ready yet when winmuse
+starts at logon, or Explorer restarts later, the icon re-adds
+itself automatically; no restart of winmuse is needed to get the
+tray (and its Start/Stop control) back.
 
 `winmuse.exe settings` opens the Settings GUI directly (from a
 repo checkout: `.\winmuse\target\release\winmuse.exe settings`). It edits the
@@ -470,10 +474,12 @@ can stand in for it.
   no tailnet address was found when winmuse started and it fell
   back to loopback, which no other machine can reach. A serve
   start with an automatic bind waits up to 15 seconds for the
-  Tailscale adapter before falling back, so this means Tailscale
-  was down or still starting — start Tailscale and restart
-  winmuse (tray Stop/Start is enough), or pin the address with
-  `[server] host` in the config. Also make sure no other program
+  Tailscale adapter before falling back, and if the adapter
+  appears later the server rebinds to the dual binds on its own
+  within seconds. So a start that stays loopback-only means
+  Tailscale was down when winmuse started — bring Tailscale up
+  and it heals itself, or pin the address with `[server] host`
+  in the config. Also make sure no other program
   is holding port 18081.
 - **`401` on every request.** That is correct without a token.
   Either complete the OAuth browser approval (Path A in step 4),
@@ -487,11 +493,13 @@ can stand in for it.
   host check refused the public hostname. The allowlist is built
   at serve start from the bind host, the detected tailnet address
   and DNS name, and the `[server] public_url` host, with a brief
-  retry if Tailscale does not answer yet. Older builds probed
-  Tailscale once, so a start that raced Tailscale coming up locked
-  the public name out until the next restart. Update and use tray
-  Stop/Start (or restart winmuse) so the running build rebuilds
-  the router. Note the signature: no token returns `401`, a valid
+  retry if Tailscale does not answer yet. Builds before the
+  cold-logon self-heal probed Tailscale once, so a start that
+  raced Tailscale coming up locked the public name out until the
+  next restart; a server left loopback-only by that race now
+  rebinds dual (rebuilding this allowlist) automatically once
+  the tailnet address appears. Note the signature: no token
+  returns `401`, a valid
   token returns `403`, because the host check runs after auth.
 - **Every action returns `REFUSED`.** The active profile is
   `observe`, or (in `guided`) the target app is not on the

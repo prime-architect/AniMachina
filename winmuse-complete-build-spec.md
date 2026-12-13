@@ -51,7 +51,9 @@ any Windows machine that can run it, installed fresh by a stranger.
 
 - **One process:** a single Rust executable, resident in the system tray.
   It shows in the tray/taskbar and opens its window only when the operator
-  opens it.
+  opens it. The tray icon is self-healing at cold logon: if the shell's
+  notification area does not accept it yet, or Explorer restarts
+  and drops it, winmuse retries and re-adds it automatically.
 - **MCP server** over a local endpoint (the tailnet address and
   loopback are bound at the same time by default (auto primary:
   the tailnet address, loopback added second), so local clients and
@@ -67,7 +69,10 @@ any Windows machine that can run it, installed fresh by a stranger.
   reload; when the bind is automatic (no explicit host set and
   loopback-only off), each serve start waits up to 15 seconds for
   the Tailscale adapter to appear before falling back to loopback
-  with the `no Tailscale address found` warning), authenticated by bearer
+  with the `no Tailscale address found` warning; if the adapter
+  appears after that fallback, the supervisor rebinds to the
+  dual binds automatically within seconds, instead of staying
+  loopback-only until a manual restart), authenticated by bearer
   token (§6.3). The server is **client-agnostic**: any MCP client — any
   model, any harness that can invoke MCP tools — can drive it, and
   nothing in the tool surface, protocol behavior, or results assumes a
@@ -413,12 +418,15 @@ method (§8.2). No application is hardcoded anywhere in the server.
   `[server] public_url` host (each bare and with the bind port),
   so direct tailnet access and `tailscale serve` HTTPS proxying
   to loopback are accepted, not refused as a foreign Host. The
-  DNS name is probed with a brief retry: a one-shot probe that
-  races Tailscale startup previously locked the server's own
-  public name out of the list until the next restart, which
-  surfaced as `403` on `/mcp` only (valid token; `/health` and
-  discovery unaffected, since they are not behind the transport
-  host check).
+  DNS name is probed with a brief retry, and a serve start that
+  fell back to loopback because the tailnet address was missing
+  (automatic bind only) rebinds dual automatically when the
+  address appears, rebuilding the router and this allowlist. A
+  one-shot probe that races Tailscale startup in older builds
+  locked the server's own public name out of the list until the
+  next restart, which surfaced as `403` on `/mcp` only (valid
+  token; `/health` and discovery unaffected, since they are not
+  behind the transport host check).
 
 ### 6.4 Protected paths (the walled garden)
 

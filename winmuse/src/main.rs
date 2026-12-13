@@ -126,12 +126,51 @@ fn spawn_open_settings_listener() {
     });
 }
 
+/// True when the operator explicitly chose the bind host (env
+/// or config): such binds are deliberate, never wait for the
+/// Tailscale adapter, and never rebind when it appears.
+fn explicit_host_configured(cfg: &config::Config) -> bool {
+    cfg.server_host.is_some()
+        || std::env::var("WINMUSE_HOST")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+}
+
 /// Start/stop the HTTP server according to the tray's desired
 /// state. Each start re-reads the live config for the bind address
 /// and builds a fresh router (fresh MCP sessions).
 async fn supervise(shared: Arc<state::Shared>) {
     let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut active_binds: Vec<(String, u16)> = Vec::new();
+    let mut last_rebind_check = std::time::Instant::now();
     loop {
+        // Cold-logon self-heal: if we started loopback-only
+        // because the Tailscale adapter was not up yet and it
+        // has since appeared, rebind dual instead of staying
+        // loopback-only (with a stale host allowlist) until a
+        // manual restart. Deliberate loopback-only and
+        // explicit-host binds never take this path.
+        if !handles.is_empty() && last_rebind_check.elapsed() >= Duration::from_secs(2) {
+            last_rebind_check = std::time::Instant::now();
+            let cfg = shared.config.read().unwrap().clone();
+            let ip = server::tailnet_ipv4();
+            if server::should_rebind_missing_tailnet(
+                &cfg,
+                explicit_host_configured(&cfg),
+                &active_binds,
+                ip.as_deref(),
+            ) {
+                tracing::warn!(
+                    "Tailscale address appeared after start; rebinding from loopback-only to dual binds"
+                );
+                for h in handles.drain(..) {
+                    h.abort();
+                }
+                active_binds.clear();
+                shared.control.running.store(false, Ordering::Relaxed);
+                *shared.listen.write().unwrap() = None;
+            }
+        }
         let want = shared.control.desired.load(Ordering::Relaxed);
         match (want, !handles.is_empty()) {
             (true, false) => {
@@ -156,10 +195,7 @@ async fn supervise(shared: Arc<state::Shared>) {
                     // until the next manual restart. An explicit
                     // host (env or config) or loopback-only mode
                     // never waits: those binds are deliberate.
-                    let explicit_host = cfg.server_host.is_some()
-                        || std::env::var("WINMUSE_HOST")
-                            .map(|v| !v.is_empty())
-                            .unwrap_or(false);
+                    let explicit_host = explicit_host_configured(&cfg);
                     if !cfg.loopback_only
                         && !explicit_host
                         && binds.iter().all(|(h, _)| h == "127.0.0.1")
@@ -205,6 +241,7 @@ async fn supervise(shared: Arc<state::Shared>) {
                     } else {
                         *shared.listen.write().unwrap() = Some(addrs.join(", "));
                         shared.control.running.store(true, Ordering::Relaxed);
+                        active_binds = binds.clone();
                     }
                 }
             }
@@ -212,6 +249,7 @@ async fn supervise(shared: Arc<state::Shared>) {
                 for h in handles.drain(..) {
                     h.abort();
                 }
+                active_binds.clear();
                 shared.control.running.store(false, Ordering::Relaxed);
                 *shared.listen.write().unwrap() = None;
                 tracing::info!("winmuse serving stopped");

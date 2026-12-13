@@ -27,7 +27,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, KillTimer,
-    PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    TrackPopupMenu, TranslateMessage,
     HICON, ICONINFO, MSG, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_RIGHTBUTTON, WNDCLASSEXW,
     WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER,
 };
@@ -52,6 +53,10 @@ struct Ctx {
     shared: Arc<Shared>,
     icon: HICON,
     state_key: String,
+    /// Whether the shell currently holds our icon. False at
+    /// cold logon until Explorer's notification area accepts
+    /// the ADD; refresh_icon retries until it does.
+    icon_added: bool,
     /// Configured hotkey spec currently registered (A3), if any.
     hotkey_str: Option<String>,
     hotkey_registered: bool,
@@ -63,6 +68,17 @@ unsafe impl Send for Ctx {}
 unsafe impl Sync for Ctx {}
 
 static CTX: OnceLock<std::sync::Mutex<Ctx>> = OnceLock::new();
+
+static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
+
+/// The Explorer "TaskbarCreated" broadcast, registered once.
+/// Explorer sends it after (re)creating the taskbar; every tray
+/// icon is dropped at that point and must be re-added.
+fn taskbar_created_msg() -> u32 {
+    *TASKBAR_CREATED.get_or_init(|| unsafe {
+        RegisterWindowMessageW(windows::core::w!("TaskbarCreated"))
+    })
+}
 
 fn ctx() -> std::sync::MutexGuard<'static, Ctx> {
     CTX.get().unwrap().lock().unwrap()
@@ -414,9 +430,29 @@ fn sync_hotkey(hwnd: HWND) {
     }
 }
 
+/// The next Shell_NotifyIcon operation for the current state:
+/// ADD until the shell holds the icon, MODIFY only after that.
+/// A failed ADD (notification area not ready at logon) or a
+/// failed MODIFY (Explorer restarted and dropped the icon)
+/// flips the state back to ADD on the next refresh, and
+/// TaskbarCreated does the same immediately.
+#[derive(Debug, PartialEq, Eq)]
+enum IconOp {
+    Add,
+    Modify,
+}
+
+fn icon_op(added: bool) -> IconOp {
+    if added {
+        IconOp::Modify
+    } else {
+        IconOp::Add
+    }
+}
+
 fn refresh_icon(hwnd: HWND) {
     sync_hotkey(hwnd);
-    let (key, icon, tip) = {
+    let (key, icon, tip, added) = {
         let c = ctx();
         let serving = c.shared.control.running.load(Ordering::Relaxed);
         let state = op_state_name(&c.shared);
@@ -435,16 +471,44 @@ fn refresh_icon(hwnd: HWND) {
             last_action_name(&c.shared).unwrap_or_default(),
             holder.as_deref().unwrap_or("")
         );
-        if key == c.state_key {
+        if key == c.state_key && c.icon_added {
             return;
         }
+        let added = c.icon_added;
         let icon = make_icon(state_color(state, serving));
         let tip = tip_text(state, serving, &profile, last.as_deref(), holder.as_deref());
-        (key, icon, tip)
+        (key, icon, tip, added)
     };
     let data = notify_data(hwnd, icon, &tip);
     unsafe {
-        if !Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() { tracing::error!("tray: Shell_NotifyIconW(NIM_MODIFY) failed"); }
+        match icon_op(added) {
+            IconOp::Add => {
+                let ok = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
+                if ok {
+                    let mut vdata = notify_data(hwnd, icon, &tip);
+                    vdata.Anonymous.uVersion = 4; // NOTIFYICON_VERSION_4
+                    let _ = Shell_NotifyIconW(NIM_SETVERSION, &vdata);
+                    tracing::warn!("tray: icon added after retry");
+                    ctx().icon_added = true;
+                } else if Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() {
+                    // ADD refused because the shell already holds
+                    // this icon (duplicate add attempt): the probe
+                    // MODIFY both detects that and refreshes it.
+                    ctx().icon_added = true;
+                } else {
+                    tracing::error!("tray: Shell_NotifyIconW(NIM_ADD) failed; will retry");
+                    ctx().icon_added = false;
+                }
+            }
+            IconOp::Modify => {
+                if !Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() {
+                    // The shell dropped the icon (Explorer
+                    // restart) or never held it: re-add next tick.
+                    tracing::error!("tray: Shell_NotifyIconW(NIM_MODIFY) failed; will re-add");
+                    ctx().icon_added = false;
+                }
+            }
+        }
     }
     let mut c = ctx();
     let old = std::mem::replace(&mut c.icon, icon);
@@ -587,6 +651,18 @@ unsafe extern "system" fn wndproc(
             refresh_icon(hwnd);
             LRESULT(0)
         }
+        x if x != 0 && x == taskbar_created_msg() => {
+            // Explorer (re)created the taskbar: every tray icon
+            // was dropped with the old shell. Force a re-add
+            // even if nothing else about the icon changed.
+            {
+                let mut c = ctx();
+                c.icon_added = false;
+                c.state_key.clear();
+            }
+            refresh_icon(hwnd);
+            LRESULT(0)
+        }
         x if x == CALLBACK_MSG => {
             // NOTIFYICON_VERSION_4 packs the event in the low word
             // of lparam and the icon id in the high word.
@@ -626,6 +702,7 @@ pub fn spawn(shared: Arc<Shared>) {
         shared,
         icon: HICON::default(),
         state_key: String::new(),
+        icon_added: false,
         hotkey_str: None,
         hotkey_registered: false,
     }));
@@ -689,12 +766,22 @@ pub fn spawn(shared: Arc<Shared>) {
             c.icon = icon;
         }
         let data = notify_data(hwnd, icon, &tip);
-        if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() { tracing::error!("tray: Shell_NotifyIconW(NIM_ADD) failed"); }
-        // Version 4 behavior (event packed in the low word of
-        // lparam), matching the modern notification area.
-        let mut vdata = notify_data(hwnd, icon, &tip);
-        vdata.Anonymous.uVersion = 4; // NOTIFYICON_VERSION_4
-        let _ = Shell_NotifyIconW(NIM_SETVERSION, &vdata);
+        let added = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
+        if added {
+            // Version 4 behavior (event packed in the low word of
+            // lparam), matching the modern notification area.
+            let mut vdata = notify_data(hwnd, icon, &tip);
+            vdata.Anonymous.uVersion = 4; // NOTIFYICON_VERSION_4
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &vdata);
+            ctx().icon_added = true;
+        } else {
+            // Explorer's notification area may not exist yet at
+            // cold logon. refresh_icon retries the ADD on its
+            // timer and on TaskbarCreated, so the miss self-heals
+            // instead of leaving the tray without an icon (and
+            // without its Stop/Start control) for the session.
+            tracing::error!("tray: Shell_NotifyIconW(NIM_ADD) failed; will retry");
+        }
         let _ = SetTimer(Some(hwnd), TIMER_ID, 500, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -715,6 +802,15 @@ mod tests {
     fn px(p: &[u8], x: usize, y: usize) -> [u8; 4] {
         let i = (y * ICON_SIZE + x) * 4;
         [p[i], p[i + 1], p[i + 2], p[i + 3]]
+    }
+
+    #[test]
+    fn icon_op_adds_until_shell_accepts() {
+        // Cold logon: the first ADD can fail because Explorer's
+        // notification area is not ready yet. The state must
+        // keep retrying ADD, never settle into MODIFY-only.
+        assert_eq!(icon_op(false), IconOp::Add);
+        assert_eq!(icon_op(true), IconOp::Modify);
     }
 
     #[test]

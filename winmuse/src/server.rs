@@ -5846,6 +5846,28 @@ pub fn detect_binds(cfg: &Config) -> Vec<(String, u16)> {
     binds
 }
 
+/// True when a running server is loopback-only only because the
+/// tailnet address was missing at start (not a deliberate
+/// loopback-only or explicit-host config) and the address has now
+/// appeared, so the supervisor should rebind to the dual binds.
+/// At cold logon the Tailscale adapter can take longer than the
+/// start-up wait; without this check the loopback-only bind and
+/// its host allowlist (built at router build time, before the
+/// DNS name existed) would lock in for the whole session, and
+/// every machine restart would need a manual Stop/Start repair.
+pub fn should_rebind_missing_tailnet(
+    cfg: &Config,
+    explicit_host: bool,
+    active: &[(String, u16)],
+    tailnet_ip: Option<&str>,
+) -> bool {
+    !cfg.loopback_only
+        && !explicit_host
+        && tailnet_ip.is_some()
+        && !active.is_empty()
+        && active.iter().all(|(h, _)| h == "127.0.0.1")
+}
+
 /// Constant-time byte comparison for the bearer token, so the
 /// check does not leak how much of a guessed token was right.
 /// The token from an `Authorization` value. The `Bearer` scheme is
@@ -6698,6 +6720,56 @@ mod fg_tests {
         assert!(!bind_allowed("0.0.0.0", false));
         assert!(!bind_allowed("192.168.1.5", false));
         assert!(bind_allowed("192.168.1.5", true));
+    }
+
+    #[test]
+    fn rebind_when_tailnet_appears_after_loopback_start() {
+        let cfg = crate::config::Config::default();
+        let loopback_binds = vec![("127.0.0.1".to_string(), 18081)];
+        let dual_binds = vec![
+            ("100.97.244.83".to_string(), 18081),
+            ("127.0.0.1".to_string(), 18081),
+        ];
+        // Missing at start, present now: rebind to dual.
+        assert!(should_rebind_missing_tailnet(
+            &cfg,
+            false,
+            &loopback_binds,
+            Some("100.97.244.83")
+        ));
+        // Still missing: keep serving loopback and recheck later.
+        assert!(!should_rebind_missing_tailnet(
+            &cfg, false, &loopback_binds, None
+        ));
+        // Deliberate loopback-only never rebinds.
+        let mut lo = crate::config::Config::default();
+        lo.loopback_only = true;
+        assert!(!should_rebind_missing_tailnet(
+            &lo,
+            false,
+            &loopback_binds,
+            Some("100.97.244.83")
+        ));
+        // An explicit host is deliberate and never waits or rebinds.
+        assert!(!should_rebind_missing_tailnet(
+            &cfg,
+            true,
+            &loopback_binds,
+            Some("100.97.244.83")
+        ));
+        // Already dual binds: nothing to repair.
+        assert!(!should_rebind_missing_tailnet(
+            &cfg,
+            false,
+            &dual_binds,
+            Some("100.97.244.83")
+        ));
+        assert!(!should_rebind_missing_tailnet(
+            &cfg,
+            false,
+            &[],
+            Some("100.97.244.83")
+        ));
     }
 
     #[test]
