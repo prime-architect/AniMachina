@@ -566,6 +566,15 @@ activity (keyboard/mouse recency):
 
 Read-only tools are never gated. Gate decisions and confirmed takeovers
 are audit-logged.
+Lock detection is separate from recency: the foreground
+process is the primary signal (LockApp.exe or LogonUI.exe is
+foreground only on the lock/logon screen), cross-checked
+against the Winlogon input desktop. OpenInputDesktop returns
+the Default desktop for server threads even while locked
+(live probe 2026-12-14), so it can corroborate but never
+veto. Either positive signal counts as locked, disagreements
+log a throttled warning, and a locked session refuses GUI
+actions under auto regardless of idle time.
 An explicit `operation_begin` adds a second, prompt-based layer
 on the same activity signal: an active operator is asked on
 screen to hand over control before the operation arms (§7.2),
@@ -1814,7 +1823,7 @@ path produced it.
 
 | Code | Meaning | Legitimate next step |
 |---|---|---|
-| `user_active` | The activity gate (§7.1) refused input: the operator used the machine recently. | Wait for idleness, or retry with `confirm_takeover`. |
+| `user_active` | The activity gate (§7.1) refused input: the operator used the machine recently, or the session is locked (§7.1). | Wait for idleness or unlock, or retry with `confirm_takeover`. |
 | `user_declined_handoff` | The operator present at the PC clicked Cancel on the handoff prompt (§7.2); `operation_begin` failed with this typed error and no control was taken. | Stop asking for now; do not retry the begin unchanged. |
 | `suspended` | The operator has suspended agent input (§7.3). | Read-only work continues; wait for the operator to resume. |
 | `controlled_by_other` | Another client session holds the input lock (§7.5); the holder is named. | Wait, or work read-only. |
