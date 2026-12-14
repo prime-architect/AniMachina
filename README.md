@@ -338,6 +338,13 @@ Options:
   "waiting for your OK" overlay; the person at the PC presses **F9**
   to arm the operation (ESC denies it). Until armed, actions return
   `REFUSED`.
+- `handoff_prompt` (default `"auto"`) — `[overlay]` keys
+  `handoff_prompt`, `handoff_idle_threshold_s` (60),
+  `handoff_timeout_s` (30), and `handoff_cooldown_s` (300)
+  control the on-screen ask before an explicit
+  `operation_begin` arms control. It runs before the F9 arm
+  above when both are on. `"off"` restores the legacy begin
+  with no prompt.
 - **Audit log** — every tool call is appended as one JSON line to
   `%LOCALAPPDATA%\winmuse\audit.jsonl` with the profile and the
   decision (`ok` / `refused` / `cancelled`). `type_text` and
@@ -349,8 +356,8 @@ Options:
 - Waits (A1): `wait_for_window`, `wait_for_text`, `wait_for_change` and `wait_for_process` block server-side until the condition holds or the timeout expires. A timeout returns a fresh capture. The client never polls screenshots to notice completion. OCR text matching is exact with a confusable-folding fallback (`1`, `l`, and `i` are equivalent, so a common OCR misread cannot fail a wait), and OCR wait timeouts report `last_ocr_text`: what OCR actually saw.
 - Foreground truth (A2): every capture and snapshot names the real foreground window. Every input result reports whether the intended target actually held the foreground, and flags a mismatch.
 - Operator override (A3): the tray icon shows idle, acting, and suspended states plus the last action. The default hotkey `ctrl+alt+f8` suspends input instantly (configurable); read-only tools keep working unless `suspend_scope = "all_actions"`. The `health` tool reports the current `suspended` state.
-- User-activity gate (A5): with `gui_gate = "auto"`, GUI input refuses while the person at the PC was active within `gui_gate_idle_seconds` (default 60), unless the caller passes `confirm_takeover = true`. Modes: `auto`, `on`, `always_confirm`, `off`.
-- On-screen indicator (A6): a glow frame appears on every driven display and the operating popup shows during operations for the duration of an input sequence, naming the controlling session. It never takes focus. By default (`[overlay] mode = "input_only"`) the glow — and the top-centre “Press ESC to cancel • <hotkey> to pause” hint banner under it — shows only while physical input is delivered; `mode = "always"` is the legacy any-operation glow, `mode = "off"` hides both (`enabled = false` wins over every mode). JSON results also arrive as MCP `structuredContent` beside the unchanged text block, and tool definitions declare `outputSchema` (`screenshot`/`shell_list` excepted).
+- User-activity gate (A5): with `gui_gate = "auto"`, GUI input refuses while the person at the PC was active within `gui_gate_idle_seconds` (default 60), unless the caller passes `confirm_takeover = true`. Modes: `auto`, `on`, `always_confirm`, `off`. Separately, an explicit `operation_begin` asks an active operator through the handoff prompt instead of refusing silently; see the operation section above.
+- On-screen indicator (A6): a glow frame appears on every driven display and the operating popup shows during operations for the duration of an input sequence, naming the controlling session. It never takes focus. By default (`[overlay] mode = "input_only"`) the glow — and the top-centre “Press ESC to cancel • <hotkey> to pause” hint banner under it — shows only while physical input is delivered; `mode = "always"` is the legacy any-operation glow, `mode = "off"` hides both (`enabled = false` wins over every mode). JSON results also arrive as MCP `structuredContent` beside the unchanged text block, and tool definitions declare `outputSchema` (`screenshot`/`shell_list` excepted). The handoff prompt is the one exception that takes focus, briefly, so the person at the PC can answer it.
 - Visual audit (A4): actions log small before/after JPEG frames with a retention cap; `audit_export` renders the log as one HTML replay.
 
 ## Robustness additions

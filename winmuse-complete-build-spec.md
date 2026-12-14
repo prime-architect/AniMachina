@@ -566,6 +566,10 @@ activity (keyboard/mouse recency):
 
 Read-only tools are never gated. Gate decisions and confirmed takeovers
 are audit-logged.
+An explicit `operation_begin` adds a second, prompt-based layer
+on the same activity signal: an active operator is asked on
+screen to hand over control before the operation arms (§7.2),
+rather than being refused silently.
 
 ### 7.2 On-screen agent-activity indicator
 
@@ -1811,6 +1815,7 @@ path produced it.
 | Code | Meaning | Legitimate next step |
 |---|---|---|
 | `user_active` | The activity gate (§7.1) refused input: the operator used the machine recently. | Wait for idleness, or retry with `confirm_takeover`. |
+| `user_declined_handoff` | The operator present at the PC clicked Cancel on the handoff prompt (§7.2); `operation_begin` failed with this typed error and no control was taken. | Stop asking for now; do not retry the begin unchanged. |
 | `suspended` | The operator has suspended agent input (§7.3). | Read-only work continues; wait for the operator to resume. |
 | `controlled_by_other` | Another client session holds the input lock (§7.5); the holder is named. | Wait, or work read-only. |
 | `stale_ref` | A reference, mark, or display target no longer resolves (§8.1, §8.4, §9.1). | Take a fresh snapshot or capture. |
