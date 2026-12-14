@@ -892,7 +892,7 @@ fn output_schema_for(name: &str) -> Option<std::sync::Arc<serde_json::Map<String
     let v = match name {
         "operation_status" => json!({"type": "object", "properties": {
             "active": {"type": "boolean"}, "cancelled": {"type": "boolean"},
-            "overlay_visible": {"type": "boolean"}}}),
+            "overlay_visible": {"type": "boolean"}, "handoff_prompt_shown": {"type": "boolean"}, "handoff_result": {"type": ["string", "null"]}, "handoff_idle_seconds": {"type": ["number", "null"]}}}),
         "health" => json!({"type": "object", "properties": {
             "version": {"type": "string"}, "capture_backend": {"type": "string"}}}),
         "list_dir" => json!({"type": "object", "properties": {
@@ -922,7 +922,7 @@ fn output_schema_for(name: &str) -> Option<std::sync::Arc<serde_json::Map<String
         let mut tools = vec![
             Tool::new(
                 "operation_begin",
-                "Begin an operation session: clears any ESC cancellation and shows the on-screen overlay (blue glow frame + toast) so the user can see that muse is operating. With the default overlay_mode=input_only the glow appears only while physical input is delivered; overlay_mode=always keeps the legacy any-operation glow. Call before a run of actions.",
+                "Begin an operation session: clears any ESC cancellation and shows the on-screen overlay (blue glow frame + toast) so the user can see that muse is operating. With the default overlay_mode=input_only the glow appears only while physical input is delivered; overlay_mode=always keeps the legacy any-operation glow. Call before a run of actions. Under guided/full with handoff_prompt auto (the default), operation_begin first asks the PC user on screen when they are active; declining fails with error user_declined_handoff, and not answering within handoff_timeout_s proceeds automatically.",
                 schema(json!({"type": "object", "properties": {
                     "label": {"type": "string", "default": ""}}})),
             ),
@@ -6448,6 +6448,26 @@ impl CuServer {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                let handoff = crate::handoff::run_gate(
+                    &self.shared,
+                    cfg,
+                    eff_profile.as_str(),
+                    &label,
+                );
+                if handoff.result == "declined" {
+                    return (
+                        CallToolResult::error(vec![ContentBlock::text(
+                            json!({
+                                "error": "user_declined_handoff",
+                                "detail": "The PC user declined the winmuse handoff prompt; the operation was not begun and no control was taken.",
+                                "handoff_idle_seconds": handoff.idle_seconds,
+                                "handoff_prompt_shown": handoff.shown,
+                            })
+                            .to_string(),
+                        )]),
+                        "refused",
+                    );
+                }
                 if cfg.require_local_arm {
                     let mut op = self.shared.op.lock().unwrap();
                     op.cancelled = false;
@@ -6533,6 +6553,10 @@ impl CuServer {
                 // operation_status: reap first so a dead/idle
                 // owner's operation never reports as still active.
                 self.shared.reap_operation_at(std::time::Instant::now());
+                let handoff_snap = self.shared.handoff_snapshot();
+                let handoff_shown = handoff_snap.as_ref().map_or(false, |h| h.shown);
+                let handoff_result = handoff_snap.as_ref().map(|h| h.result.clone());
+                let handoff_idle = handoff_snap.and_then(|h| h.idle_seconds);
                 let op = self.shared.op.lock().unwrap();
                 let pv = self.shared.preview.lock().unwrap();
                 (
@@ -6553,6 +6577,9 @@ impl CuServer {
                         },
                         "input_active": op.input_active,
                         "hint_banner_visible": op.hint_banner_visible,
+                        "handoff_prompt_shown": handoff_shown,
+                        "handoff_result": handoff_result,
+                        "handoff_idle_seconds": handoff_idle,
                         "overlay_mode": cfg.overlay_mode,
                         "shown_mode": op.shown_mode.map(|m| m.as_str()),
                         "hwnd": op.hwnd,

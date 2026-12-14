@@ -103,6 +103,17 @@ enabled = false
 # Top-centre "ESC to cancel / hotkey to pause" hint banner shown
 # while the glow is on. Default true.
 # input_hint_banner = true
+# User-presence handoff prompt at operation_begin: when the PC
+# user is active (idle below the threshold), winmuse first asks
+# on screen whether to hand over control. "auto" (default)
+# prompts when active; "off" never prompts (legacy behaviour).
+# No answer within the timeout proceeds automatically; Cancel
+# fails the begin with user_declined_handoff. An approval
+# suppresses further prompts for the cooldown window.
+# handoff_prompt = "auto"
+# handoff_idle_threshold_s = 60
+# handoff_timeout_s = 30
+# handoff_cooldown_s = 300
 
 [preview]
 # The action preview window (top-right; shows what the agent just

@@ -401,6 +401,14 @@ pub struct SessionInfo {
     pub peer: Option<Peer<RoleServer>>,
 }
 
+/// The most recent user-presence handoff decision.
+#[derive(Clone, Debug)]
+pub struct HandoffRecord {
+    pub shown: bool,
+    pub result: String,
+    pub idle_seconds: Option<f64>,
+}
+
 pub struct Shared {
     pub scale: Mutex<ScaleState>,
     pub op: Mutex<OpState>,
@@ -470,6 +478,11 @@ pub struct Shared {
     /// Last browser snapshot references (D1): ref id -> CDP
     /// backendDOMNodeId. Replaced wholesale by each browser_snapshot.
     pub browser_refs: Mutex<std::collections::HashMap<String, (String, i64)>>,
+    /// Last handoff gate decision at operation_begin (see handoff.rs).
+    pub handoff_last: Mutex<Option<HandoffRecord>>,
+    /// When the handoff was last approved (explicitly or by
+    /// timeout); prompts are suppressed for the cooldown window.
+    pub handoff_approved_at: Mutex<Option<Instant>>,
 }
 
 /// One flattened snapshot node kept for diffing (C5).
@@ -595,6 +608,8 @@ impl Shared {
             trim_store: Mutex::new(Default::default()),
             trim_seq: AtomicU64::new(0),
             browser_refs: Mutex::new(Default::default()),
+            handoff_last: Mutex::new(None),
+            handoff_approved_at: Mutex::new(None),
         };
         let (kept, deleted) =
             sh.captures.startup_sweep(std::time::Duration::from_secs(ttl_s));
@@ -632,6 +647,41 @@ impl Shared {
                 .unwrap_or((0, 0));
             (ox + x as i32, oy + y as i32)
         }
+    }
+
+    /// Record the handoff decision for operation_status and, on
+    /// approval (explicit or by timeout), start the cooldown.
+    pub fn handoff_record(
+        &self,
+        shown: bool,
+        result: &str,
+        idle_seconds: Option<f64>,
+        approved: bool,
+    ) {
+        *self.handoff_last.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(HandoffRecord {
+                shown,
+                result: result.to_string(),
+                idle_seconds,
+            });
+        if approved {
+            *self.handoff_approved_at.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Instant::now());
+        }
+    }
+
+    pub fn handoff_snapshot(&self) -> Option<HandoffRecord> {
+        self.handoff_last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn handoff_cooldown_active(&self, cooldown_s: u64) -> bool {
+        self.handoff_approved_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map_or(false, |t| t.elapsed() < Duration::from_secs(cooldown_s))
     }
 
     /// Compare the current layout with this session's last

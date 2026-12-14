@@ -616,6 +616,35 @@ No glow or banner ever leaks past the operation lifecycle: ESC
 cancel, explicit end, idle timeout, and session close all clear
 them through the same machinery as the frame.
 
+At `operation_begin` under `guided` or `full`, a user-presence
+handoff gate runs before control is armed. When the operator
+is active (`idle_seconds` below `[overlay]
+handoff_idle_threshold_s`, default 60) and no approval happened
+within `[overlay] handoff_cooldown_s` (default 300), winmuse
+shows its own topmost prompt window (never a generic dialog)
+stating that winmuse is about to take control, with clickable
+**Proceed** and **Cancel** buttons, Enter/Esc keyboard answers,
+and a live countdown of `[overlay] handoff_timeout_s` seconds
+(default 30). Proceed records `approved`; expiry records
+`timeout` and proceeds (timeout is consent, so a remote
+instruction cannot deadlock); Cancel records `declined`,
+fails the begin with the typed `user_declined_handoff` error,
+and neither shows the operation overlay nor arms control.
+Approvals (explicit or by timeout) start the cooldown across
+operations; a decline does not, and the server adds no retry
+loop of its own. Idle-past-threshold, locked-session,
+unknown-idle, and cooldown-suppressed begins skip the prompt
+as `not_required`; `[overlay] handoff_prompt = "off"` disables
+the gate entirely, and `observe` begins are never gated.
+Every gated begin audit-logs the decision with its idle
+reading, and `operation_status` reports `handoff_prompt_shown`,
+`handoff_result` (`approved` | `declined` | `timeout` |
+`not_required` | `disabled`, null before any begin), and
+`handoff_idle_seconds`. Invalid handoff values (unknown prompt
+mode, zero timeout) are typed config errors at load. The
+pre-existing F9 local-arm flow after a successful begin is
+unchanged.
+
 Alongside the frame, an **operating popup** appears while the agent is
 acting: a small fixed notice stating that the agent is operating the
 machine and naming the operator's controls — **Escape** stops the

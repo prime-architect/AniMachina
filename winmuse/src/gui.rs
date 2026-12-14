@@ -118,6 +118,10 @@ struct Txt {
     overlay_enable: &'static str,
     operating_popup: &'static str,
     input_hint_banner: &'static str,
+    handoff_prompt_label: &'static str,
+    handoff_idle_label: &'static str,
+    handoff_timeout_label: &'static str,
+    handoff_cooldown_label: &'static str,
     preview_enable: &'static str,
     save: &'static str,
     close: &'static str,
@@ -211,6 +215,10 @@ const JA: Txt = Txt {
     overlay_enable: "操作中オーバーレイ（発光フレームのみ）を表示する",
     operating_popup: "タスク実行中に動作ポップアップを表示",
     preview_enable: "アクションのプレビュー窓を表示する（右上・フォーカスを奪わない）",
+    handoff_prompt_label: "ユーザーが操作中のときのハンドオフ確認:",
+    handoff_idle_label: "ハンドオフのアイドル判定 (秒):",
+    handoff_timeout_label: "ハンドオフのタイムアウト (秒):",
+    handoff_cooldown_label: "ハンドオフのクールダウン (秒):",
     input_hint_banner: "Hint banner while winmuse uses mouse & keyboard",
     save: "保存",
     close: "閉じる",
@@ -304,6 +312,10 @@ const EN: Txt = Txt {
     overlay_enable: "Show the operation overlay (glow frame)",
     operating_popup: "Operating popup while a task runs",
     input_hint_banner: "Hint banner while winmuse uses mouse & keyboard",
+    handoff_prompt_label: "Handoff prompt when user is active:",
+    handoff_idle_label: "Handoff idle threshold (s):",
+    handoff_timeout_label: "Handoff timeout (s):",
+    handoff_cooldown_label: "Handoff cooldown (s):",
     preview_enable: "Show the action preview window (top-right, never steals focus)",
     save: "Save",
     close: "Close",
@@ -440,6 +452,10 @@ struct SettingsApp {
     overlay_mode: String,
     input_hint_banner: bool,
     preview_timeout_s: u64,
+    handoff_prompt: String,
+    handoff_idle_threshold_s: u64,
+    handoff_timeout_s: u64,
+    handoff_cooldown_s: u64,
     status: String,
     status_checked: std::time::Instant,
     saved_note: String,
@@ -738,6 +754,10 @@ impl SettingsApp {
             overlay_mode: cfg.overlay_mode.clone(),
             input_hint_banner: cfg.input_hint_banner,
             preview_timeout_s: cfg.preview_timeout_s,
+            handoff_prompt: cfg.handoff_prompt.clone(),
+            handoff_idle_threshold_s: cfg.handoff_idle_threshold_s,
+            handoff_timeout_s: cfg.handoff_timeout_s,
+            handoff_cooldown_s: cfg.handoff_cooldown_s,
             status: String::new(),
             status_checked: std::time::Instant::now() - std::time::Duration::from_secs(10),
             saved_note: String::new(),
@@ -989,6 +1009,10 @@ impl SettingsApp {
         cfg.overlay_mode = self.overlay_mode.clone();
         cfg.input_hint_banner = self.input_hint_banner;
         cfg.preview_timeout_s = self.preview_timeout_s;
+        cfg.handoff_prompt = self.handoff_prompt.clone();
+        cfg.handoff_idle_threshold_s = self.handoff_idle_threshold_s;
+        cfg.handoff_timeout_s = self.handoff_timeout_s;
+        cfg.handoff_cooldown_s = self.handoff_cooldown_s;
         cfg.escalation_enabled = self.esc_enabled;
         cfg.escalation_provider = self.esc_provider.trim().to_string();
         cfg.escalation_vision_model = self.esc_models[0].trim().to_string();
@@ -2260,6 +2284,26 @@ impl eframe::App for SettingsApp {
             ui.horizontal(|ui| {
                 ui.label("Preview timeout (s, 0 = never)");
                 ui.add(egui::DragValue::new(&mut self.preview_timeout_s).range(0..=600));
+            });
+            ui.label(t.handoff_prompt_label);
+            egui::ComboBox::from_id_salt("handoff-prompt")
+                .selected_text(self.handoff_prompt.clone())
+                .show_ui(ui, |ui| {
+                    for v in ["auto", "off"] {
+                        ui.selectable_value(&mut self.handoff_prompt, v.to_string(), v);
+                    }
+                });
+            ui.horizontal(|ui| {
+                ui.label(t.handoff_idle_label);
+                ui.add(egui::DragValue::new(&mut self.handoff_idle_threshold_s).range(0..=3600));
+            });
+            ui.horizontal(|ui| {
+                ui.label(t.handoff_timeout_label);
+                ui.add(egui::DragValue::new(&mut self.handoff_timeout_s).range(1..=600));
+            });
+            ui.horizontal(|ui| {
+                ui.label(t.handoff_cooldown_label);
+                ui.add(egui::DragValue::new(&mut self.handoff_cooldown_s).range(0..=86400));
             });
             ui.checkbox(&mut self.input_hint_banner, t.input_hint_banner);
             egui::ComboBox::from_id_salt("overlay-mode")

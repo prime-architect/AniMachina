@@ -87,6 +87,12 @@ enabled = true
 
 [overlay]
 enabled = true
+# Handoff prompt at operation_begin when the user is active
+# (defaults shown; handoff_prompt "off" disables it):
+# handoff_prompt = "auto"
+# handoff_idle_threshold_s = 60
+# handoff_timeout_s = 30
+# handoff_cooldown_s = 300
 
 [preview]
 enabled = true
@@ -137,7 +143,7 @@ just launch `winmuse\target\release\winmuse.exe`.
    rebinds dual automatically when the tailnet address appears.
 2. From the agent machine:
    `python client/client.py --host <addr> list-tools` (add
-   `--token <token>` if one was set) — the full tool list should answer (89 tools currently).
+   `--token <token>` if one was set) — the full tool list should answer (89 tools currently). `operation_status` also reports `handoff_result` for the last begin.
 3. Take a screenshot through the client and **show it to the
    user** as proof, then `operation_end`.
 4. Report in a few lines: the endpoint address, the profile you

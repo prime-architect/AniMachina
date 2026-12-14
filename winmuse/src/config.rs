@@ -197,6 +197,20 @@ pub struct Config {
     /// [overlay] show the top-centre hint banner while the
     /// glow is on (Prompt 12); default true.
     pub input_hint_banner: bool,
+    /// [overlay] user-presence handoff prompt at operation_begin:
+    /// "auto" (default: prompt when the PC user is active) or
+    /// "off" (never prompt; legacy behaviour).
+    pub handoff_prompt: String,
+    /// [overlay] idle threshold in seconds: the user counts as
+    /// active below it. Default 60.
+    pub handoff_idle_threshold_s: u64,
+    /// [overlay] seconds the handoff prompt waits for an answer
+    /// before proceeding (timeout = consent). Default 30.
+    pub handoff_timeout_s: u64,
+    /// [overlay] seconds after an approval (explicit or by
+    /// timeout) during which further prompts are suppressed.
+    /// Default 300.
+    pub handoff_cooldown_s: u64,
     /// [preview] action preview window (top-right, no focus steal).
     pub preview_enabled: bool,
     /// [preview] auto-dismiss seconds after a frame is shown;
@@ -333,6 +347,10 @@ impl Default for Config {
             operating_popup_enabled: true,
             overlay_mode: "input_only".to_string(),
             input_hint_banner: true,
+            handoff_prompt: "auto".to_string(),
+            handoff_idle_threshold_s: 60,
+            handoff_timeout_s: 30,
+            handoff_cooldown_s: 300,
             preview_enabled: false,
             preview_timeout_s: 30,
             file_roots: Vec::new(),
@@ -476,6 +494,10 @@ struct RawOverlay {
     operating_popup: Option<bool>,
     mode: Option<String>,
     input_hint_banner: Option<bool>,
+    handoff_prompt: Option<String>,
+    handoff_idle_threshold_s: Option<u64>,
+    handoff_timeout_s: Option<u64>,
+    handoff_cooldown_s: Option<u64>,
     // Legacy toast keys (lang/title/sub) have no fields here and
     // are ignored on load: the A6 amendment removed the toast
     // and every toast text setting.
@@ -738,6 +760,34 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
         }
         if let Some(b) = ov.input_hint_banner {
             cfg.input_hint_banner = b;
+        }
+        if let Some(m) = ov.handoff_prompt {
+            match m.trim().to_lowercase().as_str() {
+                "auto" | "off" => {
+                    cfg.handoff_prompt = m.trim().to_lowercase();
+                }
+                other => {
+                    return Err(format!(
+                        "unknown handoff_prompt '{other}' in {} (expected auto|off)",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        if let Some(n) = ov.handoff_idle_threshold_s {
+            cfg.handoff_idle_threshold_s = n;
+        }
+        if let Some(n) = ov.handoff_timeout_s {
+            if n == 0 {
+                return Err(format!(
+                    "handoff_timeout_s must be at least 1 in {}",
+                    path.display()
+                ));
+            }
+            cfg.handoff_timeout_s = n;
+        }
+        if let Some(n) = ov.handoff_cooldown_s {
+            cfg.handoff_cooldown_s = n;
         }
     }
     if let Some(pv) = raw.preview {
@@ -1088,6 +1138,10 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     out.push_str(&format!("operating_popup = {}\n", cfg.operating_popup_enabled));
     out.push_str(&format!("mode = \"{}\"\n", esc(&cfg.overlay_mode)));
     out.push_str(&format!("input_hint_banner = {}\n", cfg.input_hint_banner));
+    out.push_str(&format!("handoff_prompt = \"{}\"\n", esc(&cfg.handoff_prompt)));
+    out.push_str(&format!("handoff_idle_threshold_s = {}\n", cfg.handoff_idle_threshold_s));
+    out.push_str(&format!("handoff_timeout_s = {}\n", cfg.handoff_timeout_s));
+    out.push_str(&format!("handoff_cooldown_s = {}\n", cfg.handoff_cooldown_s));
     out.push_str("\n[preview]\n");
     out.push_str(&format!("enabled = {}\n", cfg.preview_enabled));
     out.push_str(&format!("timeout_seconds = {}\n", cfg.preview_timeout_s));
@@ -1447,6 +1501,86 @@ mod fb_position_tests {
         assert_eq!(back.escalation_vision_fallbacks.len(), 2);
         assert_eq!(back.escalation_vision_fallbacks[1].model, "fb/keyed");
         assert!(back.escalation_vision_fallbacks[1].custom);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+
+#[cfg(test)]
+mod handoff_config_tests {
+    use super::*;
+
+    fn write_tmp(name: &str, text: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "winmuse-cfg-handoff-{}-{}.toml",
+            name,
+            std::process::id()
+        ));
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn handoff_defaults_when_absent() {
+        let path = write_tmp("defaults", "[overlay]\n");
+        let cfg = load(&path).expect("minimal config must parse");
+        assert_eq!(cfg.handoff_prompt, "auto");
+        assert_eq!(cfg.handoff_idle_threshold_s, 60);
+        assert_eq!(cfg.handoff_timeout_s, 30);
+        assert_eq!(cfg.handoff_cooldown_s, 300);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn handoff_custom_values_load() {
+        let path = write_tmp(
+            "custom",
+            "[overlay]\nhandoff_prompt = \"off\"\nhandoff_idle_threshold_s = 5\nhandoff_timeout_s = 3\nhandoff_cooldown_s = 7\n",
+        );
+        let cfg = load(&path).expect("custom handoff config must parse");
+        assert_eq!(cfg.handoff_prompt, "off");
+        assert_eq!(cfg.handoff_idle_threshold_s, 5);
+        assert_eq!(cfg.handoff_timeout_s, 3);
+        assert_eq!(cfg.handoff_cooldown_s, 7);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn handoff_bad_mode_is_typed_error() {
+        let path = write_tmp(
+            "badmode",
+            "[overlay]\nhandoff_prompt = \"sometimes\"\n",
+        );
+        let err = load(&path).expect_err("bad handoff_prompt must fail");
+        assert!(err.contains("handoff_prompt"), "unexpected error: {err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn handoff_zero_timeout_is_typed_error() {
+        let path = write_tmp(
+            "zerotimeout",
+            "[overlay]\nhandoff_timeout_s = 0\n",
+        );
+        let err = load(&path).expect_err("zero handoff timeout must fail");
+        assert!(err.contains("handoff_timeout_s"), "unexpected error: {err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn handoff_roundtrip_through_save() {
+        let path = write_tmp("roundtrip", "");
+        let mut cfg = Config::default();
+        cfg.handoff_prompt = "off".to_string();
+        cfg.handoff_idle_threshold_s = 5;
+        cfg.handoff_timeout_s = 3;
+        cfg.handoff_cooldown_s = 7;
+        save(&path, &cfg).unwrap();
+        let back = load(&path).expect("saved config must reparse");
+        assert_eq!(back.handoff_prompt, "off");
+        assert_eq!(back.handoff_idle_threshold_s, 5);
+        assert_eq!(back.handoff_timeout_s, 3);
+        assert_eq!(back.handoff_cooldown_s, 7);
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -241,7 +241,7 @@ Connection refused means the chosen address is not bound: check
 
 | Tool | Kind | Notes |
 |---|---|---|
-| `operation_begin`/`operation_end`/`operation_status` | op | operation lifecycle; the glow shows only during physical input by default (`[overlay] mode`), with typed `glow_visible`/`glow_reason`/`input_active`/`hint_banner_visible` in status |
+| `operation_begin`/`operation_end`/`operation_status` | op | operation lifecycle; the glow shows only during physical input by default (`[overlay] mode`), with typed `glow_visible`/`glow_reason`/`input_active`/`hint_banner_visible` in status, plus typed `handoff_prompt_shown`/`handoff_result`/`handoff_idle_seconds` |
 | `delete_my_data` | action | deletes audit log/frames, captures, recall, caches, diagnostics and quarantine (config preserved); requires `confirm: true` and the local arm |
 | `wait_for_window`/`wait_for_text`/`wait_for_change`/`wait_for_process` | wait | server-side waits with timeout captures (A1) |
 | `input_batch` | action | a whole input sequence as one gated, locked unit (C6) |
@@ -295,6 +295,8 @@ of the most recent screenshot. The server is DPI-aware, so this
 holds under Windows display scaling ≠ 100%. Pass a screenshot's `capture_id` to mouse tools to pin coordinates to that capture's frame instead of the most recent screenshot (valid for the captures TTL, 15 minutes by default; expired ids refuse with `STALE_CAPTURE`).
 
 Any tool call implicitly begins an operation. The blue glow overlay appears only while physical input is delivered (`[overlay] mode = "input_only"`, the default; `mode = "always"` restores the legacy any-operation glow and `mode = "off"` disables it), with a top-centre hint banner — “winmuse is using your mouse & keyboard — Press ESC to cancel • <hotkey> to pause” — while it is on (`[overlay] input_hint_banner`, default on). An idle operation ends itself after 2 minutes.
+
+At an explicit `operation_begin` under `guided` or `full`, winmuse first checks whether you are active at the PC. If you typed or clicked within the last minute (`[overlay] handoff_idle_threshold_s`, default 60), a winmuse prompt asks whether to hand over control, with **Proceed** and **Cancel** buttons (Enter/Esc work too) and a countdown. Not answering within 30 seconds (`handoff_timeout_s`) hands over automatically, so a remote instruction never deadlocks; **Cancel** refuses the begin with `user_declined_handoff` and takes no control. An approval suppresses further prompts for 5 minutes (`handoff_cooldown_s`, default 300). Idle or locked sessions skip the prompt, `observe` is never gated, and `[overlay] handoff_prompt = "off"` restores the legacy behaviour exactly. `operation_status` reports `handoff_prompt_shown`, `handoff_result`, and `handoff_idle_seconds` for the last begin.
 
 ### Action preview window
 

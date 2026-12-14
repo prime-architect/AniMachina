@@ -30,6 +30,7 @@ mod presence;
 mod protected;
 mod config;
 mod gui;
+mod handoff;
 mod input;
 mod jobs;
 mod monitors;
