@@ -200,6 +200,24 @@ pub fn read_file(cfg: &Config, raw: &str, offset: u64, length: Option<u64>) -> R
     })
 }
 
+fn temp_sibling(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp = format!(".{name}.winmuse-tmp-{}", std::process::id());
+    match path.parent() {
+        Some(p) => p.join(tmp),
+        None => PathBuf::from(tmp),
+    }
+}
+
+fn backup_sibling(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(".bak");
+    PathBuf::from(s)
+}
+
 pub fn write_file(
     cfg: &Config,
     raw: &str,
@@ -207,7 +225,10 @@ pub fn write_file(
     offset: u64,
     override_protected: bool,
     expected_chunk_sha256: Option<&str>,
- ) -> Result<(PathBuf, usize, u64, String, String), String> {
+    atomic: bool,
+    backup: bool,
+    total_size: Option<u64>,
+ ) -> Result<(PathBuf, usize, u64, String, String, bool, Option<PathBuf>), String> {
     let path = resolve(cfg, raw, true)?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data_b64)
@@ -243,17 +264,48 @@ pub fn write_file(
         let rechecked = resolve(cfg, &path.to_string_lossy(), true)?;
         let _ = rechecked;
     }
+    // Atomic writes assemble beside the target and rename over
+    // it on the completing chunk only, so the target is never
+    // observed partially written. Backup copies the previous
+    // target immediately before the completing overwrite.
+    let is_final = match total_size {
+        Some(tt) => offset + bytes.len() as u64 >= tt,
+        None => true,
+    };
+    let temp_path = if atomic {
+        Some(temp_sibling(&path))
+    } else {
+        None
+    };
+    let write_target = temp_path.clone().unwrap_or_else(|| path.clone());
+    let mut backup_path: Option<PathBuf> = None;
+    if backup && is_final && (atomic || offset == 0) && path.exists() {
+        let bak = backup_sibling(&path);
+        std::fs::copy(&path, &bak)
+            .map_err(|e| format!("backup {}: {e}", bak.display()))?;
+        backup_path = Some(bak);
+    }
     use std::io::{Seek, SeekFrom, Write};
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
-        .open(&path)
+        .open(&write_target)
         .map_err(|e| format!("create {}: {e}", path.display()))?;
     f.seek(SeekFrom::Start(offset)).map_err(|e| format!("seek: {e}"))?;
     f.write_all(&bytes).map_err(|e| format!("write: {e}"))?;
     f.flush().map_err(|e| format!("flush: {e}"))?;
-    let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    Ok((path, bytes.len(), total, detail, chunk_sha256))
+    let total = std::fs::metadata(&write_target).map(|m| m.len()).unwrap_or(0);
+    drop(f);
+    let effective = if atomic && is_final {
+        let tmp = temp_path.clone().unwrap();
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            format!("atomic rename {} -> {}: {e}", tmp.display(), path.display())
+        })?;
+        path.clone()
+    } else {
+        write_target.clone()
+    };
+    Ok((effective, bytes.len(), total, detail, chunk_sha256, is_final, backup_path))
 }
 
 pub fn list_dir(cfg: &Config, raw: Option<&str>) -> Result<(PathBuf, Vec<(String, bool, u64)>), String> {
@@ -488,5 +540,378 @@ mod tests {
             Path::new(r"C:\Users\Denve")
         ));
         assert!(!is_inside(Path::new(r"D:\x.txt"), Path::new("C:\\")));
+    }
+}
+
+/// Case-insensitive glob match of `pattern` (with `*` and `?`)
+/// against a whole file name. Pure (unit-tested).
+pub fn glob_match(pattern: &str, name: &str) -> bool {
+    fn inner(p: &[char], n: &[char]) -> bool {
+        if p.is_empty() {
+            return n.is_empty();
+        }
+        match p[0] {
+            '*' => (0..=n.len()).any(|i| inner(&p[1..], &n[i..])),
+            '?' => !n.is_empty() && inner(&p[1..], &n[1..]),
+            c => !n.is_empty() && n[0] == c && inner(&p[1..], &n[1..]),
+        }
+    }
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let n: Vec<char> = name.to_lowercase().chars().collect();
+    inner(&p, &n)
+}
+
+/// Recursive (or single-level) name search inside the jail
+/// (Prompt 9). `substring` selects case-insensitive substring
+/// matching over glob matching. Symlinked directories are not
+/// followed. Results are sorted by path; `truncated` reports
+/// that the bound (max_results or the visited cap) cut the
+/// search short.
+pub fn find_files(
+    cfg: &Config,
+    raw: &str,
+    pattern: &str,
+    substring: bool,
+    recursive: bool,
+    max_results: usize,
+    include_dirs: bool,
+) -> Result<serde_json::Value, String> {
+    let root = resolve(cfg, raw, false)?;
+    if !root.is_dir() {
+        return Err(format!(
+            "invalid_request: '{}' is not a directory",
+            root.display()
+        ));
+    }
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    let mut truncated = false;
+    let mut visited: usize = 0;
+    let mut stack: Vec<std::path::PathBuf> = vec![root.clone()];
+    'walk: while let Some(dir) = stack.pop() {
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            visited += 1;
+            if visited > 200_000 {
+                truncated = true;
+                break 'walk;
+            }
+            let path = ent.path();
+            let md = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let is_dir = md.is_dir();
+            let name = ent.file_name().to_string_lossy().to_string();
+            let matched = if substring {
+                pattern.is_empty()
+                    || name.to_lowercase().contains(&pattern.to_lowercase())
+            } else {
+                glob_match(pattern, &name)
+            };
+            if matched && (include_dirs || !is_dir) {
+                if out.len() >= max_results {
+                    truncated = true;
+                    break 'walk;
+                }
+                out.push(serde_json::json!({
+                    "path": path.display().to_string(),
+                    "name": name,
+                    "is_dir": is_dir,
+                    "size_bytes": if is_dir { serde_json::Value::Null } else { serde_json::json!(md.len()) },
+                    "modified_at": md.modified().ok().map(crate::state::iso8601_time),
+                }));
+            }
+            if is_dir && recursive {
+                stack.push(path);
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        a["path"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["path"].as_str().unwrap_or(""))
+    });
+    Ok(serde_json::json!({
+        "root": root.display().to_string(),
+        "matches": out,
+        "count": out.len(),
+        "truncated": truncated,
+    }))
+}
+
+/// Stat one jail path (Prompt 9): size, timestamps (ISO-8601
+/// UTC), type flags, and — for regular files only — a streamed
+/// SHA-256 of the contents.
+pub fn file_stat(cfg: &Config, raw: &str) -> Result<serde_json::Value, String> {
+    let path = resolve(cfg, raw, false)?;
+    let md = std::fs::symlink_metadata(&path)
+        .map_err(|e| format!("stat failed for {}: {e}", path.display()))?;
+    let is_dir = md.is_dir();
+    let is_file = md.is_file();
+    let sha256 = if is_file {
+        file_sha256(&path).ok()
+    } else {
+        None
+    };
+    Ok(serde_json::json!({
+        "path": path.display().to_string(),
+        "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        "size_bytes": md.len(),
+        "created_at": md.created().ok().map(crate::state::iso8601_time),
+        "modified_at": md.modified().ok().map(crate::state::iso8601_time),
+        "accessed_at": md.accessed().ok().map(crate::state::iso8601_time),
+        "is_dir": is_dir,
+        "is_file": is_file,
+        "is_symlink": md.file_type().is_symlink(),
+        "sha256": sha256,
+    }))
+}
+
+fn walk_size(path: &std::path::Path, errors: &mut u64) -> (u64, u64, u64) {
+    // (total file bytes, file count, dir count incl. `path`)
+    let md = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => {
+            *errors += 1;
+            return (0, 0, 0);
+        }
+    };
+    if !md.is_dir() {
+        return (md.len(), 1, 0);
+    }
+    let mut total: u64 = 0;
+    let mut files: u64 = 0;
+    let mut dirs: u64 = 1;
+    match std::fs::read_dir(path) {
+        Ok(rd) => {
+            for ent in rd {
+                match ent {
+                    Ok(ent) => {
+                        let (t, f, d) = walk_size(&ent.path(), errors);
+                        total += t;
+                        files += f;
+                        dirs += d;
+                    }
+                    Err(_) => {
+                        *errors += 1;
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            *errors += 1;
+        }
+    }
+    (total, files, dirs)
+}
+
+/// Recursive size accounting for one jail directory (Prompt 9):
+/// total file bytes, file/dir counts (dirs excluding the root
+/// itself), the 10 largest immediate children by recursive
+/// size (after a total-size sort), and an unreadable-entry
+/// error count. Symlinks are counted as files by their link
+/// size and never followed.
+pub fn dir_size(cfg: &Config, raw: &str) -> Result<serde_json::Value, String> {
+    let root = resolve(cfg, raw, false)?;
+    if !root.is_dir() {
+        return Err(format!(
+            "invalid_request: '{}' is not a directory",
+            root.display()
+        ));
+    }
+    let mut errors: u64 = 0;
+    let (total, files, dirs) = walk_size(&root, &mut errors);
+    let mut children: Vec<serde_json::Value> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for ent in rd.flatten() {
+            let path = ent.path();
+            let is_dir = std::fs::symlink_metadata(&path)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            let (size, _, _) = if is_dir {
+                walk_size(&path, &mut errors)
+            } else {
+                (
+                    std::fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0),
+                    0,
+                    0,
+                )
+            };
+            children.push(serde_json::json!({
+                "name": ent.file_name().to_string_lossy().to_string(),
+                "path": path.display().to_string(),
+                "size_bytes": size,
+                "is_dir": is_dir,
+            }));
+        }
+    }
+    children.sort_by(|a, b| {
+        b["size_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["size_bytes"].as_u64().unwrap_or(0))
+            .then(
+                a["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["name"].as_str().unwrap_or("")),
+            )
+    });
+    children.truncate(10);
+    Ok(serde_json::json!({
+        "path": root.display().to_string(),
+        "total_bytes": total,
+        "file_count": files,
+        "dir_count": dirs.saturating_sub(1),
+        "largest_children": children,
+        "errors": errors,
+    }))
+}
+
+#[cfg(test)]
+mod maint_tests {
+    use super::*;
+
+    #[test]
+    fn glob_cases() {
+        assert!(glob_match("*.rs", "a.rs"));
+        assert!(glob_match("*.rs", "A.RS"));
+        assert!(!glob_match("*.rs", "a.rs.txt"));
+        assert!(glob_match("*", "anything.txt"));
+        assert!(glob_match("*", ""));
+        assert!(glob_match("a?c.txt", "abc.txt"));
+        assert!(!glob_match("a?c.txt", "ac.txt"));
+        assert!(glob_match("winmuse*", "winmuse-old.log"));
+        assert!(!glob_match("winmuse*", "xwinmuse.log"));
+    }
+
+    fn temp_tree(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "winmuse-maint-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.rs"), b"12345").unwrap();
+        std::fs::write(dir.join("ab.rs"), b"123").unwrap();
+        std::fs::write(dir.join("b.txt"), b"1234567").unwrap();
+        std::fs::write(dir.join("sub").join("c.rs"), b"12").unwrap();
+        dir
+    }
+
+    #[test]
+    fn find_files_glob_substring_and_recursion() {
+        let cfg = Config::default();
+        let dir = temp_tree("find");
+        let root = dir.display().to_string();
+        let v = find_files(&cfg, &root, "*.rs", false, true, 25, false).unwrap();
+        assert_eq!(v["count"], 3);
+        assert_eq!(v["truncated"], false);
+        let v = find_files(&cfg, &root, "*.rs", false, false, 25, false).unwrap();
+        assert_eq!(v["count"], 2);
+        let v = find_files(&cfg, &root, "A", true, false, 25, false).unwrap();
+        assert_eq!(v["count"], 2);
+        let v = find_files(&cfg, &root, "*.rs", false, true, 2, false).unwrap();
+        assert_eq!(v["count"], 2);
+        assert_eq!(v["truncated"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_stat_and_dir_size() {
+        let cfg = Config::default();
+        let dir = temp_tree("stat");
+        let fpath = dir.join("a.rs").display().to_string();
+        let v = file_stat(&cfg, &fpath).unwrap();
+        assert_eq!(v["size_bytes"], 5);
+        assert_eq!(v["is_file"], true);
+        assert_eq!(v["is_dir"], false);
+        assert!(v["sha256"].as_str().unwrap_or("").len() == 64);
+        let v = dir_size(&cfg, &dir.display().to_string()).unwrap();
+        assert_eq!(v["total_bytes"], 5 + 3 + 7 + 2);
+        assert_eq!(v["file_count"], 4);
+        assert_eq!(v["dir_count"], 1);
+        assert_eq!(v["errors"], 0);
+        let largest = v["largest_children"].as_array().unwrap();
+        assert_eq!(largest[0]["name"], "b.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+
+#[cfg(test)]
+mod atomic_tests {
+    use super::*;
+
+    fn setup() -> (Config, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "winmuse-atomic-test-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.file_roots.push(dir.clone());
+        (cfg, dir)
+    }
+
+    fn b64(b: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(b)
+    }
+
+    #[test]
+    fn atomic_partial_preserves_target_final_renames_with_backup() {
+        let (cfg, dir) = setup();
+        let target = dir.join("f.txt");
+        std::fs::write(&target, b"OLD").unwrap();
+        let raw = target.to_string_lossy();
+        // Chunk 1 of 2: temp only, target untouched, no backup yet.
+        let (eff1, _, _, _, _, done1, bak1) = write_file(
+            &cfg, &raw, &b64(b"NEW1"), 0, false, None, true, true, Some(8),
+        )
+        .unwrap();
+        assert!(!done1);
+        assert!(bak1.is_none());
+        assert_ne!(eff1, target);
+        assert_eq!(std::fs::read(&target).unwrap(), b"OLD");
+        // Completing chunk: rename over target, .bak holds OLD.
+        let (eff2, _, total2, _, _, done2, bak2) = write_file(
+            &cfg, &raw, &b64(b"NEW2"), 4, false, None, true, true, Some(8),
+        )
+        .unwrap();
+        assert!(done2);
+        assert_eq!(eff2, std::fs::canonicalize(&target).unwrap());
+        assert_eq!(total2, 8);
+        assert_eq!(std::fs::read(&target).unwrap(), b"NEW1NEW2");
+        let bak = bak2.expect("backup path returned");
+        assert_eq!(std::fs::read(&bak).unwrap(), b"OLD");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_atomic_single_chunk_backup() {
+        let (cfg, dir) = setup();
+        let target = dir.join("g.txt");
+        std::fs::write(&target, b"OLD").unwrap();
+        let raw = target.to_string_lossy();
+        let (_, _, _, _, _, done, bak) = write_file(
+            &cfg, &raw, &b64(b"NEW"), 0, false, None, false, true, Some(3),
+        )
+        .unwrap();
+        assert!(done);
+        assert_eq!(std::fs::read(&target).unwrap(), b"NEW");
+        assert_eq!(std::fs::read(bak.unwrap()).unwrap(), b"OLD");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

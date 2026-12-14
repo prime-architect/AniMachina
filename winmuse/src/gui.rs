@@ -117,6 +117,7 @@ struct Txt {
     overlay_heading: &'static str,
     overlay_enable: &'static str,
     operating_popup: &'static str,
+    input_hint_banner: &'static str,
     preview_enable: &'static str,
     save: &'static str,
     close: &'static str,
@@ -210,6 +211,7 @@ const JA: Txt = Txt {
     overlay_enable: "操作中オーバーレイ（発光フレームのみ）を表示する",
     operating_popup: "タスク実行中に動作ポップアップを表示",
     preview_enable: "アクションのプレビュー窓を表示する（右上・フォーカスを奪わない）",
+    input_hint_banner: "Hint banner while winmuse uses mouse & keyboard",
     save: "保存",
     close: "閉じる",
     saved_ok: "保存しました。数秒で常駐プロセスに自動反映されます。",
@@ -301,6 +303,7 @@ const EN: Txt = Txt {
     overlay_heading: "Overlay",
     overlay_enable: "Show the operation overlay (glow frame)",
     operating_popup: "Operating popup while a task runs",
+    input_hint_banner: "Hint banner while winmuse uses mouse & keyboard",
     preview_enable: "Show the action preview window (top-right, never steals focus)",
     save: "Save",
     close: "Close",
@@ -434,6 +437,8 @@ struct SettingsApp {
     overlay_enabled: bool,
     operating_popup_enabled: bool,
     preview_enabled: bool,
+    overlay_mode: String,
+    input_hint_banner: bool,
     status: String,
     status_checked: std::time::Instant,
     saved_note: String,
@@ -729,6 +734,8 @@ impl SettingsApp {
             overlay_enabled: cfg.overlay_enabled,
             operating_popup_enabled: cfg.operating_popup_enabled,
             preview_enabled: cfg.preview_enabled,
+            overlay_mode: cfg.overlay_mode.clone(),
+            input_hint_banner: cfg.input_hint_banner,
             status: String::new(),
             status_checked: std::time::Instant::now() - std::time::Duration::from_secs(10),
             saved_note: String::new(),
@@ -977,6 +984,8 @@ impl SettingsApp {
         cfg.overlay_enabled = self.overlay_enabled;
         cfg.operating_popup_enabled = self.operating_popup_enabled;
         cfg.preview_enabled = self.preview_enabled;
+        cfg.overlay_mode = self.overlay_mode.clone();
+        cfg.input_hint_banner = self.input_hint_banner;
         cfg.escalation_enabled = self.esc_enabled;
         cfg.escalation_provider = self.esc_provider.trim().to_string();
         cfg.escalation_vision_model = self.esc_models[0].trim().to_string();
@@ -2245,6 +2254,14 @@ impl eframe::App for SettingsApp {
                 ui.checkbox(&mut self.overlay_enabled, t.overlay_enable);
                 ui.checkbox(&mut self.operating_popup_enabled, t.operating_popup);
                 ui.checkbox(&mut self.preview_enabled, t.preview_enable);
+            ui.checkbox(&mut self.input_hint_banner, t.input_hint_banner);
+            egui::ComboBox::from_id_salt("overlay-mode")
+                .selected_text(self.overlay_mode.clone())
+                .show_ui(ui, |ui| {
+                    for v in ["input_only", "always", "off"] {
+                        ui.selectable_value(&mut self.overlay_mode, v.to_string(), v);
+                    }
+                });
                 });
             });
 

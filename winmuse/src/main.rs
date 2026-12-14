@@ -31,12 +31,14 @@ mod protected;
 mod config;
 mod gui;
 mod input;
+mod jobs;
 mod monitors;
 mod marks;
 mod overlay;
 mod preview;
 mod server;
 mod state;
+mod sysinfo;
 mod status;
 mod tokens;
 mod oauth;
@@ -135,6 +137,8 @@ fn explicit_host_configured(cfg: &config::Config) -> bool {
             .map(|v| !v.is_empty())
             .unwrap_or(false)
 }
+
+static PROBE_ONCE: std::sync::Once = std::sync::Once::new();
 
 /// Start/stop the HTTP server according to the tray's desired
 /// state. Each start re-reads the live config for the bind address
@@ -241,6 +245,16 @@ async fn supervise(shared: Arc<state::Shared>) {
                     } else {
                         *shared.listen.write().unwrap() = Some(addrs.join(", "));
                         shared.control.running.store(true, Ordering::Relaxed);
+            PROBE_ONCE.call_once(|| {
+                let cfg = shared.config.read().unwrap().clone();
+                if cfg.escalation_enabled {
+                    std::thread::spawn(move || {
+                        for kind in crate::escalation::SlotKind::ALL {
+                            let _ = crate::escalation::test_slot(&cfg, kind);
+                        }
+                    });
+                }
+            });
                         active_binds = binds.clone();
                     }
                 }
@@ -261,6 +275,8 @@ async fn supervise(shared: Arc<state::Shared>) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    crate::escalation::ensure_winrt_main_thread();
+
     // Per-monitor DPI awareness first, so capture pixels and input
     // coordinates share one physical space at any display scaling.
     unsafe {

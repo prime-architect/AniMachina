@@ -21,6 +21,37 @@ pub struct CaptureEntry {
     pub kind: String,
 }
 
+/// Coordinate frame of one capture (Prompt 2): everything a
+/// pointer tool needs to interpret x/y in that capture's pixel
+/// space, regardless of captures taken since. Frames are
+/// server-global (usable from any later session) and expire
+/// with the captures TTL.
+#[derive(Clone, Debug)]
+pub struct CaptureFrame {
+    pub id: String,
+    pub target: String,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub real_w: u32,
+    pub real_h: u32,
+    pub scaled_w: u32,
+    pub scaled_h: u32,
+    pub scale: f64,
+    pub created: SystemTime,
+}
+
+/// Map a point in a capture's pixel space to real
+/// virtual-desktop pixels: `real = origin + coord / scale`.
+/// Pure (unit-tested for downscaled, window-origin, and
+/// portrait-DPI frames).
+pub fn frame_to_real(f: &CaptureFrame, x: i64, y: i64) -> (i32, i32) {
+    let s = if f.scale > 0.0 { f.scale } else { 1.0 };
+    (
+        f.origin_x + (x as f64 / s).round() as i32,
+        f.origin_y + (y as f64 / s).round() as i32,
+    )
+}
+
 pub fn cache_dir() -> PathBuf {
     crate::config::data_dir().join("captures")
 }
@@ -42,13 +73,18 @@ fn new_id() -> String {
 pub struct CaptureCache {
     dir: PathBuf,
     entries: Mutex<HashMap<String, CaptureEntry>>,
+    frames: Mutex<HashMap<String, CaptureFrame>>,
 }
+
+/// Newest coordinate frames kept per server process.
+const MAX_FRAMES: usize = 128;
 
 impl CaptureCache {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
             entries: Mutex::new(HashMap::new()),
+            frames: Mutex::new(HashMap::new()),
         }
     }
 
@@ -79,9 +115,103 @@ impl CaptureCache {
         Ok((id, path))
     }
 
+    /// Register a coordinate frame (Prompt 2) and return its id.
+    pub fn register_frame(
+        &self,
+        target: &str,
+        origin_x: i32,
+        origin_y: i32,
+        real_w: u32,
+        real_h: u32,
+        scaled_w: u32,
+        scaled_h: u32,
+        scale: f64,
+    ) -> String {
+        let id = new_id();
+        self.register_frame_at(id.clone(), target, origin_x, origin_y, real_w, real_h, scaled_w, scaled_h, scale, SystemTime::now());
+        id
+    }
+
+    /// Register a frame under a caller-chosen id (a file-backed
+    /// capture's cache id doubles as its frame id, so
+    /// `discard_capture` retires both at once).
+    pub fn register_frame_with_id(
+        &self,
+        id: String,
+        target: &str,
+        origin_x: i32,
+        origin_y: i32,
+        real_w: u32,
+        real_h: u32,
+        scaled_w: u32,
+        scaled_h: u32,
+        scale: f64,
+    ) {
+        self.register_frame_at(id, target, origin_x, origin_y, real_w, real_h, scaled_w, scaled_h, scale, SystemTime::now());
+    }
+
+    pub fn register_frame_at(
+        &self,
+        id: String,
+        target: &str,
+        origin_x: i32,
+        origin_y: i32,
+        real_w: u32,
+        real_h: u32,
+        scaled_w: u32,
+        scaled_h: u32,
+        scale: f64,
+        created: SystemTime,
+    ) {
+        let mut frames = self.frames.lock().unwrap();
+        frames.insert(
+            id.clone(),
+            CaptureFrame {
+                id,
+                target: target.to_string(),
+                origin_x,
+                origin_y,
+                real_w,
+                real_h,
+                scaled_w,
+                scaled_h,
+                scale,
+                created,
+            },
+        );
+        while frames.len() > MAX_FRAMES {
+            let oldest = frames
+                .iter()
+                .min_by_key(|(_, f)| f.created)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => {
+                    frames.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// The frame for `id`, unless it has expired (removed then).
+    pub fn frame(&self, id: &str, ttl: Duration) -> Option<CaptureFrame> {
+        let mut frames = self.frames.lock().unwrap();
+        match frames.get(id) {
+            Some(f) if SystemTime::now().duration_since(f.created).unwrap_or_default() <= ttl => {
+                Some(f.clone())
+            }
+            Some(_) => {
+                frames.remove(id);
+                None
+            }
+            None => None,
+        }
+    }
+
     /// Delete-on-acknowledge: remove file and entry.
     /// False when the id is unknown.
     pub fn discard(&self, id: &str) -> bool {
+        self.frames.lock().unwrap().remove(id);
         let entry = self.entries.lock().unwrap().remove(id);
         match entry {
             Some(e) => {
@@ -95,6 +225,7 @@ impl CaptureCache {
     /// Remove every cached capture (memory and disk).
     /// Returns how many entries were dropped.
     pub fn clear_all(&self) -> usize {
+        self.frames.lock().unwrap().clear();
         let entries: Vec<CaptureEntry> = {
             let mut guard = self.entries.lock().unwrap();
             guard.drain().map(|(_, e)| e).collect()
@@ -131,6 +262,22 @@ impl CaptureCache {
     /// then LRU-evict (oldest first) while over the size cap.
     /// Returns how many were deleted.
     pub fn sweep(&self, ttl: Duration, max_bytes: u64, now: SystemTime) -> usize {
+        {
+            let mut frames = self.frames.lock().unwrap();
+            frames.retain(|_, f| now.duration_since(f.created).unwrap_or_default() <= ttl);
+            while frames.len() > MAX_FRAMES {
+                let oldest = frames
+                    .iter()
+                    .min_by_key(|(_, f)| f.created)
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => {
+                        frames.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+        }
         let mut doomed: Vec<(String, PathBuf)> = Vec::new();
         {
             let mut map = self.entries.lock().unwrap();
@@ -268,6 +415,69 @@ mod tests {
         assert!(!pa.exists());
         assert!(pb.exists() && pc.exists());
         assert!(cache.get(&a).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    fn frame(scale: f64, ox: i32, oy: i32) -> CaptureFrame {
+        CaptureFrame {
+            id: "t".into(),
+            target: "primary".into(),
+            origin_x: ox,
+            origin_y: oy,
+            real_w: 1920,
+            real_h: 1080,
+            scaled_w: 1280,
+            scaled_h: 720,
+            scale,
+            created: SystemTime::now(),
+        }
+    }
+
+    #[test]
+    fn frame_mapping_downscaled_and_window_origin() {
+        // Downscaled monitor capture: coord/scale + origin.
+        let f = frame(0.5, 100, 200);
+        assert_eq!(frame_to_real(&f, 10, 20), (120, 240));
+        // Window capture with non-zero origin at native scale.
+        let f = frame(1.0, 500, 300);
+        assert_eq!(frame_to_real(&f, 7, 9), (507, 309));
+    }
+
+    #[test]
+    fn frame_mapping_portrait_dpi() {
+        // Portrait monitor, DPI scale != 1 capture scale 2/3.
+        let f = frame(2.0 / 3.0, -1080, 0);
+        assert_eq!(frame_to_real(&f, 30, 60), (-1035, 90));
+    }
+
+    #[test]
+    fn frame_expiry_and_cross_id_lookup() {
+        let dir = std::env::temp_dir().join(format!(
+            "winmuse-captures-frame-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = CaptureCache::new(dir.clone());
+        let now = SystemTime::now();
+        cache.register_frame_at(
+            "fresh".into(), "primary", 0, 0, 100, 100, 100, 100, 1.0, now,
+        );
+        cache.register_frame_at(
+            "old".into(), "primary", 0, 0, 100, 100, 100, 100, 1.0,
+            now - Duration::from_secs(7200),
+        );
+        let ttl = Duration::from_secs(900);
+        assert!(cache.frame("fresh", ttl).is_some());
+        assert!(cache.frame("old", ttl).is_none());
+        assert!(cache.frame("never-registered", ttl).is_none());
+        // Discard retires the frame too.
+        assert!(cache.discard("fresh") || cache.frame("fresh", ttl).is_none());
+        assert!(cache.frame("fresh", ttl).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

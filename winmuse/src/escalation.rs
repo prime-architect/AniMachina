@@ -559,13 +559,55 @@ pub fn cred_delete_named(target_name: &str) {
 
 fn ensure_winrt() {
     use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| unsafe {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    // Per-thread apartment init: RoInitialize is per-thread, so a
+    // process-wide Once initialized only the first calling thread.
+    // The windows crate caches the HttpClient activation factory
+    // process-wide; when the creating thread (e.g. the short-lived
+    // startup-probe thread) exited, its apartment teardown left
+    // the cached factory dangling and the next activation crashed
+    // with an access violation. The main thread anchors the
+    // process MTA for the process lifetime (ensure_winrt_main_thread
+    // from fn main); every HTTP-calling thread initializes its own
+    // apartment here.
+    thread_local! {
+        static INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    INIT.with(|c| {
+        if !c.get() {
+            let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+            c.set(true);
+        }
     });
 }
 
+/// Anchor the process MTA on the main thread for the whole
+/// process lifetime (called once from fn main).
+pub fn ensure_winrt_main_thread() {
+    ensure_winrt();
+}
+
+static WINRT_HTTP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serialize WinRT HTTP calls: HttpClient activation goes
+/// through the windows crate's lazily cached generic factory,
+/// and concurrent first use from two threads (e.g. the startup
+/// slot probes racing a verify_slots call) crashed the process
+/// with an access violation inside the factory vtable call.
+/// One lock around the whole exchange is cheap insurance;
+/// cloud calls are network-bound and rare.
 fn http_request(
+    method: &str,
+    url: &str,
+    body: Option<String>,
+    auth_key: Option<String>,
+) -> Result<String, String> {
+    let _guard = WINRT_HTTP_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    http_request_inner(method, url, body, auth_key)
+}
+
+fn http_request_inner(
     method: &str,
     url: &str,
     body: Option<String>,
@@ -853,6 +895,9 @@ pub fn chat_chain(
     prompt: &str,
     image: Option<&image::RgbaImage>,
 ) -> Result<ChatOutcome, String> {
+    if escalation_suppressed() {
+        return Err("escalation suppressed (budget)".to_string());
+    }
     let chain = slot_chain(cfg, kind);
     if chain.is_empty() {
         return Err(format!("{} model is not configured", kind.as_str()));
@@ -875,6 +920,34 @@ pub fn chat_chain(
             }
         }
         let attempt_t0 = Instant::now();
+        let image_key = image.map(|img| png_b64(img)).unwrap_or_default();
+        let cache_key = cache_key(&[kind.as_str(), &entry.model, prompt, &image_key]);
+        if !force_no_cache() {
+            if let Some((v, model)) = cache_get(
+                &cache_key,
+                cfg.escalation_cache_ttl_s,
+                cfg.escalation_cache_max_entries,
+            ) {
+                if let Some(content) = v.as_str() {
+                    note_telemetry(kind.as_str(), &model, 0, true);
+                    attempts.push(ChainAttempt {
+                        model: entry.model.clone(),
+                        outcome: "ok".to_string(),
+                    });
+                    audit_attempts(cfg, kind, &attempts);
+                    return Ok(ChatOutcome {
+                        content: content.to_string(),
+                        answered_model: model,
+                        adaptations: Vec::new(),
+                        attempts,
+                    });
+                }
+            }
+        }
+        if let Err(e) = minute_budget_check(cfg) {
+            return Err(e);
+        }
+        minute_budget_record();
         match chat_entry(entry, &entry.model, prompt, image, record.as_ref(), 300) {
             Ok((content, answered, adaptations, usage)) => {
                 record_usage(
@@ -890,9 +963,22 @@ pub fn chat_chain(
                     outcome: "ok".to_string(),
                 });
                 audit_attempts(cfg, kind, &attempts);
+                let am = answered.clone().unwrap_or_else(|| entry.model.clone());
+                cache_put(
+                    cache_key.clone(),
+                    serde_json::Value::String(content.clone()),
+                    am.clone(),
+                    cfg.escalation_cache_max_entries,
+                );
+                note_telemetry(
+                    kind.as_str(),
+                    &am,
+                    attempt_t0.elapsed().as_millis() as u64,
+                    false,
+                );
                 return Ok(ChatOutcome {
                     content,
-                    answered_model: answered.unwrap_or_else(|| entry.model.clone()),
+                    answered_model: am,
                     adaptations,
                     attempts,
                 });
@@ -1592,6 +1678,9 @@ pub fn decide_chain(
     state: serde_json::Value,
     questions: serde_json::Value,
 ) -> Result<DecideOutcome, String> {
+    if escalation_suppressed() {
+        return Err("escalation suppressed (budget)".to_string());
+    }
     let chain = slot_chain(cfg, kind);
     if chain.is_empty() {
         return Err(format!("{} model is not configured", kind.as_str()));
@@ -1600,16 +1689,59 @@ pub fn decide_chain(
     let last = chain.len() - 1;
     for (i, entry) in chain.iter().enumerate() {
         let attempt_t0 = Instant::now();
-        match decide_entry(entry, state.clone(), questions.clone()) {
+        let cache_key = cache_key(&[
+            kind.as_str(),
+            &entry.model,
+            &state.to_string(),
+            &questions.to_string(),
+        ]);
+        let mut was_cached = false;
+        let entry_result = if !force_no_cache() {
+            match cache_get(
+                &cache_key,
+                cfg.escalation_cache_ttl_s,
+                cfg.escalation_cache_max_entries,
+            ) {
+                Some((resp, model)) => {
+                    was_cached = true;
+                    note_telemetry(kind.as_str(), &model, 0, true);
+                    Ok(resp)
+                }
+                None => match minute_budget_check(cfg) {
+                    Err(e) => return Err(e),
+                    Ok(()) => {
+                        minute_budget_record();
+                        decide_entry(entry, state.clone(), questions.clone())
+                    }
+                },
+            }
+        } else {
+            match minute_budget_check(cfg) {
+                Err(e) => return Err(e),
+                Ok(()) => {
+                    minute_budget_record();
+                    decide_entry(entry, state.clone(), questions.clone())
+                }
+            }
+        };
+        match entry_result {
             Ok(resp) => {
-                record_usage(
-                    kind,
-                    entry.cred_index,
-                    &usage_from_value(&resp),
-                    attempt_t0.elapsed().as_millis() as u64,
-                    &crate::audit::now_iso8601(),
-                    false,
-                );
+                if !was_cached {
+                    record_usage(
+                        kind,
+                        entry.cred_index,
+                        &usage_from_value(&resp),
+                        attempt_t0.elapsed().as_millis() as u64,
+                        &crate::audit::now_iso8601(),
+                        false,
+                    );
+                    cache_put(
+                        cache_key.clone(),
+                        resp.clone(),
+                        entry.model.clone(),
+                        cfg.escalation_cache_max_entries,
+                    );
+                }
                 let conf = decisions_min_confidence(&resp, &questions);
                 let advance = match conf {
                     None => i < last,
@@ -1636,6 +1768,12 @@ pub fn decide_chain(
                     .and_then(|m| m.as_str())
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| entry.model.clone());
+                note_telemetry(
+                    kind.as_str(),
+                    &answered,
+                    attempt_t0.elapsed().as_millis() as u64,
+                    was_cached,
+                );
                 return Ok(DecideOutcome {
                     response: resp,
                     answered_model: answered,
@@ -1679,6 +1817,9 @@ pub fn embed_chain(
     cfg: &Config,
     text: &str,
 ) -> Result<(Vec<f64>, String, Vec<ChainAttempt>), String> {
+    if escalation_suppressed() {
+        return Err("escalation suppressed (budget)".to_string());
+    }
     let chain = slot_chain(cfg, SlotKind::Embedding);
     if chain.is_empty() {
         return Err("embedding model is not configured".to_string());
@@ -1686,6 +1827,31 @@ pub fn embed_chain(
     let mut attempts: Vec<ChainAttempt> = Vec::new();
     for entry in &chain {
         let t0 = Instant::now();
+        let cache_key = cache_key(&["embedding", &entry.model, text]);
+        let mut was_cached = false;
+        if !force_no_cache() {
+            if let Some((v, model)) = cache_get(
+                &cache_key,
+                cfg.escalation_cache_ttl_s,
+                cfg.escalation_cache_max_entries,
+            ) {
+                let vec: Vec<f64> = v
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
+                    .unwrap_or_default();
+                note_telemetry(SlotKind::Embedding.as_str(), &model, 0, true);
+                attempts.push(ChainAttempt {
+                    model: entry.model.clone(),
+                    outcome: "ok".to_string(),
+                });
+                audit_attempts(cfg, SlotKind::Embedding, &attempts);
+                return Ok((vec, model, attempts));
+            }
+        }
+        if let Err(e) = minute_budget_check(cfg) {
+            return Err(e);
+        }
+        minute_budget_record();
         match embed_entry_usage(entry, text) {
             Ok((v, usage)) => {
                 record_usage(
@@ -1701,6 +1867,20 @@ pub fn embed_chain(
                     outcome: "ok".to_string(),
                 });
                 audit_attempts(cfg, SlotKind::Embedding, &attempts);
+                if !was_cached {
+                    cache_put(
+                        cache_key.clone(),
+                        serde_json::json!(v),
+                        entry.model.clone(),
+                        cfg.escalation_cache_max_entries,
+                    );
+                    note_telemetry(
+                        SlotKind::Embedding.as_str(),
+                        &entry.model,
+                        t0.elapsed().as_millis() as u64,
+                        false,
+                    );
+                }
                 return Ok((v, entry.model.clone(), attempts));
             }
             Err(e) => attempts.push(ChainAttempt {
@@ -1715,6 +1895,155 @@ pub fn embed_chain(
 
 pub fn embed(cfg: &Config, text: &str) -> Result<Vec<f64>, String> {
     Ok(embed_chain(cfg, text)?.0)
+}
+
+
+// --- Exact-match reply cache, budgets, telemetry (P11) ---
+// Cached replies are exact matches only: the key hashes the
+// slot kind, model, and the full request payload, so a hit can
+// never serve a near-miss answer. Budgets bound live calls: a
+// per-minute sliding window shared by every slot, checked
+// before each live call; per-operation counting lives in the
+// operation state and is enforced by callers. Telemetry rides
+// a thread-local so the existing chain signatures stay put.
+
+#[derive(Clone, Debug)]
+pub struct EscalationTelemetry {
+    pub slot: String,
+    pub model: String,
+    pub latency_ms: u64,
+    pub cached: bool,
+}
+
+thread_local! {
+    static LAST_TELEMETRY: std::cell::RefCell<Option<EscalationTelemetry>> =
+        const { std::cell::RefCell::new(None) };
+    static FORCE_NO_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SUPPRESS_ESCALATION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+pub fn take_telemetry() -> Option<EscalationTelemetry> {
+    LAST_TELEMETRY.with(|c| c.borrow_mut().take())
+}
+
+pub fn set_force_no_cache(v: bool) {
+    FORCE_NO_CACHE.with(|c| c.set(v));
+}
+
+pub fn set_suppress_escalation(v: bool) {
+    SUPPRESS_ESCALATION.with(|c| c.set(v));
+}
+
+pub fn escalation_suppressed() -> bool {
+    SUPPRESS_ESCALATION.with(|c| c.get())
+}
+
+fn force_no_cache() -> bool {
+    FORCE_NO_CACHE.with(|c| c.get())
+}
+
+fn note_telemetry(slot: &str, model: &str, latency_ms: u64, cached: bool) {
+    LAST_TELEMETRY.with(|c| {
+        *c.borrow_mut() = Some(EscalationTelemetry {
+            slot: slot.to_string(),
+            model: model.to_string(),
+            latency_ms,
+            cached,
+        });
+    });
+}
+
+static REPLY_CACHE: std::sync::Mutex<
+    Option<std::collections::HashMap<String, (serde_json::Value, String, std::time::Instant)>>,
+> = std::sync::Mutex::new(None);
+
+pub fn cache_clear() {
+    if let Ok(mut g) = REPLY_CACHE.lock() {
+        *g = Some(std::collections::HashMap::new());
+    }
+}
+
+fn cache_key(parts: &[&str]) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            h.update(b"\x1f");
+        }
+        h.update(p.as_bytes());
+    }
+    format!("{:x}", h.finalize())
+}
+
+fn cache_get(
+    key: &str,
+    ttl_secs: u64,
+    _max_entries: usize,
+) -> Option<(serde_json::Value, String)> {
+    let mut g = REPLY_CACHE.lock().ok()?;
+    let map = g.get_or_insert_with(std::collections::HashMap::new);
+    match map.get(key) {
+        Some((v, m, at)) if at.elapsed() <= std::time::Duration::from_secs(ttl_secs.max(1)) => {
+            Some((v.clone(), m.clone()))
+        }
+        Some(_) => {
+            map.remove(key);
+            None
+        }
+        None => None,
+    }
+}
+
+fn cache_put(
+    key: String,
+    value: serde_json::Value,
+    model: String,
+    max_entries: usize,
+) {
+    if let Ok(mut g) = REPLY_CACHE.lock() {
+        let map = g.get_or_insert_with(std::collections::HashMap::new);
+        if map.len() >= max_entries.max(1) {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (_, _, at))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(key, (value, model, std::time::Instant::now()));
+    }
+}
+
+static CALL_TIMES: std::sync::Mutex<std::collections::VecDeque<std::time::Instant>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn minute_budget_check(cfg: &Config) -> Result<(), String> {
+    let mut g = CALL_TIMES
+        .lock()
+        .map_err(|_| "budget lock poisoned".to_string())?;
+    let cutoff = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    while let Some(front) = g.front() {
+        if *front < cutoff {
+            g.pop_front();
+        } else {
+            break;
+        }
+    }
+    if g.len() as u64 >= cfg.escalation_max_calls_per_minute.max(1) {
+        return Err(format!(
+            "BUDGET_EXCEEDED: escalation per-minute budget ({} calls/min) reached; local results continue without the model",
+            cfg.escalation_max_calls_per_minute.max(1)
+        ));
+    }
+    Ok(())
+}
+
+fn minute_budget_record() {
+    if let Ok(mut g) = CALL_TIMES.lock() {
+        g.push_back(std::time::Instant::now());
+    }
 }
 
 // --- Slot test connections (D7) ---
@@ -3093,5 +3422,41 @@ mod tests {
         let r: serde_json::Value =
             serde_json::from_str(r#"{"answers":{"target":{"type":"box"}}}"#).unwrap();
         assert!(parse_box(&r, "target").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod cache_budget_tests {
+    use super::*;
+
+    #[test]
+    fn cache_round_trip_and_key_determinism() {
+        cache_clear();
+        let k1 = cache_key(&["vision", "m", "prompt"]);
+        let k2 = cache_key(&["vision", "m", "prompt"]);
+        assert_eq!(k1, k2);
+        assert_ne!(k1, cache_key(&["vision", "m", "prompt!"]));
+        cache_put(k1.clone(), serde_json::json!("v"), "m".to_string(), 4);
+        let got = cache_get(&k1, 60, 4);
+        assert_eq!(got.map(|(v, _)| v), Some(serde_json::json!("v")));
+        cache_clear();
+        assert!(cache_get(&k1, 60, 4).is_none());
+    }
+
+    #[test]
+    fn minute_budget_blocks_over_limit() {
+        let mut cfg = Config::default();
+        cfg.escalation_max_calls_per_minute = 1;
+        {
+            let mut g = CALL_TIMES.lock().unwrap();
+            g.clear();
+            g.push_back(std::time::Instant::now());
+        }
+        let r = minute_budget_check(&cfg);
+        assert!(r.unwrap_err().starts_with("BUDGET_EXCEEDED"));
+        CALL_TIMES.lock().unwrap().clear();
+        assert!(minute_budget_check(&cfg).is_ok());
+        CALL_TIMES.lock().unwrap().clear();
     }
 }

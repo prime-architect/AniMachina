@@ -2,7 +2,10 @@
 
 **Status:** The complete build specification, self-contained: the full
 tool surface, permission model, model slots, and one acceptance suite,
-in build order. Build from this document.
+in build order. Build from this document. The tool surface is
+89 tools: §15 records the Prompts 1–12 improvement program that
+grew the original 70-tool surface, under the same backward-
+compatibility rules the program was written under.
 
 **Audience:** whoever builds winmuse. Host configuration for the operator
 is a separate document (`winmuse-host-setup.md`) and is not part of this
@@ -134,6 +137,23 @@ that involves displays uses a freshly enumerated layout (§9.1).
   picture to flag — the window is gone or degenerate. Minimized state
   is detected at capture time; all-black detection samples the frame
   (any channel above a near-black threshold counts as light).
+- **Capture-scoped coordinates (Prompt 2).** Every screenshot result
+  also carries a typed capture block with a pinnable `capture_id`
+  (target, origin, real and scaled sizes, scale), registered for
+  every capture — file-backed captures reuse the same id — and
+  valid for the captures TTL (`[captures] ttl_seconds`, default
+  900 s). Pointer tools (`mouse_move`, `click`, `drag`, `scroll`)
+  accept `capture_id`: coordinates are then interpreted in that
+  capture's frame, so a later capture cannot move the reference
+  frame. An unknown, expired, or mismatched `capture_id` is a
+  `STALE_CAPTURE` error, never a silent conversion through the most
+  recent screenshot.
+- **Region screenshots at native resolution (Prompt 4).** An
+  optional `region` {x, y, width, height} in real virtual-desktop
+  pixels takes precedence over monitor/hwnd targeting, may span
+  monitors, is clipped to the virtual desktop (the actual rect is
+  reported), and is a typed error when fully outside. The region
+  is captured at full resolution unless `scale_down` applies.
 
 ### 4.2 Input — mouse and keyboard
 
@@ -155,6 +175,21 @@ that involves displays uses a freshly enumerated layout (§9.1).
   (§8.1). Supports diff mode (§8.5).
 - `uia_act`: invoke patterns on an element (invoke, toggle, set value,
   expand, select) by reference.
+- `find_element` (Prompt 1): server-side search of a window's tree
+  returning only matching elements, so deep trees never need a
+  capped full dump filtered client-side. Criteria combine with AND
+  and at least one is required (else `invalid_request`): `name`,
+  role, `automation_id`, value-contains; targeted by `hwnd` or
+  `title` substring like the other tree tools, with `max_results`.
+  Matches are flat and carry live refs in the same system as
+  §8.1. Read-only; allowed under `observe`.
+- **Longer-lived refs (Prompt 3).** Element refs live 15 minutes.
+  After expiry a ref is re-resolved — by AutomationId, then tree
+  path, then name+type+rect (unique matches only) — when
+  `refs_allow_re_resolve` is on (default) and the per-call
+  `allow_re_resolve` is not false. An ambiguous re-resolution is a
+  `STALE_REF`, never a guess; strict refs (no re-resolve) behave
+  exactly as before.
 
 ### 4.4 Commands and processes
 
@@ -172,6 +207,29 @@ that involves displays uses a freshly enumerated layout (§9.1).
 - Persistent named shell sessions (create, send, read, kill).
 - Process tools: list, launch an application (visible or hidden), wait
   for start/exit, terminate.
+- **Jobs (Prompt 5).** `job_start` runs a shell command in the
+  background and returns immediately with a `job_id`; `job_poll`
+  reports state, `job_output` returns output by cursor offset,
+  `job_list` lists jobs, `job_kill` terminates the whole tree.
+  `job_start` is exec-class: full profile only, refused under
+  `observe` and `guided` exactly like `exec`. Poll/output/list are
+  read-only and work under `observe`. Jobs sit beside `exec` and
+  `shell_*`; they do not replace either.
+- **Structured PC-health tools (Prompt 8).** Native read-only
+  tools, all allowed under `observe`, implemented with Win32,
+  registry, WMI, and COM APIs only — never shell scraping:
+  `process_list` (pid, name, session, CPU seconds, memory,
+  start time; name filter, sort, limit; fields the caller cannot
+  open are null, never fabricated zeroes), `disk_info` (logical
+  drives plus physical disks via storage WMI, with an explicit
+  `physical_disks_error` when unavailable), `service_list` (SCM
+  state and start type), `startup_list` (Run/RunOnce keys plus
+  Startup folders), `event_log_query` (System/Application/Security
+  via WMI with typed `invalid_request` validation), `windows_update_status`
+  (pending-reboot registry indicators plus WUA COM pending/history,
+  explicit unavailable object when the API is absent), and
+  `installed_programs` (Uninstall registry keys, deduplicated,
+  sorted).
 
 ### 4.5 Windows and desktops
 
@@ -191,6 +249,18 @@ that involves displays uses a freshly enumerated layout (§9.1).
 - Read/write file transfer between client and machine, byte-exact,
   including multi-MB files — with content-hash verification and resumable
   chunked transfer for large files (§11).
+- **File maintenance (Prompt 9).** `find_files` searches the jail
+  by glob or case-insensitive substring, optionally recursive and
+  including directories, capped by `max_results`; symlinked
+  directories are not followed, results are sorted. `file_stat`
+  reports size, times, and SHA-256. `dir_size` totals a tree
+  recursively with entry counts and a `truncated` flag when the
+  visited cap cuts the walk short. All three are read-only and
+  jail-bounded like the other file tools.
+- **Atomic writes (Prompt 10, §11).** `write_file` accepts
+  `atomic: true` (assemble beside the target, rename on the
+  completing chunk) and `backup: true` (copy the previous target
+  to `<path>.bak` before the completing overwrite).
 
 ### 4.7 Clipboard
 
@@ -322,6 +392,15 @@ a client session idle beyond a bounded lifetime (default 600 seconds)
 is pruned, and its event queues and subscription state are dropped
 with it; dropping a subscription likewise evicts its session. Dead
 sessions never accumulate.
+
+Pollable catch-up (Prompt 6): `events_since` returns retained
+watcher/narration events with `seq` greater than a required
+`cursor` (starting at 0), oldest first, up to `limit` (default
+100, max 1000), plus `latest_cursor` and a `truncated` flag when
+events between the cursor and the oldest retained were dropped.
+Retention is the newest 1000 events, in memory; the log resets on
+server restart. It is the polling counterpart of the push queue
+above and does not change subscription behavior.
 
 ### 5.4 Session review — the feedback loop
 
@@ -493,6 +572,41 @@ renders from the live display layout, never takes focus, never receives
 input, and clears shortly after the sequence ends. Configurable: on/off,
 color, linger time.
 
+**Glow means input control (Prompt 12).** The frame is shown only
+while winmuse is accessing the operator's mouse or keyboard. The
+physical-input tools are `mouse_move`, `click`, `drag`, `scroll`,
+`key_press`, `type_text`, `paste_text`, and `input_batch` — by
+tool, not method: `sendinput` uses the physical input queue,
+`message` posts synthetic input messages to a window, and `uia`
+delivers through UIA patterns; all three are input delivery
+(§8.2). Everything else — screenshots, reads, files, `exec`,
+shells, jobs, UIA reads and non-input UIA actions
+(`invoke_element`, `set_element_value`), window management, all
+`browser_*` tools (CDP injection is not the operator's physical
+devices), clipboard, waits, and `operation_begin`/`operation_end`
+by themselves — never raises the glow. `[overlay] mode` selects
+the policy: `input_only` (default, the behavior above), `always`
+(the legacy any-operation glow), or `off` (never). Precedence:
+`[overlay] enabled = false` wins over every mode; `mode` then
+gates the glow. The action preview (§4, separate feature) is
+unaffected: non-input actions may still be previewed and audited
+without raising glow or banner. While the glow is on — and only
+then — a click-through hint banner sits at the top-centre of the
+primary screen: "winmuse is using your mouse & keyboard — Press
+ESC to cancel • <operator hotkey> to pause", rendered from the
+configured `operator_hotkey` (§7.3), re-centring on the primary
+geometry if the layout changes, and suppressed by
+`[overlay] input_hint_banner = false`. It appears inside agent
+screenshots only while input is active (the frame itself stays
+hidden during captures, as before). `operation_status` reports
+the typed fields `glow_visible`, `glow_reason`
+(`input` | `operation` | `none`; `operation` only in `always`
+mode), `input_active`, and `hint_banner_visible` alongside the
+existing fields; `overlay_visible` always equals `glow_visible`.
+No glow or banner ever leaks past the operation lifecycle: ESC
+cancel, explicit end, idle timeout, and session close all clear
+them through the same machinery as the frame.
+
 Alongside the frame, an **operating popup** appears while the agent is
 acting: a small fixed notice stating that the agent is operating the
 machine and naming the operator's controls — **Escape** stops the
@@ -619,6 +733,18 @@ text, delays, waits from §5.1) server-side. Execution stops at the first
 failed step; the result reports per-step outcomes, and unexecuted steps
 report not-run. A batch counts as one input sequence for the activity gate
 (§7.1), the indicator (§7.2), and the input lock (§7.5).
+
+`batch` (Prompt 7) generalizes the same idea to any tool: `steps`
+is an ordered array of {tool, args}; each step is dispatched
+exactly as if called directly — same profile, presence, control,
+and audit handling, because steps run through the one recursive
+dispatch path (the parity guarantee: one implementation, two
+facades). `operation_begin`/`operation_end`/`operation_status`,
+`batch` itself, and `input_batch` are refused as steps; unknown
+tools fail their step. Execution stops at the first failed step
+unless `stop_on_error: false`; results report per-step outcomes
+including not-run steps. A batch whose steps are all read-only
+may run under `observe`, like the read-only tools themselves.
 
 ## 9. Reading the machine honestly
 
@@ -1026,6 +1152,42 @@ are stacked identically to the primary row, with separator lines
 between fallback entries. The Settings window is single-instance:
 invoking it again focuses the already-open window.
 
+**Slot self-tests, telemetry, caching, budgets (Prompt 11).**
+`verify_slots` probes each configured slot with a minimal live
+request — uncached, and charged to no budget — returning per-slot
+`ok`, `latency_ms`, `model`, `detail`, and `tested_at`; an unknown
+slot name is an `invalid_request` error listing the valid slots.
+The same one-shot probes run once at startup when escalation is
+enabled, so a dead slot is distinguishable from a quiet one in the
+health report. Live replies are cached by exact match only (slot
+kind + model + full payload hash): `[escalation]
+cache_ttl_seconds` (default 300) and `cache_max_entries` (default
+128, oldest evicted); `no_cache: true` bypasses the cache on
+`verify_state` and `recall`, and `delete_my_data` clears it.
+Budgets bound live calls: a sliding per-minute window
+(`max_calls_per_minute`, default 60) refuses further calls with
+`BUDGET_EXCEEDED` while local fallbacks continue;
+`max_calls_per_operation` (default 50) counts model-backed calls
+in the automatic paths (`find_text` escalation, `recall`
+embeddings, region narration) in the operation state — when it is
+exhausted the automatic path skips the model and reports
+`escalation_skipped: "budget"`; manual `verify_state` counts only
+against the per-minute window and returns `BUDGET_EXCEEDED` as an
+error result. Cached hits do not consume budget. Model-backed
+results carry telemetry — `model_slot`, `model`, `latency_ms`,
+`cached`, and `confidence` where available (`find_text`,
+`verify_state`, `recall`, narration events). **Privacy guard:**
+before any automatic `find_text` escalation the server checks the
+focused element with UIA `IsPassword` (restricted to the find
+region when one is given); a password field — or an unknown
+answer, fail-closed — skips escalation entirely and reports
+`escalation_skipped: "sensitive"`. The operating doctrine behind
+this (§15, Prompt 11): cloud slots are the top rung, never the
+first; escalate on failure with the smallest evidence; sensitive
+content is never escalated; model conclusions are tiebreakers
+closed by a deterministic check, never gates on destructive
+actions.
+
 ### 9.6 Capture and generated-artifact lifecycle — what the server makes, it cleans up
 
 The rule covers everything the server generates in the course of
@@ -1109,7 +1271,18 @@ sends window titles and audit text to the embedding endpoint.
   acknowledged chunk within a configurable window. On write, the
   client may state the expected `chunk_sha256`: the server verifies
   it before writing and acknowledges progress only for the verified
-  chunk — a mismatch is refused and records no progress.
+  chunk — .
+- **Atomic writes (Prompt 10).** `write_file` with `atomic: true`
+  assembles chunks in a temporary file beside the target — the
+  temp file is the resume target — and renames over the target
+  only on the completing chunk, so the target is never observed
+  partially written; an abandoned atomic transfer leaves the
+  pre-existing target byte-identical. `backup: true` copies the
+  existing target to `<path>.bak` (overwriting an older `.bak`)
+  immediately before the completing overwrite. Both are reported
+  in the result (`atomic`, `completed`, `backup_path`) and
+  audit-logged through the call arguments. With `atomic: false`
+  (default) behavior is exactly as before.
 
 ## 12. Acceptance suite
 
@@ -1400,6 +1573,192 @@ existing settings are **preserved** across rebuilds and reinstalls —
 take a backup copy of the configuration before a rebuild, and restore
 it after; a rebuild never resets the operator to defaults.
 
+## 15. Tool improvement program (Prompts 1–12)
+
+The 89-tool surface grew from 70 by a twelve-prompt program
+(2026-12-13, requested by the operator, authored from a day of
+live client use). Every prompt ran under global constraints that
+remain in force for future work:
+
+1. **Server-side only** — no client wrappers, scripts, scheduled
+   tasks, or other external infrastructure.
+2. **Backward compatible — coexistence, not overwrite.** No tool
+   removed or renamed; no existing argument changed meaning. New
+   behavior arrives alongside the old (new tools, optional
+   arguments, additive response fields, config-gated modes), and
+   parallel paths are two facades over one implementation with a
+   parity expectation between them. Deprecation is expressed in
+   descriptions, never by removal. The one deliberate overwrite is
+   the default glow policy (§7.2, Prompt 12), which is itself
+   config-reversible to the legacy behavior.
+3. **Profile gating parity.** Read-only tools work under
+   `observe`; acting/executing/writing tools refuse under
+   `observe`, and exec-class tools under `guided` too, exactly
+   like their existing siblings. Each tool states its gating in
+   its description.
+4. **Audit everything; no lifecycle leaks.** New tools audit like
+   existing ones; acting tools never leave an operation, overlay,
+   or preview active after returning or after disconnecting.
+5. **Structured, typed results.** Typed fields over prose;
+   fully-typed input schemas (Prompt 10 enforces mechanically).
+6. **Verify live.** Unit tests necessary, live checks on the
+   running server sufficient; report actual output, and confirm
+   the tested build is the listening process.
+7. **Operator standing rules.** Test writes only to harmless jail
+   paths; never disrupt the foreground session during tests;
+   always end operations begun.
+
+Each subsection below records the problem, the behavior as built
+(the normative statement going forward), where it lives in code,
+and its verification. Section references point at the chapter
+that owns the standing rule.
+
+### 15.1 Prompt 1 — server-side element search (`find_element`)
+
+Problem: a deep tree forced a capped `list_elements` dump and
+client-side filtering. As built (§4.3): server-side AND-criteria
+search with live refs, read-only under every profile. Code:
+`uia.rs` (bounded walk issuing refs only for matches),
+`server.rs` dispatch arm. Verified by unit tests over the
+match/filter logic and live search against a real window.
+
+### 15.2 Prompt 2 — capture-scoped coordinates (`capture_id`)
+
+Problem: coordinates were interpreted against the most recent
+screenshot, so any intervening capture silently moved the frame.
+As built (§4.1): every capture registers a typed `capture_id`
+frame (file-backed captures reuse the cache id); pointer tools
+accept `capture_id` and refuse expired/unknown/mismatched ids
+with `STALE_CAPTURE`. The implicit most-recent-screenshot path is
+unchanged for clients that never pass an id. Code: `captures.rs`
+registry, `server.rs` coordinate resolution.
+
+### 15.3 Prompt 3 — longer-lived, identity-based refs
+
+Problem: refs died with the snapshot, and `STALE_REF` after any
+UI change made long flows brittle. As built (§4.3): 15-minute
+ref TTL, then identity re-resolution (AutomationId → tree path →
+unique name+type+rect), config- and per-call-gated, ambiguous
+matches refusing. Code: `uia.rs` identity store and re-resolve
+chain, `config.rs` `refs_allow_re_resolve`.
+
+### 15.4 Prompt 4 — region screenshots at native resolution
+
+Problem: small targets needed full-monitor captures downscaled
+past legibility. As built (§4.1): `region` targeting in real
+pixels with virtual-desktop clipping, explicit out-of-bounds
+errors, and the actual clipped rect reported. Code:
+`captures.rs`/`capture.rs` region path, `screenshot` arm.
+
+### 15.5 Prompt 5 — a job model (`job_*`)
+
+Problem: `exec` blocks, so multi-minute work (DISM, SFC,
+installers) needed polling hacks. As built (§4.4): background
+jobs with ids, state polling, cursor-based output, listing, and
+tree kill; start is exec-class full-only, reads are observe-safe.
+Code: `jobs.rs`, dispatch arms, `READ_ONLY` classification
+(job_poll/job_output/job_list).
+
+### 15.6 Prompt 6 — pollable events (`events_since`)
+
+Problem: push-only subscriptions gave a client that reconnected
+or lagged no catch-up path. As built (§5.3): a sequenced,
+bounded (newest 1000, in-memory) event log with cursor-based
+polling and explicit truncation signalling. Code: `events.rs`
+retention log, `events_since` arm.
+
+### 15.7 Prompt 7 — generalized `batch`
+
+Problem: only input sequences could batch; mixed read/act flows
+paid a round-trip and re-gating per step. As built (§8.6): any
+tool as a step through the recursive dispatch path, so parity
+with direct calls is structural, not reimplemented; all-readonly
+batches run under `observe`. Code: `server.rs` `batch` arm and
+the `batch_all_readonly`/`step_result_value` helpers.
+
+### 15.8 Prompt 8 — structured PC-health tools
+
+Problem: health questions (processes, services, update state,
+event logs) needed shell scraping with fabricated-looking
+values. As built (§4.4): seven native read-only tools over
+Win32/registry/WMI/COM, honest nulls and explicit unavailable
+objects instead of invented numbers. Code: `sysinfo.rs`
+(Toolhelp processes, drive/volume APIs, SCM, registry, WMI,
+hardcoded-WUA-CLSID COM activation).
+
+### 15.9 Prompt 9 — file maintenance tools
+
+Problem: no server-side file search/stat/size inside the jail.
+As built (§4.6): `find_files`, `file_stat`, `dir_size`, all
+jail-bounded and read-only. Code: `files.rs`.
+
+### 15.10 Prompt 10 — typed schemas, structured results, atomic writes
+
+Problem: untyped schema arguments (`tab`, `options`), JSON
+double-parsing by clients, a duplicate window-list tool, and
+torn in-place writes. As built:
+
+- **Typed schemas.** Every property in every tool's input schema
+  carries an explicit `type` (or a union for `tab`:
+  string target-id | integer index; and for `verify_state`
+  `options`: string array | string map). Accepted values did not
+  change — annotation only. A unit test
+  (`schema_audit_every_property_typed`) iterates the full tool
+  list and fails on any untyped property, so regressions are
+  mechanical failures.
+- **Structured results.** Any result whose text block parses as
+  a JSON object or array is ALSO returned as MCP
+  `structuredContent`, byte-identical text retained for
+  text-only clients; error results are never mirrored. Tool
+  definitions declare `outputSchema` for fixed-shape results
+  (precise shapes for core tools, generic object schemas
+  elsewhere; `screenshot` (image plus text) and `shell_list`
+  (a bare JSON array, which pre-2026-07-28 peers cannot carry as
+  an outputSchema) declare none).
+- **Alias deprecation.** `window_list` is marked deprecated in
+  its description ("Alias of list_windows; use list_windows");
+  documentation points at `list_windows` only. Not removed.
+- **Atomic writes.** `write_file` `atomic`/`backup` (§11).
+
+Code: `server.rs` (`add_structured_content` at the `call_tool`
+funnel, `output_schema_for`, audit test), `files.rs` atomic path.
+
+### 15.11 Prompt 11 — cloud model slots: self-tests, telemetry, caching, budgets
+
+Problem: slot health was invisible (all tests null), identical
+questions paid repeatedly, and nothing bounded spend. As built
+(§9.5): `verify_slots` live probes plus startup probes, exact-
+match reply cache, per-minute/per-operation budgets with
+`BUDGET_EXCEEDED`, per-result telemetry, and the fail-closed
+password privacy guard on automatic escalation. The usage
+doctrine this serves is recorded in §9.5. Code: `escalation.rs`
+(WinRT HTTP is serialized and its MTA anchored on the main thread
+with per-thread apartment init — a process-wide Once left the
+cached HttpClient activation factory dangling after short-lived
+threads exited, crashing the process; cache/budget/telemetry
+infrastructure inside the three chain
+functions; `test_slot` probes bypass cache and budgets),
+`state.rs` `OpState.esc_calls`, `uia.rs` `focused_password`,
+`events.rs` narration accounting, `main.rs` startup probes.
+Note: the slot count is four (`vision`, `decision_text`,
+`decision_image`, `embedding`), matching `SlotKind::ALL`.
+
+### 15.12 Prompt 12 — glow only during input, with hint banner
+
+Problem: the glow lit for everything, including reads that
+cannot disturb the operator, so it warned about nothing. As
+built (§7.2): `overlay_mode` (`input_only` default | `always` |
+`off`) with `overlay_enabled` precedence, the physical-input
+tool classification, the top-centre cancel/pause hint banner
+rendered from the configured hotkey and tied to the glow
+lifecycle (including inside screenshots during input, where the
+frame itself stays hidden), `[overlay] input_hint_banner`
+toggle, GUI exposure beside the existing overlay settings, and
+the typed `operation_status` glow fields. Code: `overlay.rs`
+(policy in the poll loop, banner window beside the operating
+popup), `state.rs` `InputActiveGuard`, `server.rs` dispatch
+classification and status fields, `config.rs`, `gui.rs`.
+
 ## Appendix A. Result and refusal codes
 
 Every refusal or degraded result carries one of these codes, so a
@@ -1424,3 +1783,6 @@ path produced it.
 | `module_unavailable` | An optional module (browser §4.9, a model slot §9.5) is disabled, unconfigured, or unreachable. | Use the fallback path the spec names for that module. |
 | `timed_out` | A wait or command exceeded its timeout (§5.1, §4.4); the result carries the final state or partial output. | Inspect the returned state and decide; do not blind-retry. |
 | `focus_expired` | The holder's focus/lock lease lapsed under the 45-second inactivity auto-cancel (§7.5). | Re-acquire explicitly; the interrupted sequence is not resumed. |
+| `stale_capture` | A `capture_id` frame expired or no longer matches the request (§4.1, Prompt 2). | Take a fresh screenshot and use its `capture_id`. |
+| `budget_exceeded` | The escalation per-minute budget refused a model call (§9.5, Prompt 11); local fallbacks continue where they exist. | Proceed locally, or wait for the window to slide. |
+| `invalid_request` | Arguments are malformed or fail validation (e.g. `find_element` without criteria, an unknown `verify_slots` slot, `event_log_query` log/since). | Fix the arguments as the message names them; do not retry unchanged. |

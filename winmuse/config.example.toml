@@ -90,14 +90,19 @@ default_method = "sendinput"
 # bind. The Settings GUI field carries the same value.)
 
 [overlay]
-# The operation overlay (glow frame + toast). Default OFF in the
-# fork: the app lives in the tray unless the user opens it.
+# The operation overlay glow frame. Default OFF in the fork: the
+# app lives in the tray unless the user opens it. enabled=false
+# wins over every mode below (no glow, no banner).
 enabled = false
-# Toast language: "" (follow the OS), "ja", or "en".
-lang = ""
-# Custom toast text for the active state; empty = built-in wording.
-# title = ""
-# sub = ""
+# Small "operating" popup while a task runs. Default on.
+# operating_popup = true
+# When the glow may show (Prompt 12): "input_only" (default: only
+# while physical mouse/keyboard input is delivered), "always"
+# (legacy: any operation), or "off" (never).
+# mode = "input_only"
+# Top-centre "ESC to cancel / hotkey to pause" hint banner shown
+# while the glow is on. Default true.
+# input_hint_banner = true
 
 [preview]
 # The action preview window (top-right; shows what the agent just
@@ -169,6 +174,11 @@ backend = "auto"
 # triggers = ["find_miss"]        # find_miss | low_confidence | manual_only
 # trim_threshold_chars = 12000
 # trim_via_vision = false
+# Exact-match reply cache + budgets (Prompt 11):
+# cache_ttl_seconds = 300        # reply cache TTL
+# cache_max_entries = 128        # reply cache bound (oldest evicted)
+# max_calls_per_minute = 60      # sliding window; then BUDGET_EXCEEDED
+# max_calls_per_operation = 50   # automatic paths per operation
 # The API key is entered in Settings and stored in Windows
 # Credential Manager; it is never written to this file.
 # A legacy [vision] section is ignored (clean break).

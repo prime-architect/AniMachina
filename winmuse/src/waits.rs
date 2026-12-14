@@ -178,7 +178,7 @@ pub fn uia_contains(hwnd: isize, query: &str) -> bool {
         return true;
     }
     for r in candidate_refs(&v).iter().take(12) {
-        if let Ok(t) = crate::uia::get_element_text(r) {
+        if let Ok((t, _)) = crate::uia::get_element_text(r, false) {
             if t.to_lowercase().contains(&q) {
                 return true;
             }

@@ -67,6 +67,11 @@ fn spawn_narration(
         {
             return;
         }
+        if shared.op.lock().map(|op| op.esc_calls as u64).unwrap_or(0)
+            >= cfg.escalation_max_calls_per_operation.max(1)
+        {
+            return;
+        }
         let criteria = serde_json::json!({
             "dialog_appeared": "A dialog, popup, or blocking window appeared.",
             "text_changed": "Text content changed (typing, labels, values).",
@@ -89,6 +94,12 @@ fn spawn_narration(
         ) else {
             return;
         };
+        let tel = crate::escalation::take_telemetry();
+        if tel.as_ref().map(|t| !t.cached).unwrap_or(false) {
+            if let Ok(mut op) = shared.op.lock() {
+                op.esc_calls += 1;
+            }
+        }
         let Some((cat, _probs, conf)) =
             crate::escalation::parse_choice(&out.response, "change")
         else {
@@ -105,17 +116,19 @@ fn spawn_narration(
             region[0],
             region[1]
         );
+        let params = json!({
+            "event": "region_changed",
+            "region": region,
+            "changed_fraction": frac,
+            "narration": line.clone(),
+            "model_slot": tel.as_ref().map(|t| t.slot.clone()),
+            "latency_ms": tel.as_ref().map(|t| t.latency_ms),
+            "cached": tel.as_ref().map(|t| t.cached),
+            "confidence": conf,
+        });
+        shared.event_log.append("region_changed", params.clone());
         for sid in sids {
-            enqueue_event(
-                &shared,
-                &sid,
-                json!({
-                    "event": "region_changed",
-                    "region": region,
-                    "changed_fraction": frac,
-                    "narration": line.clone(),
-                }),
-            );
+            enqueue_event(&shared, &sid, params.clone());
         }
     });
 }
@@ -320,6 +333,86 @@ pub fn region_changed_fraction(a: &image::RgbaImage, b: &image::RgbaImage) -> f6
 /// `winmuse/event` notifications to subscribed sessions.
 /// Baselines advance every tick whether or not anyone is
 /// subscribed, so subscriptions only see post-subscribe changes.
+/// Bounded in-memory event log (Prompt 6): every watcher /
+/// narration event also lands here with a monotonic sequence
+/// number, so a client that was disconnected (or never
+/// subscribed) can catch up with `events_since`. In-memory
+/// only: it resets on server restart. Retention is bounded
+/// (newest `EVENT_LOG_CAP` records); a cursor behind the
+/// oldest retained record reports `truncated`.
+pub const EVENT_LOG_CAP: usize = 1000;
+
+#[derive(Clone, Debug)]
+pub struct EventRecord {
+    pub seq: u64,
+    pub topic: String,
+    pub params: Value,
+}
+
+struct EventLogInner {
+    seq: u64,
+    records: std::collections::VecDeque<EventRecord>,
+}
+
+pub struct EventLog {
+    inner: std::sync::Mutex<EventLogInner>,
+}
+
+impl Default for EventLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EventLog {
+    pub fn new() -> Self {
+        EventLog {
+            inner: std::sync::Mutex::new(EventLogInner {
+                seq: 0,
+                records: std::collections::VecDeque::new(),
+            }),
+        }
+    }
+
+    /// Append one event; returns its sequence number (from 1).
+    pub fn append(&self, topic: &str, params: Value) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        inner.seq += 1;
+        let seq = inner.seq;
+        inner.records.push_back(EventRecord {
+            seq,
+            topic: topic.to_string(),
+            params,
+        });
+        while inner.records.len() > EVENT_LOG_CAP {
+            inner.records.pop_front();
+        }
+        seq
+    }
+
+    /// Records with seq > cursor, up to `limit` oldest first,
+    /// plus the latest seq and whether records between the
+    /// cursor and the oldest retained were dropped.
+    pub fn since(&self, cursor: u64, limit: usize) -> (Vec<EventRecord>, u64, bool) {
+        let inner = self.inner.lock().unwrap();
+        let latest = inner.seq;
+        let oldest = inner
+            .records
+            .front()
+            .map(|r| r.seq)
+            .unwrap_or(latest.saturating_add(1));
+        let truncated = cursor + 1 < oldest;
+        let recs: Vec<EventRecord> = inner
+            .records
+            .iter()
+            .filter(|r| r.seq > cursor)
+            .take(limit.max(1))
+            .cloned()
+            .collect();
+        (recs, latest, truncated)
+    }
+}
+
 pub fn spawn_events_watcher(shared: Arc<Shared>) {
     std::thread::spawn(move || {
         let mut prev_fg: Option<crate::presence::Presence> = None;
@@ -476,6 +569,7 @@ pub fn spawn_events_watcher(shared: Arc<Shared>) {
                 match shared.tokio_handle() {
                     Some(_) => {
                         for (topic, params, region) in &events {
+                            shared.event_log.append(topic, params.clone());
                             for (sid, set) in &subs_snapshot {
                                 if !set.topics.contains(topic) {
                                     continue;
@@ -575,5 +669,45 @@ mod queue_tests {
         let (dropped, rest) = q.take_all();
         assert_eq!(dropped, 0);
         assert_eq!(rest.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod event_log_tests {
+    use super::*;
+
+    #[test]
+    fn since_cursor_and_truncation() {
+        let log = EventLog::new();
+        assert_eq!(log.append("a", json!({"n": 1})), 1);
+        assert_eq!(log.append("b", json!({"n": 2})), 2);
+        let (recs, latest, truncated) = log.since(0, 100);
+        assert_eq!(recs.len(), 2);
+        assert_eq!(latest, 2);
+        assert!(!truncated);
+        assert_eq!(recs[0].topic, "a");
+        let (recs, latest, truncated) = log.since(2, 100);
+        assert!(recs.is_empty());
+        assert_eq!(latest, 2);
+        assert!(!truncated);
+        let (recs, _, _) = log.since(1, 1);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].seq, 2);
+    }
+
+    #[test]
+    fn retention_bounds_and_truncates_old_cursor() {
+        let log = EventLog::new();
+        for i in 0..(EVENT_LOG_CAP + 5) {
+            log.append("t", json!({"n": i}));
+        }
+        let (recs, latest, truncated) = log.since(0, 2000);
+        assert_eq!(latest, (EVENT_LOG_CAP + 5) as u64);
+        assert_eq!(recs.len(), EVENT_LOG_CAP);
+        assert!(truncated);
+        assert_eq!(recs[0].seq, 6);
+        // A cursor at the oldest retained boundary is not truncated.
+        let (_, _, truncated2) = log.since(5, 10);
+        assert!(!truncated2);
     }
 }

@@ -57,7 +57,7 @@ pub fn now_iso8601() -> String {
 fn is_text_bearing_key(key: &str) -> bool {
     matches!(
         key.to_ascii_lowercase().as_str(),
-        "text" | "value" | "command" | "input" | "data" | "query" | "prompt"
+        "text" | "value" | "command" | "command_line" | "input" | "data" | "query" | "prompt"
             | "password" | "api_key" | "token" | "secret"
     )
 }

@@ -753,18 +753,176 @@ let _ = std::fs::remove_file(f);
     }
 }
 
+/// Read-only tool names (mirrors the dispatch wrapper's list;
+/// used to classify batch steps for the observe shortcut).
+pub const READ_ONLY_TOOLS: [&str; 44] = [
+    "screenshot", "screen_info", "list_windows", "window_list", "list_elements", "find_element",
+    "get_element_text", "read_file", "list_dir", "clipboard_get", "find_text",
+    "presence", "desktop_list", "shell_list", "wait_for_window", "wait_for_text",
+    "wait_for_change", "wait_for_process", "audit_export", "read_window", "health", "subscribe", "unsubscribe", "session_review",
+    "fetch_raw_result", "recall", "verify_state", "browser_status", "diagnostics_bundle",
+    "job_poll", "job_output", "job_list", "events_since",
+    "process_list", "disk_info", "service_list", "startup_list", "event_log_query", "windows_update_status", "installed_programs",
+    "find_files", "file_stat", "dir_size", "verify_slots",
+];
+
+/// True when every step of a `batch` call is read-only, so the
+/// batch itself may run under the observe profile (each step is
+/// still dispatched through the normal wrapper when it runs).
+pub fn batch_all_readonly(args: Option<&Map<String, Value>>) -> bool {
+    let Some(steps) = args.and_then(|a| a.get("steps")).and_then(|v| v.as_array()) else {
+        return false;
+    };
+    if steps.is_empty() {
+        return false;
+    }
+    steps.iter().all(|s| {
+        s.get("tool")
+            .and_then(|t| t.as_str())
+            .map(|t| READ_ONLY_TOOLS.contains(&t))
+            .unwrap_or(false)
+    })
+}
+
+/// Failure detection for one dispatched batch step result
+/// (Prompt 7): transport errors, a non-ok Appendix A code
+/// block (the wrapper appends it last), and the wrapper's
+/// refusal/gate refusal texts all count as step failures.
+pub fn batch_step_failed(result: &CallToolResult) -> bool {
+    if result.is_error == Some(true) {
+        return true;
+    }
+    let texts: Vec<&str> = result
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if let Some(last) = texts.last() {
+        if let Ok(v) = serde_json::from_str::<Value>(last) {
+            if let Some(code) = v.get("code").and_then(|x| x.as_str()) {
+                if v.as_object().map(|o| o.len()).unwrap_or(usize::MAX) == 1 && code != "ok" {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(first) = texts.first() {
+        for prefix in [
+            "REFUSED:",
+            "GATED:",
+            "SUSPENDED:",
+            "CONTROLLED_BY_OTHER:",
+            "STALE_REF",
+            "STALE_CAPTURE",
+            "invalid_request",
+            "unknown_job",
+        ] {
+            if first.starts_with(prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// One step's result as a JSON value (Prompt 7): a lone JSON
+/// text block passes through parsed, lone plain text stays a
+/// string, image blocks are summarized (mime + byte count)
+/// with their sibling texts, and the wrapper's trailing
+/// Appendix A code block is dropped.
+pub fn step_result_value(result: &CallToolResult) -> Value {
+    let mut texts: Vec<String> = Vec::new();
+    let mut image: Option<(String, usize)> = None;
+    for block in &result.content {
+        match block {
+            ContentBlock::Text(t) => texts.push(t.text.clone()),
+            ContentBlock::Image(i) => image = Some((i.mime_type.clone(), i.data.len())),
+            _ => {}
+        }
+    }
+    if let Some(last) = texts.last() {
+        if let Ok(v) = serde_json::from_str::<Value>(last) {
+            if let Some(obj) = v.as_object() {
+                if obj.len() == 1 && obj.contains_key("code") {
+                    texts.pop();
+                }
+            }
+        }
+    }
+    if let Some((mime, bytes)) = image {
+        return json!({
+            "image_mime_type": mime,
+            "image_bytes": bytes,
+            "texts": texts,
+        });
+    }
+    match texts.len() {
+        0 => Value::Null,
+        1 => serde_json::from_str::<Value>(&texts[0])
+            .unwrap_or_else(|_| Value::String(texts[0].clone())),
+        _ => json!({ "texts": texts }),
+    }
+}
+
 impl CuServer {
     pub fn new(shared: Arc<Shared>) -> Self {
         Self { shared }
     }
 
+/// Tools whose results are not a single JSON object (image plus
+/// text composites, or a bare JSON array) and therefore declare
+/// no outputSchema (Prompt 10). shell_list returns an array,
+/// which pre-2026-07-28 peers cannot carry as outputSchema or
+/// structuredContent (rmcp strips non-object roots for them);
+/// its text block remains the canonical result.
+pub const FREE_FORM_OUTPUT_TOOLS: [&str; 2] = ["screenshot", "shell_list"];
+
+/// Output schema for a tool whose result shape is fixed
+/// (Prompt 10): precise shapes for the core documented tools,
+/// a generic object schema for the remaining JSON-object
+/// results, an array schema for shell_list, and None for
+/// free-form results.
+fn output_schema_for(name: &str) -> Option<std::sync::Arc<serde_json::Map<String, Value>>> {
+    if Self::FREE_FORM_OUTPUT_TOOLS.contains(&name) {
+        return None;
+    }
+    let v = match name {
+        "operation_status" => json!({"type": "object", "properties": {
+            "active": {"type": "boolean"}, "cancelled": {"type": "boolean"},
+            "overlay_visible": {"type": "boolean"}}}),
+        "health" => json!({"type": "object", "properties": {
+            "version": {"type": "string"}, "capture_backend": {"type": "string"}}}),
+        "list_dir" => json!({"type": "object", "properties": {
+            "path": {"type": "string"}, "entries": {"type": "array"}}}),
+        "screen_info" => json!({"type": "object", "properties": {
+            "monitors": {"type": "array"}}}),
+        "list_windows" | "window_list" => json!({"type": "object", "properties": {
+            "windows": {"type": "array"}}}),
+        "write_file" => json!({"type": "object", "properties": {
+            "path": {"type": "string"}, "wrote": {"type": "integer"},
+            "offset": {"type": "integer"}, "total_size": {"type": "integer"},
+            "chunk_sha256": {"type": "string"}, "file_sha256": {"type": "string"},
+            "transfer_id": {"type": "string"}, "acked_offset": {"type": "integer"},
+            "atomic": {"type": "boolean"}, "completed": {"type": "boolean"}}}),
+        "verify_slots" => json!({"type": "object", "properties": {
+            "slots": {"type": "array"}}}),
+        "job_list" => json!({"type": "object", "properties": {
+            "jobs": {"type": "array"}}}),
+        _ => json!({"type": "object"}),
+    };
+    Some(std::sync::Arc::new(v.as_object().unwrap().clone()))
+}
+
     fn tools() -> Vec<Tool> {
         let schema = |v: Value| v.as_object().unwrap().clone();
         let empty = || schema(json!({"type": "object", "properties": {}}));
-        vec![
+        let mut tools = vec![
             Tool::new(
                 "operation_begin",
-                "Begin an operation session: clears any ESC cancellation and shows the on-screen overlay (blue glow frame + toast) so the user can see that muse is operating. Call before a run of actions.",
+                "Begin an operation session: clears any ESC cancellation and shows the on-screen overlay (blue glow frame + toast) so the user can see that muse is operating. With the default overlay_mode=input_only the glow appears only while physical input is delivered; overlay_mode=always keeps the legacy any-operation glow. Call before a run of actions.",
                 schema(json!({"type": "object", "properties": {
                     "label": {"type": "string", "default": ""}}})),
             ),
@@ -786,19 +944,75 @@ impl CuServer {
                     "path": {"type": "string", "default": "audit-export.html"}}}))
             ),
             Tool::new(
+                "process_list",
+                "List running processes natively (Prompt 8, read-only; allowed under observe): pid, name, session_id, cpu_seconds (kernel+user), working_set_bytes, private_bytes, started_at. Optional `name_contains` substring filter (case-insensitive), `sort` one of cpu_seconds (default, descending), working_set_bytes (descending), or name (ascending), and `limit` (default 100, max 1000). Processes the caller cannot open report null cpu/memory fields, never fabricated zeroes.",
+                schema(json!({"type": "object", "properties": {
+                    "name_contains": {"type": "string"},
+                    "sort": {"type": "string", "enum": ["cpu_seconds", "working_set_bytes", "name"], "default": "cpu_seconds"},
+                    "limit": {"type": "integer", "default": 100}}})),
+            ),
+            Tool::new(
+                "disk_info",
+                "Logical drives plus physical-disk facts (Prompt 8, read-only; allowed under observe): per drive — letter, volume label, file system, type (fixed/removable/remote/cdrom), total/free/available bytes, and is_system for the Windows volume; plus physical_disks (model, media_type hdd/ssd, size_bytes, health) from storage WMI. If physical-disk WMI is unavailable the field is `physical_disks_error` with the reason instead. No arguments.",
+                schema(json!({"type": "object", "properties": {}})),
+            ),
+            Tool::new(
+                "service_list",
+                "List Windows services natively via the Service Control Manager (Prompt 8, read-only; allowed under observe): name, display_name, state (running/stopped/other), pid, and start_type (boot/system/auto/auto_delayed/manual/disabled, or unknown when the config cannot be read). Optional `state` filter (running, stopped, all — default all) and `name_contains` substring filter over name and display name (case-insensitive). Sorted by name.",
+                schema(json!({"type": "object", "properties": {
+                    "state": {"type": "string", "enum": ["running", "stopped", "all"], "default": "all"},
+                    "name_contains": {"type": "string"}}})),
+            ),
+            Tool::new(
+                "startup_list",
+                "List startup entries (Prompt 8, read-only; allowed under observe): HKCU/HKLM Run and RunOnce registry values plus the user and common Startup folders, each as {name, command, source}, sorted by name. No arguments.",
+                schema(json!({"type": "object", "properties": {}})),
+            ),
+            Tool::new(
+                "event_log_query",
+                "Query the Windows event log natively via WMI (Prompt 8, read-only; allowed under observe): newest first entries with {timestamp (UTC ISO-8601), level (error/warning/information/success/failure_audit), source, event_id, message}. `log` is System (default), Application, or Security; optional `since` ISO-8601 UTC timestamp, `level` exact filter, `provider_contains` case-insensitive substring on the source, and `limit` (default 50, max 500). Invalid log/since values are typed invalid_request errors.",
+                schema(json!({"type": "object", "properties": {
+                    "log": {"type": "string", "enum": ["System", "Application", "Security"], "default": "System"},
+                    "since": {"type": "string"},
+                    "level": {"type": "string"},
+                    "provider_contains": {"type": "string"},
+                    "limit": {"type": "integer", "default": 50}}})),
+            ),
+            Tool::new(
+                "windows_update_status",
+                "Windows Update health (Prompt 8, read-only; allowed under observe): pending_reboot from native registry indicators (the indicator names found are listed), plus pending_updates {count, titles}, last_search_time, last_install_time, history_count, and recent history entries {title, result_code, result, date} from the WUA COM API. When the WUA API is unavailable those fields are an explicit unavailable object with the reason — never fabricated counts. No arguments.",
+                schema(json!({"type": "object", "properties": {}})),
+            ),
+            Tool::new(
+                "installed_programs",
+                "List installed programs from the Uninstall registry keys (64-bit, WOW64, and per-user; deduplicated by name+version+publisher, sorted by name): name, version, publisher, install_date, size_bytes (EstimatedSize when reported). Read-only; allowed under observe. No arguments.",
+                schema(json!({"type": "object", "properties": {}})),
+            ),
+            Tool::new(
+                "verify_slots",
+                "Test escalation model slots (Prompt 11, read-only; allowed under observe): probe each configured slot with a minimal live request (uncached; budget counters are not charged) and report per-slot ok, latency_ms, model, detail, and tested_at. `slots` is an array of slot names (vision, decision_text, decision_image, embedding); omitted or empty means all configured slots. An unknown slot name is a typed invalid_request error listing the valid slots.",
+                schema(json!({"type": "object", "properties": {
+                    "slots": {"type": "array", "items": {"type": "string"}}}})),
+            ),
+            Tool::new(
                 "health",
                 "Capability health report (B6): capture backend in use (dxgi/gdi; force via the [capture] backend config), per-monitor capture probe results, UIA health, input methods available, server version, and config in effect. Degraded capabilities are reported as degraded, not hidden.",
                 empty(),
             ),
             Tool::new(
                 "screenshot",
-                "Capture a monitor, a window, or the full virtual desktop. Targets: `monitor` (0-based index from screen_info; default primary), `hwnd` (from list_windows; captured with PrintWindow, works on covered windows), or `virtual_desktop: true` (all monitors stitched). Returns a PNG plus a text line stating the target, its real-pixel origin in virtual-desktop coordinates, real and scaled sizes, and scale. A downscaled copy (at most 1280 px wide) is returned by default for token economy; set `scale_down: false` for full resolution. Give mouse coordinates in the returned image's pixel space; they map back via that capture's explicit target/origin/scale (or set `real_coordinates: true` on mouse tools to pass real virtual-desktop pixels directly). A foreground JSON block also reports display_layout_changed (with the new layout) when monitors changed since the previous capture. Set `file_backed: true` to also store the PNG in the captures cache (C10) and receive a capture_id you can discard later. With `marks: true`, numbered boxes are drawn on the returned image over UIA elements and a mark map (number, name, role, bounds, ref) is returned; act by number with click {mark: N} or mouse_move {mark: N} (C3). Window and monitor captures enumerate only intersecting windows; virtual_desktop walks the desktop. Partial results carry marks_truncated and marks_scope.",
+                "Capture a monitor, a window, or the full virtual desktop. Targets: `monitor` (0-based index from screen_info; default primary), `hwnd` (from list_windows; captured with PrintWindow, works on covered windows), or `virtual_desktop: true` (all monitors stitched). Returns a PNG plus a text line stating the target, its real-pixel origin in virtual-desktop coordinates, real and scaled sizes, and scale. A downscaled copy (at most 1280 px wide) is returned by default for token economy; set `scale_down: false` for full resolution. Give mouse coordinates in the returned image's pixel space; they map back via that capture's explicit target/origin/scale (or set `real_coordinates: true` on mouse tools to pass real virtual-desktop pixels directly). A foreground JSON block also reports display_layout_changed (with the new layout) when monitors changed since the previous capture. Every call also returns a typed capture block with a pinnable `capture_id` (target, origin, real/scaled sizes, scale; valid for the captures TTL, 15 minutes by default) that pointer tools accept as `capture_id` so later captures cannot move their reference frame. Set `file_backed: true` to also store the PNG in the captures cache (C10) and receive a capture_id you can discard later. An optional `region` {x, y, width, height} in real virtual-desktop pixels takes precedence over monitor/hwnd targeting, may span monitors, is clipped to the virtual desktop (the actual rect is reported), and is a typed error when fully outside. With `marks: true`, numbered boxes are drawn on the returned image over UIA elements and a mark map (number, name, role, bounds, ref) is returned; act by number with click {mark: N} or mouse_move {mark: N} (C3). Window and monitor captures enumerate only intersecting windows; virtual_desktop walks the desktop. Partial results carry marks_truncated and marks_scope.",
                 schema(json!({"type": "object", "properties": {
                     "monitor": {"type": "integer"},
                     "monitor_id": {"type": "string"},
                     "hwnd": {"type": "integer"},
                     "virtual_desktop": {"type": "boolean", "default": false},
-                    "scale_down": {"type": "boolean", "default": true}, "file_backed": {"type": "boolean", "default": false}, "marks": {"type": "boolean", "default": false}}})),
+                    "scale_down": {"type": "boolean", "default": true},
+                    "region": {"type": "object", "properties": {
+                        "x": {"type": "integer"}, "y": {"type": "integer"},
+                        "width": {"type": "integer"}, "height": {"type": "integer"}},
+                        "required": ["x", "y", "width", "height"]},
+                    "file_backed": {"type": "boolean", "default": false}, "marks": {"type": "boolean", "default": false}}})),
             ),
             Tool::new(
                 "screen_info",
@@ -807,44 +1021,50 @@ impl CuServer {
             ),
             Tool::new(
                 "mouse_move",
-                "Move the cursor to (x, y) in the most recent screenshot pixel space (or real virtual-desktop pixels with `real_coordinates: true`), or to an element center with `ref` from list_elements (B1: re-resolved live, so a moved element is found at its new position; a vanished one returns STALE_REF). x/y are not needed with ref.",
+                "Move the cursor to (x, y) in the most recent screenshot pixel space (or real virtual-desktop pixels with `real_coordinates: true`), or to an element center with `ref` from list_elements (B1: re-resolved live, so a moved element is found at its new position; a vanished one returns STALE_REF; after expiry it re-resolves by identity unless `allow_re_resolve: false`). x/y are not needed with ref. Pass `capture_id` from an earlier screenshot to interpret x/y in that capture's pinned pixel space regardless of later captures (unknown or expired id = STALE_CAPTURE, no input taken); without it, behaviour is exactly as before.",
                 schema(json!({"type": "object", "properties": {
                     "x": {"type": "integer"}, "y": {"type": "integer"},
                     "ref": {"type": "string"},
                     "method": {"type": "string", "default": "sendinput"},
-                    "real_coordinates": {"type": "boolean", "default": false}}})),
+                    "real_coordinates": {"type": "boolean", "default": false},
+                    "capture_id": {"type": "string"},
+                    "allow_re_resolve": {"type": "boolean"}}})),
             ),
             Tool::new(
                 "click",
-                "Click at (x, y) in the most recent screenshot pixel space (or real virtual-desktop pixels with `real_coordinates: true`), or on an element with `ref` from list_elements (B1: the element is re-resolved live and clicked at its current center; a vanished or changed element returns STALE_REF instead of clicking stale coordinates). x/y are not needed with ref. Delivery `method`: sendinput (default, real cursor click), uia (accessibility default action on the element at the point/ref, no cursor move), or message (posted window messages, no cursor move, works on background windows). The result names the method actually used; an [input] config profile can set the per-app preference.",
+                "Click at (x, y) in the most recent screenshot pixel space (or real virtual-desktop pixels with `real_coordinates: true`), or on an element with `ref` from list_elements (B1: the element is re-resolved live and clicked at its current center; a vanished or changed element returns STALE_REF instead of clicking stale coordinates; after expiry the ref re-resolves by identity unless `allow_re_resolve: false`). x/y are not needed with ref. Pass `capture_id` from an earlier screenshot to interpret x/y in that capture's pinned pixel space regardless of later captures (unknown or expired id = STALE_CAPTURE, no input taken); without it, behaviour is exactly as before. Delivery `method`: sendinput (default, real cursor click), uia (accessibility default action on the element at the point/ref, no cursor move), or message (posted window messages, no cursor move, works on background windows). The result names the method actually used; an [input] config profile can set the per-app preference.",
                 schema(json!({"type": "object", "properties": {
                     "x": {"type": "integer"}, "y": {"type": "integer"},
                     "ref": {"type": "string"},
                     "method": {"type": "string", "default": "sendinput"},
                     "button": {"type": "string", "default": "left"},
                     "clicks": {"type": "integer", "default": 1},
-                    "real_coordinates": {"type": "boolean", "default": false}}})),
+                    "real_coordinates": {"type": "boolean", "default": false},
+                    "capture_id": {"type": "string"},
+                    "allow_re_resolve": {"type": "boolean"}}})),
             ),
             Tool::new(
                 "drag",
-                "Drag from (x1, y1) to (x2, y2) in the most recent screenshot's pixel space (or real virtual-desktop pixels with `real_coordinates: true`).",
+                "Drag from (x1, y1) to (x2, y2) in the most recent screenshot's pixel space (or real virtual-desktop pixels with `real_coordinates: true`). Pass `capture_id` from an earlier screenshot to interpret both points in that capture's pinned pixel space (STALE_CAPTURE when unknown/expired, no input taken).",
                 schema(json!({"type": "object", "properties": {
                     "x1": {"type": "integer"}, "y1": {"type": "integer"},
                     "x2": {"type": "integer"}, "y2": {"type": "integer"},
                     "method": {"type": "string", "default": "sendinput"},
                     "duration": {"type": "number", "default": 0.5},
-                    "real_coordinates": {"type": "boolean", "default": false}},
+                    "real_coordinates": {"type": "boolean", "default": false},
+                    "capture_id": {"type": "string"}},
                     "required": ["x1", "y1", "x2", "y2"]})),
             ),
             Tool::new(
                 "scroll",
-                "Scroll the wheel. Positive amount scrolls up, negative down. Optionally move to (x, y) first (most recent screenshot coordinates, or real pixels with `real_coordinates: true`).",
+                "Scroll the wheel. Positive amount scrolls up, negative down. Optionally move to (x, y) first (most recent screenshot coordinates, or real pixels with `real_coordinates: true`). Pass `capture_id` from an earlier screenshot to interpret (x, y) in that capture's pinned pixel space (STALE_CAPTURE when unknown/expired, no input taken).",
                 schema(json!({"type": "object", "properties": {
                     "amount": {"type": "integer"},
                     "x": {"type": "integer", "default": -1},
                     "y": {"type": "integer", "default": -1},
                     "method": {"type": "string", "default": "sendinput"},
-                    "real_coordinates": {"type": "boolean", "default": false}},
+                    "real_coordinates": {"type": "boolean", "default": false},
+                    "capture_id": {"type": "string"}},
                     "required": ["amount"]})),
             ),
             Tool::new(
@@ -860,6 +1080,25 @@ impl CuServer {
                 schema(json!({"type": "object", "properties": {
                     "text": {"type": "string"},
                     "method": {"type": "string", "default": "sendinput"}}, "required": ["text"]})),
+            ),
+            Tool::new(
+                "events_since",
+                "Catch up on events (Prompt 6): returns watcher/narration events with seq greater than `cursor` (required, starts at 0), oldest first, up to `limit` (default 100, max 1000), plus `latest_cursor` to pass back next time and `truncated` when events between the cursor and the oldest retained were dropped (retention: newest 1000 events, in memory; the log resets on server restart). Each event is {seq, topic, params} with the same params the push subscription delivers. Works whether or not this session subscribes (subscribe still controls the push stream). Read-only; allowed under observe.",
+                schema(json!({"type": "object", "properties": {
+                    "cursor": {"type": "integer"},
+                    "limit": {"type": "integer", "default": 100}},
+                    "required": ["cursor"]})),
+            ),
+            Tool::new(
+                "batch",
+                "Run a sequence of tool calls in order inside one batch (Prompt 7): `steps` is an array of {tool, args} objects (args optional). Generalizes input_batch to any tool except operation_begin/operation_end/operation_status, batch itself, and input_batch, which are refused as steps; unknown tools fail their step. Each step is dispatched exactly as if called directly (same profile, presence, control, and audit handling), so the batch's gating is that of its most demanding step: read-only batches run under observe, action steps refuse under observe/guided as they would alone. Execution stops at the first failed step; the result states per-step outcomes in order ({index, tool, status: ok|failed|not_run, result|detail}). A synthetic {tool: 'delay', args: {ms}} step sleeps (0..=60000). With `label`, the batch runs inside one operation with that label (begun before the first step, ended after the last in all outcomes; a pre-existing operation is joined, not ended). Image results are summarized as {image_mime_type, image_bytes, texts}.",
+                schema(json!({"type": "object", "properties": {
+                    "steps": {"type": "array", "items": {"type": "object", "properties": {
+                        "tool": {"type": "string"},
+                        "args": {"type": "object"}},
+                        "required": ["tool"]}},
+                    "label": {"type": "string"}},
+                    "required": ["steps"]})),
             ),
             Tool::new(
                 "subscribe",
@@ -916,13 +1155,29 @@ impl CuServer {
             ),
             Tool::new(
                 "list_elements",
-                "Read a window's UI Automation control tree (no screenshot needed). Give `hwnd` from list_windows, or a `title` substring. Each element has a `ref` (valid ~2 minutes) usable with get_element_text / invoke_element / set_element_value, its name, control type, real-pixel rect, and the patterns it supports. Works on background windows. Large trees are capped by max_depth / max_items; prune drops anonymous non-actionable leaves. With `diff: true`, the result is the change since this session's previous snapshot of this window (added/removed/changed with per-field changes, base snapshot id stated; a full snapshot when there is no base) (C5).",
+                "Read a window's UI Automation control tree (no screenshot needed). Give `hwnd` from list_windows, or a `title` substring. Each element has a `ref` (valid 15 minutes; after expiry it can be re-resolved by identity — see `allow_re_resolve` on the ref-consuming tools) usable with get_element_text / invoke_element / set_element_value, its name, control type, real-pixel rect, and the patterns it supports. Works on background windows. Large trees are capped by max_depth / max_items; prune drops anonymous non-actionable leaves. With `diff: true`, the result is the change since this session's previous snapshot of this window (added/removed/changed with per-field changes, base snapshot id stated; a full snapshot when there is no base) (C5).",
                 schema(json!({"type": "object", "properties": {
                     "hwnd": {"type": "integer"},
                     "title": {"type": "string"},
                     "max_depth": {"type": "integer", "default": 8},
                     "max_items": {"type": "integer", "default": 500},
                     "prune": {"type": "boolean", "default": true}, "diff": {"type": "boolean", "default": false}}})),
+            ),
+            Tool::new(
+                "find_element",
+                "Search a window's UI Automation tree server-side and return only matching elements (Prompt 1), so a deep or large tree does not need a capped list_elements dump filtered client-side. Read-only; allowed under observe. Target with `hwnd` (from list_windows) or a `title` substring, same as list_elements. Query criteria combine with AND and at least one is required (else invalid_request): `name` (case-insensitive substring), `name_exact` (whole-name match), `control_type` (e.g. Button, Edit, MenuItem), `automation_id` (exact), `class_name` (substring), plus `enabled_only` and `visible_only` (not offscreen) filters. `max_depth` defaults to 16 (deeper than list_elements); `limit` defaults to 25 with `truncated` and a total `match_count` when more matches exist. Each match has the list_elements entry shape (ref, name, automation_id, class_name, control_type, tree_path, rect, enabled, offscreen, patterns) and its ref works unchanged with click / invoke_element / get_element_text / set_element_value / mouse_move, with the same lifetime and STALE_REF behaviour.",
+                schema(json!({"type": "object", "properties": {
+                    "hwnd": {"type": "integer"},
+                    "title": {"type": "string"},
+                    "name": {"type": "string"},
+                    "name_exact": {"type": "boolean", "default": false},
+                    "control_type": {"type": "string"},
+                    "automation_id": {"type": "string"},
+                    "class_name": {"type": "string"},
+                    "enabled_only": {"type": "boolean", "default": false},
+                    "visible_only": {"type": "boolean", "default": false},
+                    "max_depth": {"type": "integer", "default": 16},
+                    "limit": {"type": "integer", "default": 25}}})),
             ),
             Tool::new(
                 "read_window",
@@ -944,25 +1199,69 @@ impl CuServer {
             ),
             Tool::new(
                 "get_element_text",
-                "Read an element's text via its Value or Text pattern. Password elements never return their value.",
+                "Read an element's text via its Value or Text pattern. Password elements never return their value. Refs live 15 minutes; after expiry they re-resolve by identity (AutomationId, then tree path, then name+type+approximate rect; only on a unique match) unless `allow_re_resolve: false` requests the strict legacy STALE_REF behaviour. A re-resolution is reported in the result (`re_resolved=true` plus the new ref).",
                 schema(json!({"type": "object", "properties": {
-                    "ref": {"type": "string"}}, "required": ["ref"]})),
+                    "ref": {"type": "string"},
+                    "allow_re_resolve": {"type": "boolean"}}, "required": ["ref"]})),
             ),
             Tool::new(
                 "invoke_element",
-                "Act on an element without moving the mouse or focusing its window: pattern is one of invoke (default), toggle, select, expand, collapse — whichever the element listed in list_elements.",
+                "Act on an element without moving the mouse or focusing its window: pattern is one of invoke (default), toggle, select, expand, collapse — whichever the element listed in list_elements. Refs live 15 minutes; after expiry they re-resolve by identity (AutomationId, then tree path, then name+type+approximate rect; only on a unique match) unless `allow_re_resolve: false` requests the strict legacy STALE_REF behaviour. A re-resolution is reported in the result (`re_resolved=true` plus the new ref).",
                 schema(json!({"type": "object", "properties": {
                     "ref": {"type": "string"},
-                    "pattern": {"type": "string", "default": "invoke"}},
+                    "pattern": {"type": "string", "default": "invoke"},
+                    "allow_re_resolve": {"type": "boolean"}},
                     "required": ["ref"]})),
             ),
             Tool::new(
                 "set_element_value",
-                "Set an element's text via its Value pattern. Does not use the clipboard and does not focus the window. Refused for password and read-only elements.",
+                "Set an element's text via its Value pattern. Does not use the clipboard and does not focus the window. Refused for password and read-only elements. Refs live 15 minutes; after expiry they re-resolve by identity (AutomationId, then tree path, then name+type+approximate rect; only on a unique match) unless `allow_re_resolve: false` requests the strict legacy STALE_REF behaviour. A re-resolution is reported in the result (`re_resolved=true` plus the new ref).",
                 schema(json!({"type": "object", "properties": {
                     "ref": {"type": "string"},
-                    "value": {"type": "string"}},
+                    "value": {"type": "string"},
+                    "allow_re_resolve": {"type": "boolean"}},
                     "required": ["ref", "value"]})),
+            ),
+            Tool::new(
+                "job_start",
+                "Start a long-running shell command in the background and return immediately with its job_id (Prompt 5): `exec` blocks until a command finishes, so multi-minute work (DISM, SFC, installers) runs here instead. Full profile only (refused under observe and guided, like exec). `command_line` is required; `label` defaults to 'job'; `shell` is 'powershell' (default) or 'cmd'; `cwd` is an optional jail-relative directory (default: the jail root). Output is captured per stream in memory (newest 4 MiB retained per stream; absolute offsets stay meaningful). At most 8 jobs run at once; finished jobs are retained for 1 hour (max 64). Poll with job_poll, tail with job_output, stop with job_kill. The start is audit-logged with the label and the command's first line.",
+                schema(json!({"type": "object", "properties": {
+                    "command_line": {"type": "string"},
+                    "label": {"type": "string", "default": "job"},
+                    "shell": {"type": "string", "enum": ["powershell", "cmd"], "default": "powershell"},
+                    "cwd": {"type": "string"}},
+                    "required": ["command_line"]})),
+            ),
+            Tool::new(
+                "job_poll",
+                "Poll one background job (Prompt 5): pid, status (running/exited/killed), exit code, start/end timestamps, and per-stream byte totals. Read-only; allowed under observe. Unknown job id is a typed unknown_job error.",
+                schema(json!({"type": "object", "properties": {
+                    "job_id": {"type": "string"}},
+                    "required": ["job_id"]})),
+            ),
+            Tool::new(
+                "job_output",
+                "Read a background job's captured output (Prompt 5) as a text block, with a JSON header block: job_id, stream, the requested offset, next_offset to pass back in, eof (true only when the job has finished and offset reached the end), status, and total stream bytes. `stream` is 'stdout' (default) or 'stderr'; `offset` defaults to 0 and `max_bytes` to 65536 (max 4 MiB). Output may be binary; it is delivered lossily as text. If output was discarded past the 4 MiB retention bound, the header carries `truncated_from` (the oldest retained absolute offset) and data starts there. Read-only; allowed under observe.",
+                schema(json!({"type": "object", "properties": {
+                    "job_id": {"type": "string"},
+                    "stream": {"type": "string", "enum": ["stdout", "stderr"], "default": "stdout"},
+                    "offset": {"type": "integer", "default": 0},
+                    "max_bytes": {"type": "integer", "default": 65536}},
+                    "required": ["job_id"]})),
+            ),
+            Tool::new(
+                "job_kill",
+                "Terminate a background job's whole process tree (Prompt 5) and report its info (its status becomes 'killed' once the waiter observes the exit). Full profile only (refused under observe and guided, like exec). Audit-logged with the job label. Unknown job id is a typed unknown_job error.",
+                schema(json!({"type": "object", "properties": {
+                    "job_id": {"type": "string"}},
+                    "required": ["job_id"]})),
+            ),
+            Tool::new(
+                "job_list",
+                "List background jobs (Prompt 5), newest first, with the same fields as job_poll. Optional `status` filter (running/exited/killed) and `limit` (default 50). Read-only; allowed under observe.",
+                schema(json!({"type": "object", "properties": {
+                    "status": {"type": "string"},
+                    "limit": {"type": "integer", "default": 50}}})),
             ),
             Tool::new(
                 "exec",
@@ -1008,20 +1307,20 @@ impl CuServer {
                 "browser_switch",
                 "Bring a tab to the front in the attached Chromium instance. tab is a target id or a 0-based index from browser_tabs. Full profile only.",
                 schema(json!({"type": "object", "properties": {
-                    "tab": {}}})),
+                    "tab": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Tab target: string target id or 0-based integer index (from browser_snapshot)"}}})),
             ),
             Tool::new(
                 "browser_close",
                 "Close a tab in the attached Chromium instance. tab is a target id or a 0-based index from browser_tabs. Full profile only.",
                 schema(json!({"type": "object", "properties": {
-                    "tab": {}},
+                    "tab": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Tab target: string target id or 0-based integer index (from browser_snapshot)"}},
                     "required": ["tab"]})),
             ),
             Tool::new(
                 "browser_navigate",
                 "Navigate a tab by command: give url to go there, or op back|forward|reload. tab defaults to the first page. Full profile only.",
                 schema(json!({"type": "object", "properties": {
-                    "tab": {},
+                    "tab": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Tab target: string target id or 0-based integer index (from browser_snapshot)"},
                     "url": {"type": "string"},
                     "op": {"type": "string"}}})),
             ),
@@ -1029,7 +1328,7 @@ impl CuServer {
                 "browser_snapshot",
                 "Snapshot the page accessibility tree with element references (ref, role, name). References feed browser_click and browser_type. Full profile only.",
                 schema(json!({"type": "object", "properties": {
-                    "tab": {}}})),
+                    "tab": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Tab target: string target id or 0-based integer index (from browser_snapshot)"}}})),
             ),
             Tool::new(
                 "browser_click",
@@ -1051,13 +1350,13 @@ impl CuServer {
                 "browser_text",
                 "Extract the readable text (innerText) of a page in the attached Chromium instance. Full profile only.",
                 schema(json!({"type": "object", "properties": {
-                    "tab": {}}})),
+                    "tab": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Tab target: string target id or 0-based integer index (from browser_snapshot)"}}})),
             ),
             Tool::new(
                 "browser_wait",
                 "Wait for a page load to finish (load event / readyState complete) instead of polling. timeout_s defaults to 30. Full profile only.",
                 schema(json!({"type": "object", "properties": {
-                    "tab": {},
+                    "tab": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Tab target: string target id or 0-based integer index (from browser_snapshot)"},
                     "timeout_s": {"type": "number"}}})),
             ),
             Tool::new(
@@ -1066,7 +1365,7 @@ impl CuServer {
                 schema(json!({"type": "object", "properties": {
                     "kind": {"type": "string", "default": "noul"},
                     "question": {"type": "string"},
-                    "options": {"description": "Choice options: array of keys or an object mapping key to definition"},
+                    "options": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "object", "additionalProperties": {"type": "string"}}], "description": "Choice options for kind=choice: an array of option strings, or an object mapping each option key to its meaning"},
                     "legend": {"type": "object"},
                     "text": {"type": "string"},
                     "hwnd": {"type": "integer"},
@@ -1129,6 +1428,30 @@ impl CuServer {
                     "name": {"type": "string"}}, "required": ["name"]})),
             ),
             Tool::new(
+                "find_files",
+                "Search file names inside the jail (Prompt 9, read-only; allowed under observe): `path` is the jail-relative root directory (default: jail root). `pattern` matches with glob `*`/`?` against the whole file name (case-insensitive), or a case-insensitive substring when `substring: true`. `recursive` (default true) descends subdirectories; symlinked directories are never followed. `include_dirs` (default false) also returns matching directories. `max_results` (default 100, max 1000) bounds the returned matches; the result carries `truncated` when the bound (`max_results` or a 200k-entry visited cap) cut the search short. Each match is {path, name, is_dir, size_bytes (null for dirs), modified_at}; results are sorted by path.",
+                schema(json!({"type": "object", "properties": {
+                    "path": {"type": "string"},
+                    "pattern": {"type": "string"},
+                    "substring": {"type": "boolean", "default": false},
+                    "recursive": {"type": "boolean", "default": true},
+                    "include_dirs": {"type": "boolean", "default": false},
+                    "max_results": {"type": "integer", "default": 100}}})),
+            ),
+            Tool::new(
+                "file_stat",
+                "Stat one jail path (Prompt 9, read-only; allowed under observe): {path, name, size_bytes, created_at, modified_at, accessed_at (ISO-8601 UTC where the filesystem reports them), is_dir, is_file, is_symlink, sha256}. sha256 is computed (streamed) for regular files only and is null otherwise. Symlinks are described themselves, never followed.",
+                schema(json!({"type": "object", "properties": {
+                    "path": {"type": "string"}},
+                    "required": ["path"]})),
+            ),
+            Tool::new(
+                "dir_size",
+                "Recursive size accounting for one jail directory (Prompt 9, read-only; allowed under observe): {path, total_bytes (sum of file sizes), file_count, dir_count (subdirectories, excluding the root), largest_children (the 10 largest immediate children by recursive size, {name, path, size_bytes, is_dir}), errors (unreadable entries encountered)}. Symlinks are counted as files by their link size and never followed. Cross-check against du/Get-ChildItem totals with the same semantics (file bytes only, symlinks not followed).",
+                schema(json!({"type": "object", "properties": {
+                    "path": {"type": "string", "default": ""}}})),
+            ),
+            Tool::new(
                 "read_file",
                 "Read a file inside the jail (user profile + [files] roots in config) as base64, chunked by offset+length (default chunk 4 MiB, max 16 MiB). Returns path, offset, data_b64, bytes_read, total_size, eof, chunk_sha256 (per-chunk SHA-256; verify each chunk before requesting the next), transfer_id, acked_offset. The final chunk adds file_sha256, the SHA-256 of the whole file computed by the server. Pass a transfer_id to track progress; omit offset to resume from the last acknowledged chunk after an interruption. Paths outside the jail are hard errors. Relative paths resolve under the user profile.",
                 schema(json!({"type": "object", "properties": {
@@ -1140,7 +1463,7 @@ impl CuServer {
             ),
             Tool::new(
                 "write_file",
-                "Write base64 data to a file inside the jail at byte offset (default 0), creating parent directories. Chunked writes at successive offsets transfer multi-MB files byte-exact. Each response carries chunk_sha256 for the bytes just written; pass total_size and a transfer_id, and the completing chunk returns file_sha256 (SHA-256 of the assembled file) plus acked_offset for resume. Paths outside the jail are hard errors. Protected-paths wall (C9): Tier 0 locations are never writable; Tier 1 locations refuse unless confirm_protected=true is passed (and the result is audit-logged).",
+                "Write base64 data to a file inside the jail at byte offset (default 0), creating parent directories. Chunked writes at successive offsets transfer multi-MB files byte-exact. Each response carries chunk_sha256 for the bytes just written; pass total_size and a transfer_id, and the completing chunk returns file_sha256 (SHA-256 of the assembled file) plus acked_offset for resume. Paths outside the jail are hard errors. Protected-paths wall (C9): Tier 0 locations are never writable; Tier 1 locations refuse unless confirm_protected=true is passed (and the result is audit-logged). With `atomic: true`, chunks assemble in a temp file beside the target (the temp file is the resume target) and rename over it only on the completing chunk (offset + chunk length reaching total_size), so the target is never observed partially written. `backup: true` copies the existing target to `<path>.bak` immediately before the completing overwrite (the atomic rename, or a single-chunk write at offset 0); both behaviours are audit-logged via the call arguments.",
                 schema(json!({"type": "object", "properties": {
                     "path": {"type": "string"},
                     "data": {"type": "string"},
@@ -1148,7 +1471,9 @@ impl CuServer {
                     "offset": {"type": "integer", "default": 0},
                     "total_size": {"type": "integer"},
                     "chunk_sha256": {"type": "string"},
-                    "transfer_id": {"type": "string"}},
+                    "transfer_id": {"type": "string"},
+                    "atomic": {"type": "boolean", "default": false},
+                    "backup": {"type": "boolean", "default": false}},
                     "required": ["path", "data"]})),
             ),
             Tool::new(
@@ -1228,7 +1553,7 @@ impl CuServer {
             ),
             Tool::new(
                 "window_list",
-                "Alias of list_windows: visible windows with hwnd and title.",
+                "Alias of list_windows; use list_windows. Visible windows with hwnd and title.",
                 empty(),
             ),
             Tool::new(
@@ -1323,7 +1648,11 @@ impl CuServer {
                 "Generic presence signals: seconds since last input, session lock state, foreground window/process, cursor position. Never gated.",
                 empty(),
             ),
-        ]
+        ];
+        for tool in &mut tools {
+            tool.output_schema = Self::output_schema_for(&tool.name);
+        }
+        tools
     }
 
     /// Screenshot with the operation overlay briefly suspended, so
@@ -1403,12 +1732,60 @@ impl CuServer {
         })
     }
 
+    /// Map a pointer coordinate (Prompt 2): with a `capture_id`
+    /// argument the point is interpreted in THAT capture's
+    /// pixel space (unknown/expired id = typed STALE_CAPTURE,
+    /// no input performed by the caller); without one the
+    /// legacy most-recent-screenshot mapping applies unchanged.
+    fn point_for(
+        &self,
+        a: &Map<String, Value>,
+        x: i64,
+        y: i64,
+        real_coordinates: bool,
+    ) -> Result<(i32, i32), String> {
+        if let Some(id) = a.get("capture_id").and_then(|v| v.as_str()) {
+            let ttl = std::time::Duration::from_secs(
+                self.shared.config.read().unwrap().captures_ttl_s.max(1),
+            );
+            return match self.shared.captures.frame(id, ttl) {
+                Some(f) => Ok(crate::captures::frame_to_real(&f, x, y)),
+                None => Err(format!(
+                    "STALE_CAPTURE: capture_id '{id}' is unknown or expired (retention {}s); take a fresh screenshot",
+                    ttl.as_secs()
+                )),
+            };
+        }
+        Ok(self.shared.to_real_explicit(x, y, real_coordinates))
+    }
+
     /// Resolve `screenshot`/`find_text` target arguments to a
     /// CaptureTarget. Precedence: virtual_desktop > hwnd > monitor
     /// > primary.
     fn capture_target(a: &Map<String, Value>) -> Result<capture::CaptureTarget, String> {
         let gb = |k: &str, d: bool| a.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
         let gi = |k: &str| a.get(k).and_then(|v| v.as_i64());
+        // Prompt 4: an explicit region takes precedence over
+        // monitor/window/virtual-desktop targeting. `find_text`
+        // also sees this target; its own region crop then
+        // operates within the already-clipped region image.
+        if let Some(r) = a.get("region") {
+            let o = r.as_object().ok_or_else(|| {
+                "region must be an object {x, y, width, height} in real virtual-desktop pixels"
+                    .to_string()
+            })?;
+            let ri = |k: &str| o.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+            let (rw, rh) = (ri("width"), ri("height"));
+            if rw <= 0 || rh <= 0 {
+                return Err("region width and height must be positive".to_string());
+            }
+            return Ok(capture::CaptureTarget::Region {
+                x: ri("x") as i32,
+                y: ri("y") as i32,
+                width: rw as i32,
+                height: rh as i32,
+            });
+        }
         if gb("virtual_desktop", false) {
             Ok(capture::CaptureTarget::VirtualDesktop)
         } else if let Some(h) = gi("hwnd") {
@@ -1480,16 +1857,20 @@ impl CuServer {
             }
         };
         let log = |decision: &str| log_full(decision, None, false);
-        const READ_ONLY: [&str; 28] = [
-            "screenshot", "screen_info", "list_windows", "window_list", "list_elements",
+        const READ_ONLY: [&str; 44] = [
+            "screenshot", "screen_info", "list_windows", "window_list", "list_elements", "find_element",
             "get_element_text", "read_file", "list_dir", "clipboard_get", "find_text",
             "presence", "desktop_list", "shell_list", "wait_for_window", "wait_for_text",
             "wait_for_change", "wait_for_process", "audit_export", "read_window", "health", "subscribe", "unsubscribe", "session_review",
             "fetch_raw_result", "recall", "verify_state", "browser_status", "diagnostics_bundle",
+            "job_poll", "job_output", "job_list", "events_since",
+            "process_list", "disk_info", "service_list", "startup_list", "event_log_query", "windows_update_status", "installed_programs",
+            "find_files", "file_stat", "dir_size", "verify_slots",
         ];
 /// Appendix A result code block, appended additively to
 /// tool results by the dispatch wrapper (primary content
 /// is unchanged).
+
 fn result_code_block(code: &str) -> ContentBlock {
     ContentBlock::text(json!({ "code": code }).to_string())
 }
@@ -1501,10 +1882,10 @@ fn with_code_block(mut result: CallToolResult, code: &str) -> CallToolResult {
     result
 }
 
-const INPUT_TOOLS: [&str; 14] = [
+const INPUT_TOOLS: [&str; 15] = [
             "mouse_move", "click", "drag", "scroll", "key_press", "type_text", "paste_text",
             "clipboard_set", "invoke_element", "set_element_value",
-            "focus_window", "window_op", "input_batch", "open_path",
+            "focus_window", "window_op", "input_batch", "open_path", "batch",
         ];
         if matches!(name, "operation_begin" | "operation_end" | "operation_status") {
             let (result, decision) = self.dispatch_op(name, args, &cfg, eff_profile, session);
@@ -1547,7 +1928,8 @@ const INPUT_TOOLS: [&str; 14] = [
         // Read-only tools otherwise keep working.
         if self.shared.control.suspended.load(std::sync::atomic::Ordering::Relaxed) {
             let blocked = cfg.suspend_scope == crate::config::SuspendScope::AllActions
-                || INPUT_TOOLS.contains(&name);
+                || (INPUT_TOOLS.contains(&name)
+                    && !(name == "batch" && batch_all_readonly(args)));
             if blocked {
                 log("suspended");
                 let result = CallToolResult::success(vec![ContentBlock::text(
@@ -1557,7 +1939,7 @@ const INPUT_TOOLS: [&str; 14] = [
                 return with_code_block(result, "suspended");
             }
         }
-        if READ_ONLY.contains(&name) {
+        if READ_ONLY.contains(&name) || (name == "batch" && batch_all_readonly(args)) {
             // Read-only calls never start or extend the overlay:
             // the indicator is for input sequences (A6), and an
             // agent polling screenshots must not keep it on screen
@@ -1720,6 +2102,11 @@ const INPUT_TOOLS: [&str; 14] = [
         let before = if frames_on { self.grab_frame_jpeg() } else { None };
         let _op_guard = if INPUT_TOOLS.contains(&name) {
             Some(self.shared.guard_op(session, name))
+        } else {
+            None
+        };
+        let _input_guard = if is_physical_input(name) {
+            Some(self.shared.guard_input_active())
         } else {
             None
         };
@@ -2009,6 +2396,7 @@ const INPUT_TOOLS: [&str; 14] = [
                 // Clear in-memory caches first so nothing rewrites
                 // the files below after they are deleted.
                 crate::escalation::clear_capability_cache();
+                crate::escalation::cache_clear();
                 crate::escalation::clear_usage_store();
                 crate::recall::clear_index();
                 if let Ok(mut m) = self.shared.trim_store.lock() {
@@ -2066,6 +2454,103 @@ const INPUT_TOOLS: [&str; 14] = [
                 })
                 .to_string())
             }
+            "process_list" => {
+                let sort = gs("sort", "cpu_seconds");
+                if !matches!(sort.as_str(), "cpu_seconds" | "working_set_bytes" | "name") {
+                    return err(format!(
+                        "invalid_request: sort must be cpu_seconds, working_set_bytes, or name (got '{sort}')"
+                    ));
+                }
+                let limit = gi("limit", 100).clamp(1, 1000) as usize;
+                match crate::sysinfo::process_list(&gs("name_contains", ""), &sort, limit) {
+                    Ok(v) => text(v.to_string()),
+                    Err(e) => err(e),
+                }
+            }
+            "disk_info" => match crate::sysinfo::disk_info() {
+                Ok(v) => text(v.to_string()),
+                Err(e) => err(e),
+            },
+            "service_list" => {
+                match crate::sysinfo::service_list(&gs("state", "all"), &gs("name_contains", "")) {
+                    Ok(v) => text(v.to_string()),
+                    Err(e) => err(e),
+                }
+            }
+            "startup_list" => match crate::sysinfo::startup_list() {
+                Ok(v) => text(v.to_string()),
+                Err(e) => err(e),
+            }
+            "event_log_query" => {
+                let limit = gi("limit", 50).clamp(1, 500) as usize;
+                match crate::sysinfo::event_log_query(
+                    &gs("log", "System"),
+                    &gs("since", ""),
+                    &gs("level", ""),
+                    &gs("provider_contains", ""),
+                    limit,
+                ) {
+                    Ok(v) => text(v.to_string()),
+                    Err(e) => err(e),
+                }
+            }
+            "windows_update_status" => match crate::sysinfo::windows_update_status() {
+                Ok(v) => text(v.to_string()),
+                Err(e) => err(e),
+            },
+            "installed_programs" => match crate::sysinfo::installed_programs() {
+                Ok(v) => text(v.to_string()),
+                Err(e) => err(e),
+            },
+            "verify_slots" => {
+                let cfg_now = self.shared.config.read().unwrap().clone();
+                let mut wanted: Vec<crate::escalation::SlotKind> = Vec::new();
+                match a.get("slots") {
+                    None => wanted = crate::escalation::SlotKind::ALL.to_vec(),
+                    Some(Value::Array(arr)) => {
+                        for item in arr {
+                            let name = item.as_str().unwrap_or("");
+                            let k = match name {
+                                "vision" => crate::escalation::SlotKind::Vision,
+                                "decision_text" => crate::escalation::SlotKind::DecisionText,
+                                "decision_image" => crate::escalation::SlotKind::DecisionImage,
+                                "embedding" => crate::escalation::SlotKind::Embedding,
+                                _ => {
+                                    return err(format!(
+                                        "invalid_request: unknown slot {name:?}; valid slots are vision, decision_text, decision_image, embedding"
+                                    ));
+                                }
+                            };
+                            if !wanted.contains(&k) {
+                                wanted.push(k);
+                            }
+                        }
+                        if wanted.is_empty() {
+                            wanted = crate::escalation::SlotKind::ALL.to_vec();
+                        }
+                    }
+                    Some(_) => {
+                        return err("invalid_request: slots must be an array of slot names".to_string());
+                    }
+                }
+                let mut out: Vec<Value> = Vec::new();
+                for kind in wanted {
+                    let r = crate::escalation::test_slot(&cfg_now, kind);
+                    let detail = r
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| r.answered_model.clone().unwrap_or_else(|| "ok".to_string()));
+                    out.push(json!({
+                        "slot": kind.as_str(),
+                        "ok": r.ok,
+                        "latency_ms": r.latency_ms,
+                        "model": kind.model_of(&cfg_now),
+                        "detail": detail,
+                        "tested_at": r.at,
+                    }));
+                }
+                text(json!({"slots": out}).to_string())
+            },
             "health" => {
                 let cfg = self.shared.config.read().unwrap().clone();
                 let probes = crate::capture::probe_monitors();
@@ -2278,8 +2763,66 @@ const INPUT_TOOLS: [&str; 14] = [
                         }
                         let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.png);
                         let mut blocks = vec![ContentBlock::image(b64, "image/png"), ContentBlock::text(info), ContentBlock::text(fg_info.to_string())];
-                        if gb("file_backed", false) {
-                            match self.shared.captures.register(&shot.png, "screenshot") {
+                        // Prompt 2: every capture gets a pinnable
+                        // coordinate frame. A file-backed capture
+                        // reuses its cache id as the frame id, so
+                        // discard_capture retires both at once.
+                        let file_backed_reg = if gb("file_backed", false) {
+                            Some(self.shared.captures.register(&shot.png, "screenshot"))
+                        } else {
+                            None
+                        };
+                        let frame_id = match &file_backed_reg {
+                            Some(Ok((id, _))) => {
+                                self.shared.captures.register_frame_with_id(
+                                    id.clone(),
+                                    &shot.target,
+                                    shot.origin_x,
+                                    shot.origin_y,
+                                    shot.real_w,
+                                    shot.real_h,
+                                    shot.scaled_w,
+                                    shot.scaled_h,
+                                    shot.scale,
+                                );
+                                id.clone()
+                            }
+                            _ => self.shared.captures.register_frame(
+                                &shot.target,
+                                shot.origin_x,
+                                shot.origin_y,
+                                shot.real_w,
+                                shot.real_h,
+                                shot.scaled_w,
+                                shot.scaled_h,
+                                shot.scale,
+                            ),
+                        };
+                        {
+                            let mut st = self.shared.scale.lock().unwrap();
+                            st.capture_id = frame_id.clone();
+                        }
+                        blocks.push(ContentBlock::text(
+                            json!({
+                                "capture_id": frame_id,
+                                "target": shot.target,
+                                "origin_x": shot.origin_x,
+                                "origin_y": shot.origin_y,
+                                "real_width": shot.real_w,
+                                "real_height": shot.real_h,
+                                "scaled_width": shot.scaled_w,
+                                "scaled_height": shot.scaled_h,
+                                "scale": shot.scale,
+                                "file_backed": gb("file_backed", false),
+                                "region": match &target {
+                                    capture::CaptureTarget::Region { x, y, width, height } => json!({"x": x, "y": y, "width": width, "height": height}),
+                                    _ => Value::Null,
+                                },
+                            })
+                            .to_string(),
+                        ));
+                        if let Some(reg) = file_backed_reg {
+                            match reg {
                                 Ok((id, path)) => blocks.push(ContentBlock::text(
                                     json!({
                                         "capture_id": id,
@@ -2450,6 +2993,7 @@ const INPUT_TOOLS: [&str; 14] = [
                 let (cx, cy) = win::cursor_pos();
                 let last_capture = if st.scale > 0.0 {
                     json!({
+                        "capture_id": st.capture_id,
                         "target": st.target,
                         "origin_x": st.origin_x,
                         "origin_y": st.origin_y,
@@ -2509,11 +3053,17 @@ const INPUT_TOOLS: [&str; 14] = [
                     None => gs("ref", ""),
                 };
                 let has_ref = !ref_s.trim().is_empty();
-                let (rx, ry) = self.shared.to_real_explicit(
-                    gi("x", 0),
-                    gi("y", 0),
-                    gb("real_coordinates", false),
-                );
+                let allow_rr = a.get("allow_re_resolve")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| self.shared.config.read().unwrap().refs_allow_re_resolve);
+                let (rx, ry) = if has_ref {
+                    (0, 0)
+                } else {
+                    match self.point_for(a, gi("x", 0), gi("y", 0), gb("real_coordinates", false)) {
+                        Ok(p) => p,
+                        Err(e) => return err(e),
+                    }
+                };
                 let target_proc = if has_ref {
                     crate::uia::hwnd_of_ref(&ref_s).and_then(win::process_name_of_hwnd_value)
                 } else {
@@ -2534,13 +3084,21 @@ const INPUT_TOOLS: [&str; 14] = [
                 let mut ref_note = String::new();
                 let (mut px, mut py) = (rx, ry);
                 if has_ref {
-                    match crate::uia::resolve_ref_point(&ref_s) {
+                    match crate::uia::resolve_ref_point(&ref_s, allow_rr) {
                         Ok(res) => {
                             px = res.center.0;
                             py = res.center.1;
                             ref_note = format!(
-                                " [ref {ref_s} resolved{}]",
-                                if res.moved { ", element had moved" } else { "" }
+                                " [ref {ref_s} resolved{}{}]",
+                                if res.moved { ", element had moved" } else { "" },
+                                if res.re_resolved {
+                                    format!(
+                                        ", re-resolved after expiry (new ref {})",
+                                        res.new_ref.as_deref().unwrap_or("?")
+                                    )
+                                } else {
+                                    String::new()
+                                }
                             );
                         }
                         Err(e) => return err(e),
@@ -2591,11 +3149,17 @@ const INPUT_TOOLS: [&str; 14] = [
                     None => gs("ref", ""),
                 };
                 let has_ref = !ref_s.trim().is_empty();
-                let (rx, ry) = self.shared.to_real_explicit(
-                    gi("x", 0),
-                    gi("y", 0),
-                    gb("real_coordinates", false),
-                );
+                let allow_rr = a.get("allow_re_resolve")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| self.shared.config.read().unwrap().refs_allow_re_resolve);
+                let (rx, ry) = if has_ref {
+                    (0, 0)
+                } else {
+                    match self.point_for(a, gi("x", 0), gi("y", 0), gb("real_coordinates", false)) {
+                        Ok(p) => p,
+                        Err(e) => return err(e),
+                    }
+                };
                 let target_proc = if has_ref {
                     crate::uia::hwnd_of_ref(&ref_s).and_then(win::process_name_of_hwnd_value)
                 } else {
@@ -2615,13 +3179,21 @@ const INPUT_TOOLS: [&str; 14] = [
                 let mut ref_note = String::new();
                 let (mut px, mut py) = (rx, ry);
                 if has_ref {
-                    match crate::uia::resolve_ref_point(&ref_s) {
+                    match crate::uia::resolve_ref_point(&ref_s, allow_rr) {
                         Ok(res) => {
                             px = res.center.0;
                             py = res.center.1;
                             ref_note = format!(
-                                " [ref {ref_s} resolved{}]",
-                                if res.moved { ", element had moved" } else { "" }
+                                " [ref {ref_s} resolved{}{}]",
+                                if res.moved { ", element had moved" } else { "" },
+                                if res.re_resolved {
+                                    format!(
+                                        ", re-resolved after expiry (new ref {})",
+                                        res.new_ref.as_deref().unwrap_or("?")
+                                    )
+                                } else {
+                                    String::new()
+                                }
                             );
                         }
                         Err(e) => return err(e),
@@ -2629,14 +3201,23 @@ const INPUT_TOOLS: [&str; 14] = [
                 }
                 let click_result = match method {
                     "uia" => {
-                        let uia_res = if has_ref {
-                            crate::uia::click_ref(&ref_s)
+                        let (uia_res, rr_note) = if has_ref {
+                            match crate::uia::click_ref(&ref_s, allow_rr) {
+                                Ok((desc, new_ref)) => (
+                                    Ok(desc),
+                                    match new_ref {
+                                        Some(nr) => format!(" [re_resolved=true new_ref={nr}]"),
+                                        None => String::new(),
+                                    },
+                                ),
+                                Err(e) => (Err(e), String::new()),
+                            }
                         } else {
-                            crate::uia::click_at_point(px, py)
+                            (crate::uia::click_at_point(px, py), String::new())
                         };
                         match uia_res {
                             Ok(desc) => text(format!(
-                                "clicked at real ({px}, {py}) [method=uia ({desc})]{ref_note}"
+                                "clicked at real ({px}, {py}) [method=uia ({desc})]{ref_note}{rr_note}"
                             )),
                             Err(e) => {
                                 if is_explicit {
@@ -2677,8 +3258,14 @@ const INPUT_TOOLS: [&str; 14] = [
             }
             "drag" => {
                 let real = gb("real_coordinates", false);
-                let (rx1, ry1) = self.shared.to_real_explicit(gi("x1", 0), gi("y1", 0), real);
-                let (rx2, ry2) = self.shared.to_real_explicit(gi("x2", 0), gi("y2", 0), real);
+                let (rx1, ry1) = match self.point_for(a, gi("x1", 0), gi("y1", 0), real) {
+                    Ok(p) => p,
+                    Err(e) => return err(e),
+                };
+                let (rx2, ry2) = match self.point_for(a, gi("x2", 0), gi("y2", 0), real) {
+                    Ok(p) => p,
+                    Err(e) => return err(e),
+                };
                 let cfg = self.shared.config.read().unwrap().clone();
                 let (method, is_explicit) = match resolve_method(
                     a.get("method").and_then(|v| v.as_str()),
@@ -2722,7 +3309,10 @@ const INPUT_TOOLS: [&str; 14] = [
             "scroll" => {
                 let (x, y) = (gi("x", -1), gi("y", -1));
                 let at = if x >= 0 && y >= 0 {
-                    Some(self.shared.to_real_explicit(x, y, gb("real_coordinates", false)))
+                    match self.point_for(a, x, y, gb("real_coordinates", false)) {
+                        Ok(p) => Some(p),
+                        Err(e) => return err(e),
+                    }
                 } else {
                     None
                 };
@@ -2929,6 +3519,50 @@ const INPUT_TOOLS: [&str; 14] = [
                     }
                 }
             },
+            "find_element" => {
+                let nonempty = |s: String| if s.is_empty() { None } else { Some(s) };
+                let query = crate::uia::FindQuery {
+                    name: nonempty(gs("name", "")),
+                    name_exact: gb("name_exact", false),
+                    control_type: nonempty(gs("control_type", "")),
+                    automation_id: nonempty(gs("automation_id", "")),
+                    class_name: nonempty(gs("class_name", "")),
+                    enabled_only: gb("enabled_only", false),
+                    visible_only: gb("visible_only", false),
+                    max_depth: gi("max_depth", 16).clamp(1, 64) as usize,
+                    limit: gi("limit", 25).clamp(1, 500) as usize,
+                };
+                if !crate::uia::find_query_has_criteria(&query) {
+                    return err(
+                        "invalid_request: find_element requires at least one query criterion (name, control_type, automation_id, or class_name)"
+                            .to_string(),
+                    );
+                }
+                let hwnd = if a.get("hwnd").and_then(|v| v.as_i64()).is_some() {
+                    gi("hwnd", 0) as isize
+                } else if !gs("title", "").is_empty() {
+                    let title = gs("title", "");
+                    match win::list_windows()
+                        .into_iter()
+                        .find(|(_, t)| t.to_lowercase().contains(&title.to_lowercase()))
+                    {
+                        Some((h, _)) => h,
+                        None => {
+                            return err(format!(
+                                "no window with a title containing '{title}' (or pass hwnd from list_windows)"
+                            ))
+                        }
+                    }
+                } else {
+                    return err(
+                        "invalid_request: find_element requires hwnd or title".to_string(),
+                    );
+                };
+                match crate::uia::find_element(hwnd, query) {
+                    Ok(s) => text(s),
+                    Err(e) => err(e),
+                }
+            }
             "read_window" => {
                 let hwnd = if a.get("hwnd").and_then(|v| v.as_i64()).is_some() {
                     gi("hwnd", 0) as isize
@@ -3014,18 +3648,179 @@ const INPUT_TOOLS: [&str; 14] = [
                     Err(e) => err(e),
                 }
             }
-            "get_element_text" => match uia::get_element_text(&gs("ref", "")) {
-                Ok(s) => text(s),
-                Err(e) => err(e),
+            "get_element_text" => {
+                let allow = a.get("allow_re_resolve")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| self.shared.config.read().unwrap().refs_allow_re_resolve);
+                match uia::get_element_text(&gs("ref", ""), allow) {
+                    Ok((s, new_ref)) => text(match new_ref {
+                        Some(nr) => format!("{s} [re_resolved=true new_ref={nr}]"),
+                        None => s,
+                    }),
+                    Err(e) => err(e),
+                }
+            }
+            "invoke_element" => {
+                let allow = a.get("allow_re_resolve")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| self.shared.config.read().unwrap().refs_allow_re_resolve);
+                match uia::invoke_element(&gs("ref", ""), &gs("pattern", "invoke"), allow) {
+                    Ok((s, new_ref)) => text(match new_ref {
+                        Some(nr) => format!("{s} [method=uia] [re_resolved=true new_ref={nr}]"),
+                        None => format!("{s} [method=uia]"),
+                    }),
+                    Err(e) => err(e),
+                }
+            }
+            "set_element_value" => {
+                let allow = a.get("allow_re_resolve")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| self.shared.config.read().unwrap().refs_allow_re_resolve);
+                match uia::set_element_value(&gs("ref", ""), &gs("value", ""), allow) {
+                    Ok((s, new_ref)) => text(match new_ref {
+                        Some(nr) => format!("{s} [method=uia] [re_resolved=true new_ref={nr}]"),
+                        None => format!("{s} [method=uia]"),
+                    }),
+                    Err(e) => err(e),
+                }
             },
-            "invoke_element" => match uia::invoke_element(&gs("ref", ""), &gs("pattern", "invoke")) {
-                Ok(s) => text(format!("{s} [method=uia]")),
-                Err(e) => err(e),
-            },
-            "set_element_value" => match uia::set_element_value(&gs("ref", ""), &gs("value", "")) {
-                Ok(s) => text(format!("{s} [method=uia]")),
-                Err(e) => err(e),
-            },
+            "job_start" => {
+                let cfg = self.shared.config.read().unwrap().clone();
+                let command_line = gs("command_line", "");
+                if command_line.trim().is_empty() {
+                    return err("invalid_request: job_start requires a non-empty command_line".to_string());
+                }
+                let shell = gs("shell", "powershell");
+                if shell != "powershell" && shell != "cmd" {
+                    return err(format!(
+                        "invalid_request: shell must be 'powershell' or 'cmd', got '{shell}'"
+                    ));
+                }
+                let label = {
+                    let l = gs("label", "");
+                    if l.trim().is_empty() { "job".to_string() } else { l }
+                };
+                let cwd = {
+                    let raw = gs("cwd", "");
+                    if raw.trim().is_empty() {
+                        crate::files::jail_roots(&cfg)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| std::path::PathBuf::from("."))
+                    } else {
+                        match crate::files::resolve(&cfg, &raw, false) {
+                            Ok(p) if p.is_dir() => p,
+                            Ok(p) => {
+                                return err(format!(
+                                    "invalid_request: cwd '{}' is not a directory",
+                                    p.display()
+                                ))
+                            }
+                            Err(e) => return err(e),
+                        }
+                    }
+                };
+                match self.shared.jobs.start(&label, &command_line, &shell, &cwd) {
+                    Ok(info) => {
+                        let first_line = command_line.lines().next().unwrap_or("").to_string();
+                        crate::audit::log_scoped(
+                            &self.shared.audit_path,
+                            "job_start",
+                            cfg.profile.as_str(),
+                            "ok",
+                            &json!({
+                                "job_id": info.job_id,
+                                "label": label,
+                                "command_first_line": first_line,
+                                "shell": shell,
+                                "pid": info.pid,
+                            }),
+                            "winmuse",
+                            session,
+                        );
+                        text(info.to_json().to_string())
+                    }
+                    Err(e) => err(e),
+                }
+            }
+            "job_poll" => {
+                let id = gs("job_id", "");
+                match self.shared.jobs.info(&id) {
+                    Some(info) => text(info.to_json().to_string()),
+                    None => err(format!("unknown_job: '{id}'")),
+                }
+            }
+            "job_output" => {
+                let id = gs("job_id", "");
+                let stream = {
+                    let s = gs("stream", "stdout");
+                    if s == "stderr" { "stderr".to_string() } else { "stdout".to_string() }
+                };
+                let offset = gi("offset", 0).max(0) as u64;
+                let max_bytes = gi("max_bytes", 65536).clamp(1, 4 * 1024 * 1024) as usize;
+                match self.shared.jobs.output(&id, &stream, offset, max_bytes) {
+                    Some(out) => {
+                        let mut head = json!({
+                            "job_id": id,
+                            "stream": stream,
+                            "offset": offset,
+                            "next_offset": out.next_offset,
+                            "eof": out.eof,
+                            "status": out.status,
+                            "total_bytes": out.total_bytes,
+                        });
+                        if let Some(from) = out.truncated_from {
+                            head["truncated_from"] = json!(from);
+                        }
+                        CallToolResult::success(vec![
+                            ContentBlock::text(head.to_string()),
+                            ContentBlock::text(String::from_utf8_lossy(&out.data).to_string()),
+                        ])
+                    }
+                    None => err(format!("unknown_job: '{id}'")),
+                }
+            }
+            "job_kill" => {
+                let id = gs("job_id", "");
+                match self.shared.jobs.get(&id) {
+                    Some(job) => {
+                        let label = job.info(&id).label;
+                        match self.shared.jobs.kill(&id) {
+                            Some(info) => {
+                                let cfg = self.shared.config.read().unwrap().clone();
+                                crate::audit::log_scoped(
+                                    &self.shared.audit_path,
+                                    "job_kill",
+                                    cfg.profile.as_str(),
+                                    "ok",
+                                    &json!({"job_id": id, "label": label, "pid": info.pid}),
+                                    "winmuse",
+                                    session,
+                                );
+                                text(info.to_json().to_string())
+                            }
+                            None => err(format!("unknown_job: '{id}'")),
+                        }
+                    }
+                    None => err(format!("unknown_job: '{id}'")),
+                }
+            }
+            "job_list" => {
+                let status = {
+                    let s = gs("status", "");
+                    if s.trim().is_empty() { None } else { Some(s) }
+                };
+                let limit = gi("limit", 50).clamp(1, 500) as usize;
+                let jobs: Vec<Value> = self
+                    .shared
+                    .jobs
+                    .list(status.as_deref(), limit)
+                    .iter()
+                    .map(|i| i.to_json())
+                    .collect();
+                let count = jobs.len();
+                text(json!({"count": count, "jobs": jobs}).to_string())
+            }
             "exec" => match crate::exec::exec_oneshot(
                 &gs("command", ""),
                 &gs("shell", "cmd"),
@@ -3701,8 +4496,11 @@ const INPUT_TOOLS: [&str; 14] = [
                     _ => json!({"q": {"type": "noul", "instructions": question}}),
                 };
                 let qid = if kind == "box" { "target" } else { "q" };
+                crate::escalation::set_force_no_cache(gb("no_cache", false));
                 match crate::escalation::decide_chain(&cfg_now, slot_kind, state, questions) {
                     Ok(out) => {
+                        let tel = crate::escalation::take_telemetry();
+                        crate::escalation::set_force_no_cache(false);
                         let resp = &out.response;
                         let model = Some(out.answered_model.clone());
                         let parsed: Option<(Value, f64)> = match kind.as_str() {
@@ -3765,6 +4563,12 @@ const INPUT_TOOLS: [&str; 14] = [
                                 out.as_object_mut()
                                     .unwrap()
                                     .extend(fields.as_object().cloned().unwrap_or_default());
+                                if let Some(t) = &tel {
+                                    let o = out.as_object_mut().unwrap();
+                                    o.insert("model_slot".to_string(), json!(t.slot));
+                                    o.insert("latency_ms".to_string(), json!(t.latency_ms));
+                                    o.insert("cached".to_string(), json!(t.cached));
+                                }
                                 if low {
                                     out.as_object_mut().unwrap().insert(
                                         "deterministic_answer".to_string(),
@@ -3782,17 +4586,26 @@ const INPUT_TOOLS: [&str; 14] = [
                                 "slot": slot_kind.as_str(),
                                 "model": model,
                                 "judgment_error": format!("unparsable {kind} answer in decisions response"),
+                                "model_slot": tel.as_ref().map(|t| t.slot.clone()),
+                                "latency_ms": tel.as_ref().map(|t| t.latency_ms),
+                                "cached": tel.as_ref().map(|t| t.cached),
                                 "deterministic_answer": deterministic.clone().map(Value::String).unwrap_or(Value::Null),
                             }).to_string()),
                         }
                     }
-                    Err(e) => text(json!({
-                        "kind": kind,
-                        "source": "fallthrough",
-                        "slot": slot_kind.as_str(),
-                        "judgment_error": e,
-                        "deterministic_answer": deterministic.map(Value::String).unwrap_or(Value::Null),
-                    }).to_string()),
+                    Err(e) => {
+                        crate::escalation::set_force_no_cache(false);
+                        if e.starts_with("BUDGET_EXCEEDED") {
+                            return err(e);
+                        }
+                        text(json!({
+                            "kind": kind,
+                            "source": "fallthrough",
+                            "slot": slot_kind.as_str(),
+                            "judgment_error": e,
+                            "deterministic_answer": deterministic.map(Value::String).unwrap_or(Value::Null),
+                        }).to_string())
+                    },
                 }
             },
             "recall_delete_index" => {
@@ -3819,16 +4632,34 @@ const INPUT_TOOLS: [&str; 14] = [
                 let query = gs("query", "");
                 let limit = gf("limit", 10.0) as usize;
                 let cfg_now = self.shared.config.read().unwrap().clone();
-                match crate::recall::recall_query(&cfg_now, &query, limit) {
-                    Ok((hits, total, rebuilt)) => text(json!({
-                        "query": query,
-                        "hits": hits.iter().map(|h| json!({
-                            "score": h.score, "at": h.at, "kind": h.kind, "text": h.text,
-                            "hwnd": h.hwnd, "title": h.title, "live": h.live,
-                        })).collect::<Vec<_>>(),
-                        "index_entries": total,
-                        "rebuilt_from_audit": rebuilt,
-                    }).to_string()),
+                let op_over = self.shared.op.lock().unwrap().esc_calls as u64
+                    >= cfg_now.escalation_max_calls_per_operation.max(1);
+                crate::escalation::set_suppress_escalation(op_over);
+                crate::escalation::set_force_no_cache(gb("no_cache", false));
+                let res = crate::recall::recall_query(&cfg_now, &query, limit);
+                crate::escalation::set_suppress_escalation(false);
+                crate::escalation::set_force_no_cache(false);
+                match res {
+                    Ok((hits, total, rebuilt)) => {
+                        let tel = crate::escalation::take_telemetry();
+                        if tel.as_ref().map(|t| !t.cached).unwrap_or(false) {
+                            self.shared.op.lock().unwrap().esc_calls += 1;
+                        }
+                        text(json!({
+                            "query": query,
+                            "hits": hits.iter().map(|h| json!({
+                                "score": h.score, "at": h.at, "kind": h.kind, "text": h.text,
+                                "hwnd": h.hwnd, "title": h.title, "live": h.live,
+                            })).collect::<Vec<_>>(),
+                            "model_slot": tel.as_ref().map(|t| t.slot.clone()),
+                            "model": tel.as_ref().map(|t| t.model.clone()),
+                            "latency_ms": tel.as_ref().map(|t| t.latency_ms),
+                            "cached": tel.as_ref().map(|t| t.cached),
+                            "confidence": hits.first().map(|h| h.score),
+                            "index_entries": total,
+                            "rebuilt_from_audit": rebuilt,
+                        }).to_string())
+                    }
                     Err(e) => err(e),
                 }
             },
@@ -3919,6 +4750,36 @@ const INPUT_TOOLS: [&str; 14] = [
                 Ok(s) => text(s),
                 Err(e) => err(e),
             },
+            "find_files" => {
+                let cfg = self.shared.config.read().unwrap().clone();
+                let max_results = gi("max_results", 100).clamp(1, 1000) as usize;
+                match crate::files::find_files(
+                    &cfg,
+                    &gs("path", ""),
+                    &gs("pattern", ""),
+                    gb("substring", false),
+                    gb("recursive", true),
+                    max_results,
+                    gb("include_dirs", false),
+                ) {
+                    Ok(v) => text(v.to_string()),
+                    Err(e) => err(e),
+                }
+            }
+            "file_stat" => {
+                let cfg = self.shared.config.read().unwrap().clone();
+                match crate::files::file_stat(&cfg, &gs("path", "")) {
+                    Ok(v) => text(v.to_string()),
+                    Err(e) => err(e),
+                }
+            }
+            "dir_size" => {
+                let cfg = self.shared.config.read().unwrap().clone();
+                match crate::files::dir_size(&cfg, &gs("path", "")) {
+                    Ok(v) => text(v.to_string()),
+                    Err(e) => err(e),
+                }
+            }
             "read_file" => {
                 let cfg = self.shared.config.read().unwrap().clone();
                 let length = a
@@ -4003,6 +4864,8 @@ const INPUT_TOOLS: [&str; 14] = [
                     let s = gs("chunk_sha256", "");
                     (!s.trim().is_empty()).then_some(s)
                 };
+                let atomic = gb("atomic", false);
+                let backup = gb("backup", false);
                 match crate::files::write_file(
                     &cfg,
                     &gs("path", ""),
@@ -4010,8 +4873,11 @@ const INPUT_TOOLS: [&str; 14] = [
                     off,
                     confirm_protected,
                     expected_hash.as_deref(),
+                    atomic,
+                    backup,
+                    (expected_total > 0).then_some(expected_total),
                 ) {
-                    Ok((path, wrote, total, detail, chunk_hash)) => {
+                    Ok((path, wrote, total, detail, chunk_hash, completed, backup_path)) => {
                         let acked = self.shared.transfers.note(
                             &tid,
                             &path,
@@ -4028,7 +4894,12 @@ const INPUT_TOOLS: [&str; 14] = [
                             "chunk_sha256": chunk_hash,
                             "transfer_id": tid,
                             "acked_offset": acked,
+                            "atomic": atomic,
+                            "completed": completed,
                         });
+                        if let Some(bak) = &backup_path {
+                            obj["backup_path"] = json!(bak.display().to_string());
+                        }
                         // Every write returns the hash of the
                         // file as it now stands (spec 11); for a
                         // completed transfer this is the final hash
@@ -4190,6 +5061,206 @@ const INPUT_TOOLS: [&str; 14] = [
                     "failed_step": failed_step,
                 })
                 .to_string())
+            }
+            "events_since" => {
+                if a.get("cursor").is_none() {
+                    return err(
+                        "invalid_request: events_since requires cursor (start at 0 and pass back latest_cursor)"
+                            .to_string(),
+                    );
+                }
+                let cursor = gi("cursor", 0);
+                if cursor < 0 {
+                    return err("invalid_request: cursor must be >= 0".to_string());
+                }
+                let limit = gi("limit", 100).clamp(1, 1000) as usize;
+                let (recs, latest, truncated) =
+                    self.shared.event_log.since(cursor as u64, limit);
+                text(json!({
+                    "cursor": cursor,
+                    "latest_cursor": latest,
+                    "count": recs.len(),
+                    "truncated": truncated,
+                    "events": recs
+                        .iter()
+                        .map(|r| json!({"seq": r.seq, "topic": r.topic, "params": r.params}))
+                        .collect::<Vec<_>>(),
+                })
+                .to_string())
+            }
+            "batch" => {
+                let eff_cfg = self.shared.config.read().unwrap().clone();
+                let Some(steps_v) = a.get("steps").and_then(|v| v.as_array()).cloned() else {
+                    return err("invalid_request: batch requires a steps array".to_string());
+                };
+                if steps_v.is_empty() {
+                    return err("invalid_request: batch requires at least one step".to_string());
+                }
+                if steps_v.len() > 200 {
+                    return err(format!(
+                        "invalid_request: batch has {} steps, max 200",
+                        steps_v.len()
+                    ));
+                }
+                let mut steps: Vec<(String, Option<Map<String, Value>>)> =
+                    Vec::with_capacity(steps_v.len());
+                for (i, s) in steps_v.iter().enumerate() {
+                    let Some(tool) = s.get("tool").and_then(|t| t.as_str()) else {
+                        return err(format!(
+                            "invalid_request: batch step {i} has no tool name"
+                        ));
+                    };
+                    let sargs = match s.get("args") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::Object(m)) => Some(m.clone()),
+                        Some(_) => {
+                            return err(format!(
+                                "invalid_request: batch step {i} args must be an object"
+                            ))
+                        }
+                    };
+                    steps.push((tool.to_string(), sargs));
+                }
+                // Optional single operation around the sequence
+                // (Prompt 7). A pre-existing operation owned by
+                // this session is joined, never ended here; a
+                // foreign operation gates the action steps via
+                // the normal dispatch path.
+                let mut began_op = false;
+                if let Some(raw_label) = a.get("label").and_then(|v| v.as_str()) {
+                    let label = if raw_label.is_empty() {
+                        "batch".to_string()
+                    } else {
+                        raw_label.to_string()
+                    };
+                    let (active, owner) = {
+                        let op = self.shared.op.lock().unwrap();
+                        ((op.active || op.awaiting_arm), op.owner.clone())
+                    };
+                    let mine = active && owner.as_deref() == Some(session);
+                    if !active {
+                        let begin_args = json!({"label": label})
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default();
+                        let (_, decision) = self.dispatch_op(
+                            "operation_begin",
+                            Some(&begin_args),
+                            &eff_cfg,
+                            eff_profile,
+                            session,
+                        );
+                        began_op = decision == "ok";
+                    }
+                    let _ = mine;
+                }
+                let known: std::collections::HashSet<String> =
+                    Self::tools().into_iter().map(|t| t.name.to_string()).collect();
+                let mut outcomes: Vec<Value> = Vec::with_capacity(steps.len());
+                let mut stopped = false;
+                for (idx, (tool, sargs)) in steps.iter().enumerate() {
+                    if stopped {
+                        outcomes.push(json!({"index": idx, "tool": tool, "status": "not_run"}));
+                        continue;
+                    }
+                    if matches!(
+                        tool.as_str(),
+                        "operation_begin" | "operation_end" | "operation_status" | "batch" | "input_batch"
+                    ) {
+                        outcomes.push(json!({
+                            "index": idx,
+                            "tool": tool,
+                            "status": "failed",
+                            "detail": format!("tool '{tool}' is not allowed inside batch"),
+                        }));
+                        stopped = true;
+                        continue;
+                    }
+                    if tool == "delay" {
+                        let ms = sargs
+                            .as_ref()
+                            .and_then(|m| m.get("ms"))
+                            .and_then(|v| v.as_i64());
+                        match ms {
+                            Some(ms) if (0..=60_000).contains(&ms) => {
+                                std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+                                outcomes.push(json!({
+                                    "index": idx,
+                                    "tool": tool,
+                                    "status": "ok",
+                                    "result": format!("delayed {ms}ms"),
+                                }));
+                            }
+                            _ => {
+                                outcomes.push(json!({
+                                    "index": idx,
+                                    "tool": tool,
+                                    "status": "failed",
+                                    "detail": "invalid_request: delay requires ms in 0..=60000",
+                                }));
+                                stopped = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if !known.contains(tool) {
+                        outcomes.push(json!({
+                            "index": idx,
+                            "tool": tool,
+                            "status": "failed",
+                            "detail": format!("unknown tool '{tool}'"),
+                        }));
+                        stopped = true;
+                        continue;
+                    }
+                    if self.shared.op_gate(session).is_some() {
+                        outcomes.push(json!({
+                            "index": idx,
+                            "tool": tool,
+                            "status": "failed",
+                            "detail": "cancelled",
+                        }));
+                        stopped = true;
+                        continue;
+                    }
+                    let result =
+                        self.dispatch(tool, sargs.as_ref(), cancel, session, cred);
+                    if batch_step_failed(&result) {
+                        let detail = result
+                            .content
+                            .iter()
+                            .find_map(|b| match b {
+                                ContentBlock::Text(t) => Some(t.text.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| "step failed".to_string());
+                        outcomes.push(json!({
+                            "index": idx,
+                            "tool": tool,
+                            "status": "failed",
+                            "detail": detail,
+                        }));
+                        stopped = true;
+                    } else {
+                        let value = step_result_value(&result);
+                        outcomes.push(json!({
+                            "index": idx,
+                            "tool": tool,
+                            "status": "ok",
+                            "result": value,
+                        }));
+                    }
+                }
+                if began_op {
+                    let _ = self.dispatch_op(
+                        "operation_end",
+                        None,
+                        &eff_cfg,
+                        eff_profile,
+                        session,
+                    );
+                }
+                text(json!({ "steps": outcomes }).to_string())
             }
             "subscribe" => {
                 let topics: Vec<String> = a
@@ -4358,6 +5429,19 @@ const INPUT_TOOLS: [&str; 14] = [
                                     None
                                 }
                             };
+                            // Prompt 2: pin this capture so matches
+                            // can state their capture_id and a client
+                            // can chain find -> click in one frame.
+                            let frame_id = self.shared.captures.register_frame(
+                                &target.describe(),
+                                ox,
+                                oy,
+                                img.width(),
+                                img.height(),
+                                img.width(),
+                                img.height(),
+                                1.0,
+                            );
                             let (mut work, mut crop_ox, mut crop_oy) = (img, 0i32, 0i32);
                             if let Some(r) = a.get("region").and_then(|v| v.as_object()) {
                                 let ri = |obj: &Map<String, Value>, k: &str, d: i64| {
@@ -4443,6 +5527,43 @@ const INPUT_TOOLS: [&str; 14] = [
                                             )
                                         })
                                         .unwrap_or(false);
+                                    let (pw_sensitive, op_over) = {
+                                        let region_rect: Option<[i32; 4]> = a
+                                            .get("region")
+                                            .and_then(|v| v.as_object())
+                                            .and_then(|o| {
+                                                let gi = |k: &str| {
+                                                    o.get(k).and_then(|x| x.as_i64()).unwrap_or(0)
+                                                };
+                                                let (rx, ry, rw, rh) =
+                                                    (gi("x"), gi("y"), gi("width"), gi("height"));
+                                                if rw > 0 && rh > 0 {
+                                                    Some([
+                                                        rx as i32,
+                                                        ry as i32,
+                                                        (rx + rw) as i32,
+                                                        (ry + rh) as i32,
+                                                    ])
+                                                } else {
+                                                    None
+                                                }
+                                            });
+                                        (
+                                            crate::uia::focused_password(region_rect)
+                                                .unwrap_or(true),
+                                            self.shared.op.lock().unwrap().esc_calls as u64
+                                                >= cfg_now
+                                                    .escalation_max_calls_per_operation
+                                                    .max(1),
+                                        )
+                                    };
+                                    let mut escalation_skipped: Option<&'static str> = None;
+                                    if pw_sensitive {
+                                        escalation_skipped = Some("sensitive");
+                                    } else if op_over {
+                                        escalation_skipped = Some("budget");
+                                    }
+                                    let gate_fires = gate_fires && !pw_sensitive && !op_over;
                                     if matches.is_empty()
                                         && gate_fires
                                         && matches!(
@@ -4493,6 +5614,9 @@ const INPUT_TOOLS: [&str; 14] = [
                                             &cfg_now, send_img, &query,
                                         ) {
                                             Ok((ans, adaptations)) => {
+                                                let tel = crate::escalation::take_telemetry();
+                                                if tel.as_ref().map(|t| !t.cached).unwrap_or(false) { self.shared.op.lock().unwrap().esc_calls += 1; }
+
                                                 if cfg_now.audit_enabled {
                                                     crate::audit::log_scoped_full(
                                                         &self.shared.audit_path,
@@ -4527,8 +5651,7 @@ const INPUT_TOOLS: [&str; 14] = [
                                                         "width": 0.0,
                                                         "height": 0.0,
                                                         "center_x": r1(cx),
-                                                        "center_y": r1(cy),
-                                                        "source": "vision",
+                                                        "center_y": r1(cy), "capture_id": frame_id, "source": "vision",
                                                     })];
                                                     return text(json!({
                                                     "query": query,
@@ -4538,8 +5661,11 @@ const INPUT_TOOLS: [&str; 14] = [
                                                     "matches": list,
                                                     "source": "vision",
                                                     "escalated": true,
-                                                    "model": ans.answered_model,
+                                                    "capture_id": frame_id, "model": ans.answered_model,
                                                     "gate_signal": gate_signal.map(|s| s.as_str()),
+                                                    "model_slot": tel.as_ref().map(|t| t.slot.clone()),
+                                                    "latency_ms": tel.as_ref().map(|t| t.latency_ms),
+                                                    "cached": tel.as_ref().map(|t| t.cached),
                                                     "adaptations": adaptations,
                                                     })
                                                     .to_string());
@@ -4548,6 +5674,9 @@ const INPUT_TOOLS: [&str; 14] = [
                                                 // image decision box grounding below.
                                             }
                                             Err(e) => {
+                                                if e.starts_with("BUDGET_EXCEEDED") {
+                                                    escalation_skipped = Some("budget");
+                                                }
                                                 // Fall through to image decision box grounding; the
                                                 // error surfaces in the local result below when no
                                                 // box answer arrives either.
@@ -4615,6 +5744,9 @@ const INPUT_TOOLS: [&str; 14] = [
                                                 &cfg_now, &crop, &question,
                                             ) {
                                                 Ok((answer, _conf, answered_model)) => {
+                                                    let tel = crate::escalation::take_telemetry();
+                                                    if tel.as_ref().map(|t| !t.cached).unwrap_or(false) { self.shared.op.lock().unwrap().esc_calls += 1; }
+
                                                     if !answer.is_empty()
                                                         && crate::ocr::fold_for_fuzzy(&answer)
                                                             == crate::ocr::fold_for_fuzzy(&query)
@@ -4629,8 +5761,7 @@ const INPUT_TOOLS: [&str; 14] = [
                                                                     "width": r1(m.width),
                                                                     "height": r1(m.height),
                                                                     "center_x": r1(m.center_x() + ox as f64 + crop_ox as f64),
-                                                                    "center_y": r1(m.center_y() + oy as f64 + crop_oy as f64),
-                                                                    "source": "vision",
+                                                                    "center_y": r1(m.center_y() + oy as f64 + crop_oy as f64), "capture_id": frame_id, "source": "vision",
                                                                 })
                                                             })
                                                             .collect();
@@ -4641,7 +5772,10 @@ const INPUT_TOOLS: [&str; 14] = [
                                                             "matches": list,
                                                             "source": "vision",
                                                             "escalated": true,
-                                                            "gate_signal": sig.as_str(),
+                                                            "capture_id": frame_id, "gate_signal": sig.as_str(),
+                                                            "model_slot": tel.as_ref().map(|t| t.slot.clone()),
+                                                            "latency_ms": tel.as_ref().map(|t| t.latency_ms),
+                                                            "cached": tel.as_ref().map(|t| t.cached),
                                                             "model": answered_model,
                                                         })
                                                         .to_string());
@@ -4652,6 +5786,9 @@ const INPUT_TOOLS: [&str; 14] = [
                                                     matches.clear();
                                                 }
                                                 Err(e) => {
+                                                    if e.starts_with("BUDGET_EXCEEDED") {
+                                                        escalation_skipped = Some("budget");
+                                                    }
                                                     vision_error = Some(e);
                                                 }
                                             }
@@ -4661,6 +5798,8 @@ const INPUT_TOOLS: [&str; 14] = [
                                     // for structureless surfaces when local OCR/UIA and
                                     // the vision slot found nothing actionable.
                                     if matches.is_empty()
+                                        && !pw_sensitive
+                                        && !op_over
                                         && cfg_now.escalation_enabled
                                         && !cfg_now
                                             .escalation_image_decision_model
@@ -4692,6 +5831,9 @@ const INPUT_TOOLS: [&str; 14] = [
                                             ),
                                         ) {
                                             Ok(b) => {
+                                                let tel = crate::escalation::take_telemetry();
+                                                if tel.as_ref().map(|t| !t.cached).unwrap_or(false) { self.shared.op.lock().unwrap().esc_calls += 1; }
+
                                                 if cfg_now.audit_enabled {
                                                     crate::audit::log_scoped_full(
                                                         &self.shared.audit_path,
@@ -4730,8 +5872,7 @@ const INPUT_TOOLS: [&str; 14] = [
                                                     "width": r1(bw),
                                                     "height": r1(bh),
                                                     "center_x": r1(cx),
-                                                    "center_y": r1(cy),
-                                                    "source": "judgment-box",
+                                                    "center_y": r1(cy), "capture_id": frame_id, "source": "judgment-box",
                                                 })];
                                                 return text(json!({
                                                     "query": query,
@@ -4741,12 +5882,18 @@ const INPUT_TOOLS: [&str; 14] = [
                                                     "matches": list,
                                                     "source": "judgment-box",
                                                     "escalated": true,
-                                                    "judgment_model": cfg_now.escalation_image_decision_model,
+                                                    "capture_id": frame_id, "judgment_model": cfg_now.escalation_image_decision_model,
+                                                    "model_slot": tel.as_ref().map(|t| t.slot.clone()),
+                                                    "latency_ms": tel.as_ref().map(|t| t.latency_ms),
+                                                    "cached": tel.as_ref().map(|t| t.cached),
                                                     "confidence": b.confidence,
                                                 })
                                                 .to_string());
                                             }
                                             Err(e) => {
+                                                if e.starts_with("BUDGET_EXCEEDED") {
+                                                    escalation_skipped = Some("budget");
+                                                }
                                                 judgment_error = Some(e);
                                             }
                                         }
@@ -4762,8 +5909,7 @@ const INPUT_TOOLS: [&str; 14] = [
                                                 "x": r1(x), "y": r1(y),
                                                 "width": r1(m.width), "height": r1(m.height),
                                                 "center_x": r1(m.center_x() + ox as f64 + crop_ox as f64),
-                                                "center_y": r1(m.center_y() + oy as f64 + crop_oy as f64),
-                                            })
+                                                "center_y": r1(m.center_y() + oy as f64 + crop_oy as f64), "capture_id": frame_id })
                                         })
                                         .collect();
                                     text(json!({
@@ -4772,7 +5918,7 @@ const INPUT_TOOLS: [&str; 14] = [
                                         "origin_x": ox, "origin_y": oy,
                                         "matches": list,
                                         "source": "local",
-                                        "gate_signal": if gate_fires {
+                                        "capture_id": frame_id, "escalation_skipped": escalation_skipped, "gate_signal": if gate_fires {
                                             gate_signal.map(|s| s.as_str())
                                         } else {
                                             None
@@ -5329,7 +6475,7 @@ impl CuServer {
                     op.owner = Some(session.to_string());
                     op.end_reason = None;
                     (
-                        text("operation begun; overlay shown; ESC cancels".to_string()),
+                        text("operation begun; ESC cancels".to_string()),
                         "ok",
                     )
                 }
@@ -5397,6 +6543,17 @@ impl CuServer {
                         "armed": op.armed,
                         "awaiting_arm": op.awaiting_arm,
                         "overlay_visible": op.visible,
+                        "glow_visible": op.visible,
+                        "glow_reason": if !op.visible {
+                            "none"
+                        } else if cfg.overlay_mode == "always" {
+                            "operation"
+                        } else {
+                            "input"
+                        },
+                        "input_active": op.input_active,
+                        "hint_banner_visible": op.hint_banner_visible,
+                        "overlay_mode": cfg.overlay_mode,
                         "shown_mode": op.shown_mode.map(|m| m.as_str()),
                         "hwnd": op.hwnd,
                         "label": op.label,
@@ -5529,7 +6686,7 @@ impl CuServer {
                         "browser module attach is not available in guided mode; use the full profile"
                             .to_string(),
                     ),
-                    "exec" | "shell_open" | "shell_send" => Some(
+                    "exec" | "shell_open" | "shell_send" | "job_start" | "job_kill" => Some(
                         "command execution is not available in guided mode; use the full profile"
                             .to_string(),
                     ),
@@ -5616,6 +6773,42 @@ impl CuServer {
     }
 }
 
+/// Physical-input tools (Prompt 12): delivering one of these
+/// counts as accessing the operator's mouse/keyboard, so the
+/// glow shows (input_only mode) exactly while the call runs.
+/// Methods sendinput|message|uia all synthesize input events
+/// (physical queue, posted window messages, UIA patterns), so
+/// classification is by tool, not method; browser_* tools use
+/// CDP injection to a page and never count, and UIA reads /
+/// invoke_element / set_element_value are not in this set.
+const PHYSICAL_INPUT_TOOLS: [&str; 8] = [
+    "mouse_move", "click", "drag", "scroll", "key_press", "type_text", "paste_text",
+    "input_batch",
+];
+
+fn is_physical_input(name: &str) -> bool {
+    PHYSICAL_INPUT_TOOLS.contains(&name)
+}
+
+/// Prompt 10: mirror a JSON-object (or array) text result into
+/// MCP structuredContent. The text block is left byte-for-byte
+/// unchanged; error results and free-form text are untouched.
+fn add_structured_content(result: &mut CallToolResult) {
+    if result.structured_content.is_some() || result.is_error == Some(true) {
+        return;
+    }
+    for block in &result.content {
+        if let ContentBlock::Text(t) = block {
+            if let Ok(v) = serde_json::from_str::<Value>(&t.text) {
+                if v.is_object() || v.is_array() {
+                    result.structured_content = Some(v);
+                    return;
+                }
+            }
+        }
+    }
+}
+
 impl ServerHandler for CuServer {
     fn get_info(&self) -> ServerConfig {
         let mut config = ServerConfig::default();
@@ -5689,6 +6882,8 @@ impl ServerHandler for CuServer {
         })
         .await
         .map_err(|e| McpError::internal_error(format!("dispatch task failed: {e}"), None))?;
+        let mut result = result;
+        add_structured_content(&mut result);
         Ok(CallToolResponse::Complete(result))
     }
 }
@@ -7054,5 +8249,148 @@ mod trim_guard_tests {
         // Empty output never stands.
         assert!(!vision_trim_acceptable("plain", "  "));
         assert!(!vision_trim_acceptable(orig, ""));
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn step_failure_detection_and_result_values() {
+        // Transport error.
+        let r = CallToolResult::error(vec![ContentBlock::text("boom".to_string())]);
+        assert!(batch_step_failed(&r));
+        // Wrapper refusal text.
+        let r = CallToolResult::success(vec![ContentBlock::text(
+            "REFUSED: nope".to_string(),
+        )]);
+        assert!(batch_step_failed(&r));
+        // Non-ok trailing code block.
+        let r = CallToolResult::success(vec![
+            ContentBlock::text(r#"{"x":1}"#.to_string()),
+            ContentBlock::text(r#"{"code":"error"}"#.to_string()),
+        ]);
+        assert!(batch_step_failed(&r));
+        // Clean JSON result with ok code block: not failed, and
+        // the code block is stripped from the step value.
+        let r = CallToolResult::success(vec![
+            ContentBlock::text(r#"{"x":1}"#.to_string()),
+            ContentBlock::text(r#"{"code":"ok"}"#.to_string()),
+        ]);
+        assert!(!batch_step_failed(&r));
+        assert_eq!(step_result_value(&r), json!({"x": 1}));
+        // Plain text stays a string.
+        let r = CallToolResult::success(vec![ContentBlock::text("plain".to_string())]);
+        assert_eq!(step_result_value(&r), json!("plain"));
+    }
+
+    #[test]
+    fn batch_all_readonly_classification() {
+        let mk = |tools: &[&str]| {
+            let steps: Vec<Value> = tools
+                .iter()
+                .map(|t| json!({"tool": t}))
+                .collect();
+            json!({"steps": steps}).as_object().cloned()
+        };
+        assert!(batch_all_readonly(mk(&["health", "find_element"]).as_ref()));
+        assert!(!batch_all_readonly(mk(&["health", "click"]).as_ref()));
+        assert!(!batch_all_readonly(mk(&["health", "delay"]).as_ref()));
+        assert!(!batch_all_readonly(mk(&[]).as_ref()));
+        assert!(!batch_all_readonly(None));
+    }
+}
+
+
+#[cfg(test)]
+mod p10_audit_tests {
+    use super::*;
+
+    fn schema_node_typed(v: &Value, path: &str, errs: &mut Vec<String>) {
+        let Some(o) = v.as_object() else {
+            errs.push(format!("{path}: schema is not an object"));
+            return;
+        };
+        let has_type = o.contains_key("type")
+            || o.contains_key("anyOf")
+            || o.contains_key("oneOf")
+            || o.contains_key("allOf")
+            || o.contains_key("$ref");
+        if !has_type {
+            errs.push(format!("{path}: property schema lacks a type"));
+            return;
+        }
+        if matches!(o.get("type").and_then(|t| t.as_str()), Some("array")) {
+            match o.get("items") {
+                Some(items) => schema_node_typed(items, &format!("{path}.items"), errs),
+                None => errs.push(format!("{path}: array schema lacks items")),
+            }
+        }
+        if matches!(o.get("type").and_then(|t| t.as_str()), Some("object")) {
+            if let Some(props) = o.get("properties").and_then(|p| p.as_object()) {
+                for (k, sub) in props {
+                    schema_node_typed(sub, &format!("{path}.{k}"), errs);
+                }
+            }
+            if let Some(add) = o.get("additionalProperties") {
+                if add.is_object() {
+                    schema_node_typed(add, &format!("{path}.additionalProperties"), errs);
+                }
+            }
+        }
+        for kw in ["anyOf", "oneOf", "allOf"] {
+            if let Some(arr) = o.get(kw).and_then(|a| a.as_array()) {
+                for (i, sub) in arr.iter().enumerate() {
+                    schema_node_typed(sub, &format!("{path}.{kw}[{i}]"), errs);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn schema_audit_every_property_typed() {
+        let tools = CuServer::tools();
+        assert!(!tools.is_empty(), "tools list must not be empty");
+        let mut errs: Vec<String> = Vec::new();
+        for tool in &tools {
+            let schema = Value::Object((*tool.input_schema).clone());
+            if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
+                for (k, sub) in props {
+                    schema_node_typed(sub, &format!("{}.{}", tool.name, k), &mut errs);
+                }
+            }
+            if tool.output_schema.is_none()
+                && !CuServer::FREE_FORM_OUTPUT_TOOLS.contains(&tool.name.as_ref())
+            {
+                errs.push(format!(
+                    "{}: fixed-shape tool lacks an outputSchema",
+                    tool.name
+                ));
+            }
+        }
+        assert!(errs.is_empty(), "schema audit violations:
+{}", errs.join("
+"));
+    }
+
+    #[test]
+    fn structured_content_mirrors_json_object_text() {
+        let mut r = CallToolResult::success(vec![ContentBlock::text(
+            r#"{"a": 1, "b": [true]}"#,
+        )]);
+        add_structured_content(&mut r);
+        assert_eq!(
+            r.structured_content,
+            Some(serde_json::json!({"a": 1, "b": [true]}))
+        );
+        // Plain text: untouched.
+        let mut r2 = CallToolResult::success(vec![ContentBlock::text("plain hello")]);
+        add_structured_content(&mut r2);
+        assert!(r2.structured_content.is_none());
+        // Errors: untouched even when the text parses.
+        let mut r3 = CallToolResult::error(vec![ContentBlock::text(r#"{"a": 1}"#)]);
+        add_structured_content(&mut r3);
+        assert!(r3.structured_content.is_none());
     }
 }

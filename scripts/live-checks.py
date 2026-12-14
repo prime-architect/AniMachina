@@ -424,9 +424,31 @@ def main():
         joined[:160],
     )
 
-    # W7: operating popup shows during an operation, hides after.
+    # W7: operating popup shows while physical input is being
+    # delivered (Prompt 12: in input_only mode the glow/popup no
+    # longer show for a bare operation), hides after. Hold input
+    # active with a delay step in a background thread while polling.
+    import threading
+
     h.call("operation_begin", {"label": "live-checks"}, timeout=60)
+    batch_thread = threading.Thread(
+        target=lambda: h.call(
+            "input_batch",
+            {
+                "steps": [
+                    {
+                        "tool": "mouse_move",
+                        "args": {"x": 10, "y": 10, "real_coordinates": True},
+                    },
+                    {"tool": "delay", "args": {"seconds": 5}},
+                ],
+                "confirm_takeover": True,
+            },
+            timeout=60,
+        )
+    )
     try:
+        batch_thread.start()
         okv, seen = wait_popup(True)
         alltexts = [t for _, ts in seen for t in ts]
         h.report(
@@ -435,6 +457,7 @@ def main():
             str(seen)[:180],
         )
     finally:
+        batch_thread.join(timeout=30)
         h.call("operation_end", {}, timeout=60)
     okh, seen_after = wait_popup(False, tries=8)
     h.report("w7-popup-hide", bool(seen_after) and okh, str(seen_after)[:120])

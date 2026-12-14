@@ -186,7 +186,7 @@ python client/client.py --host <tailscale-ip-of-the-pc> --token <token> list-too
 `WINMUSE_HOST` / `WINMUSE_PORT` / `WINMUSE_TOKEN` environment
 variables.
 
-**Verify the connection.** From the harness, list tools (70) or
+**Verify the connection.** From the harness, list tools (89) or
 call the `health` tool: it reports the effective profile actually
 in force. Remember that profile is the *more restrictive* of the
 server profile and the token's approved scope, so a perfectly
@@ -197,14 +197,15 @@ authorization yet — finish Path A, or send a token on Path B.
 Connection refused means the chosen address is not bound: check
 `status.json` on the PC and see [Troubleshooting](#troubleshooting).
 
-## Tools (70)
+## Tools (89)
 
 | Tool | Kind | Notes |
 |---|---|---|
-| `screenshot` | read | PNG (optionally file-backed or marked, below); foreground truth included |
+| `screenshot` | read | PNG (optionally file-backed, marked, or a native-resolution `region`); foreground truth included; typed capture block with `capture_id` every call |
 | `screen_info` | read | real size, scaled size, scale, cursor position, foreground |
-| `list_windows` / `window_list` | read | visible windows with hwnds and titles |
-| `list_elements` | read | UIA tree; issues element refs; `diff: true` returns snapshot diffs (C5) |
+| `list_windows` / `window_list` | read | visible windows with hwnds and titles (`window_list` is a deprecated alias; prefer `list_windows`) |
+| `list_elements` | read | UIA tree; issues element refs (15-min TTL, identity re-resolution); `diff: true` returns snapshot diffs (C5) |
+| `find_element` | read | server-side UIA search (name/role/automation_id/value, AND criteria); flat matches with live refs |
 | `get_element_text` | read | element Value/Text content (never a password value) |
 | `read_window` | read | covered windows included: UIA tree plus text (B5) |
 | `find_text` | read | OCR search; `escalate: true` requests a vision-slot read when escalation is enabled; structureless misses can fall back to image-decision box grounding (`source: "judgment-box"`) |
@@ -216,7 +217,7 @@ Connection refused means the chosen address is not bound: check
 
 | Tool | Kind | Notes |
 |---|---|---|
-| `mouse_move`, `click`, `drag`, `scroll` | action | coords or element `ref` (B1); `method`: sendinput/uia/message (B2) |
+| `mouse_move`, `click`, `drag`, `scroll` | action | coords, element `ref` (B1), or pinned `capture_id` frame; `method`: sendinput/uia/message (B2) |
 | `key_press` | action | `+`-separated combos, e.g. `ctrl+shift+esc` |
 | `type_text` | action | keystroke-by-keystroke (short text, shortcuts) |
 | `paste_text` | action | clipboard-mediated; restores the prior clipboard only if untouched since (section 8.3 guard; long text, B3) |
@@ -229,19 +230,24 @@ Connection refused means the chosen address is not bound: check
 
 | Tool | Kind | Notes |
 |---|---|---|
-| `read_file` / `write_file` | files | chunked by offset; per-chunk and whole-file SHA-256; resumable transfers (C8) |
+| `read_file` / `write_file` | files | chunked by offset; per-chunk and whole-file SHA-256; resumable transfers (C8); `write_file` optional `atomic`/`backup` (below) |
 | `delete_file`, `restore_quarantined` | files | protected-paths wall applies; quarantine restore (C9) |
 | `list_dir` | read | directory listing inside the jail |
+| `find_files` / `file_stat` / `dir_size` | read | jail file search (glob/substring), stat with SHA-256, recursive directory size |
 | `exec`, `shell_open`/`shell_send`/`shell_list`/`shell_close` | system | commands and persistent shells |
+| `job_start`/`job_poll`/`job_output`/`job_list`/`job_kill` | system | background jobs with cursor-based output (start: full profile only; reads allowed under observe) |
+| `process_list`, `disk_info`, `service_list`, `startup_list`, `event_log_query`, `windows_update_status`, `installed_programs` | read | native PC-health reads (Win32/registry/WMI/COM, no shell scraping); honest nulls and explicit unavailable objects |
 | `open_path` | action | open a document, folder, or URL with the default handler (B9); program/script targets are exec-class (full profile) |
 
 | Tool | Kind | Notes |
 |---|---|---|
-| `operation_begin`/`operation_end`/`operation_status` | op | operation lifecycle (overlay plus preview) |
+| `operation_begin`/`operation_end`/`operation_status` | op | operation lifecycle; the glow shows only during physical input by default (`[overlay] mode`), with typed `glow_visible`/`glow_reason`/`input_active`/`hint_banner_visible` in status |
 | `delete_my_data` | action | deletes audit log/frames, captures, recall, caches, diagnostics and quarantine (config preserved); requires `confirm: true` and the local arm |
 | `wait_for_window`/`wait_for_text`/`wait_for_change`/`wait_for_process` | wait | server-side waits with timeout captures (A1) |
 | `input_batch` | action | a whole input sequence as one gated, locked unit (C6) |
+| `batch` | action | any tools as steps in one call, each dispatched exactly as if called directly; all-readonly batches run under observe |
 | `subscribe`/`unsubscribe` | read | push notifications for window, foreground and clipboard changes (C4) |
+| `events_since` | read | pollable event catch-up by cursor (newest 1000 retained in memory; `truncated` flags dropped ranges) |
 | `release_control` | op | releases the C2 input lock |
 | `release_all_inputs` | op | releases every held key and button for the session (C1 failsafe) |
 | `discard_capture` | read | deletes a file-backed capture early (C10) |
@@ -249,7 +255,8 @@ Connection refused means the chosen address is not bound: check
 | `fetch_raw_result` | read | retrieve the raw text of a trimmed tool result by its `result_id` |
 | `recall` | read | semantic recall over indexed window titles, audit entries, and snapshots (D4; needs the embedding slot) |
 | `recall_delete_index` | action | delete the recall index only (confirm-gated); audit log untouched, index rebuilds from it |
-| `verify_state` | read | probability-scored yes/no, choice, score, or box questions via the decision slots (D6); advisory, with fallthrough on low confidence |
+| `verify_state` | read | probability-scored yes/no, choice, score, or box questions via the decision slots (D6); advisory, with fallthrough on low confidence; `no_cache: true` bypasses the reply cache |
+| `verify_slots` | read | live-probe the escalation model slots (uncached, unbudgeted); slots are also probed once at startup when escalation is on |
 
 | Tool | Kind | Notes |
 |---|---|---|
@@ -285,9 +292,9 @@ and at most 1920x1080 pixels (a pixel ceiling for tall or stitched
 captures; the applied scale is always reported). All mouse coordinates are given in that scaled image's pixel
 space; the server converts them back to real pixels using the scale
 of the most recent screenshot. The server is DPI-aware, so this
-holds under Windows display scaling ≠ 100%.
+holds under Windows display scaling ≠ 100%. Pass a screenshot's `capture_id` to mouse tools to pin coordinates to that capture's frame instead of the most recent screenshot (valid for the captures TTL, 15 minutes by default; expired ids refuse with `STALE_CAPTURE`).
 
-Any tool call implicitly begins an operation (the overlay appears). An idle operation ends itself after 2 minutes.
+Any tool call implicitly begins an operation. The blue glow overlay appears only while physical input is delivered (`[overlay] mode = "input_only"`, the default; `mode = "always"` restores the legacy any-operation glow and `mode = "off"` disables it), with a top-centre hint banner — “winmuse is using your mouse & keyboard — Press ESC to cancel • <hotkey> to pause” — while it is on (`[overlay] input_hint_banner`, default on). An idle operation ends itself after 2 minutes.
 
 ### Action preview window
 
@@ -340,7 +347,7 @@ Options:
 - Foreground truth (A2): every capture and snapshot names the real foreground window. Every input result reports whether the intended target actually held the foreground, and flags a mismatch.
 - Operator override (A3): the tray icon shows idle, acting, and suspended states plus the last action. The default hotkey `ctrl+alt+f8` suspends input instantly (configurable); read-only tools keep working unless `suspend_scope = "all_actions"`. The `health` tool reports the current `suspended` state.
 - User-activity gate (A5): with `gui_gate = "auto"`, GUI input refuses while the person at the PC was active within `gui_gate_idle_seconds` (default 60), unless the caller passes `confirm_takeover = true`. Modes: `auto`, `on`, `always_confirm`, `off`.
-- On-screen indicator (A6): a glow frame appears on every driven display and the operating popup shows during operations for the duration of an input sequence, naming the controlling session. It never takes focus.
+- On-screen indicator (A6): a glow frame appears on every driven display and the operating popup shows during operations for the duration of an input sequence, naming the controlling session. It never takes focus. By default (`[overlay] mode = "input_only"`) the glow — and the top-centre “Press ESC to cancel • <hotkey> to pause” hint banner under it — shows only while physical input is delivered; `mode = "always"` is the legacy any-operation glow, `mode = "off"` hides both (`enabled = false` wins over every mode). JSON results also arrive as MCP `structuredContent` beside the unchanged text block, and tool definitions declare `outputSchema` (`screenshot`/`shell_list` excepted).
 - Visual audit (A4): actions log small before/after JPEG frames with a retention cap; `audit_export` renders the log as one HTML replay.
 
 ## Robustness additions
@@ -352,7 +359,7 @@ Options:
 - Set-of-marks (C3): `screenshot` with `marked: true` returns a PNG with numbered boxes over interactive elements. Act on a box with the `mark` argument (`mark: 3`) on `click` or `mouse_move`; the server resolves it through the stored UIA reference and reports staleness like any ref.
 - Snapshot diffs (C5): `list_elements` with `diff: true` returns added, removed, and changed elements against the previous snapshot for that session, instead of the whole tree.
 - Subscriptions (C4): `subscribe` pushes `winmuse/event` notifications (foreground changes, window open/close, clipboard writes) over the same connection, so clients need not poll.
-- Batches (C6): `input_batch` runs up to 100 steps as one gated, locked sequence and stops at the first failure.
+- Batches (C6): `input_batch` runs up to 100 steps as one gated, locked sequence and stops at the first failure. `batch` generalizes this to any tool steps through the same dispatch path as direct calls (all-readonly batches run under observe).
 
 ## Addendum 2/3 disciplines (W4-W8)
 
@@ -385,8 +392,8 @@ Options:
 
 - Scoped tokens (C7): besides the legacy `auth_token` (still an implicit full token, capped by the server profile), Settings can issue per-client tokens capped at observe, guided, or full, with an optional guided allowlist per token. Only SHA-256 hashes are stored (`tokens.toml`); values show once at issue and apply without a restart. An observe-scoped token has its input calls refused while its reads keep working, and revocation takes effect immediately.
 - MCP OAuth negotiation: unauthenticated `/mcp` calls answer `401` with a `WWW-Authenticate` header pointing at protected-resource metadata, and winmuse acts as its own OAuth 2.1 authorization server (public clients, PKCE S256, browser consent page, one-hour access tokens with rotating refresh tokens, hashes only in `oauth.toml`). The consent page offers at most the profile scope the client requested, mapped onto the same observe/guided/full credential as scoped tokens. The issuer base URL is the `[server] public_url` setting when set, else the Tailscale DNS name over HTTPS. Static tokens keep working as a fallback, so headless clients need no change.
-- Transfer integrity (C8): `read_file` and `write_file` chunks carry a per-chunk SHA-256, and completing chunks return the whole-file SHA-256 computed by the server. With a `transfer_id`, a transfer resumes from the last acknowledged chunk after an interruption; omit `offset` to resume. Chunk size and the resume window are `[transfer]` config.
-- Unified cloud escalation (Addendum 2, off by default): exactly four model slots behind one master switch in `[escalation]` — a vision chat model, a text-only decision model, an image decision model, and an embedding model — each picked from the provider's live catalog with a capability record and a Test connection action in Settings. Nothing model-specific is hardcoded, and there is no System-1, document-OCR, or distillation slot: grounding stays local (UIA/OCR, measured), documents read locally first with the vision slot as escalation, and the image decision slot's box questions are the marked model-estimated fallback for structureless surfaces. Decision answers (D6) are advisory, probability-scored in results and the audit log, with fallthrough to ordinary verification below 0.6 confidence or on provider failure. Oversized results are trimmed deterministically (marked, raw retrievable via `fetch_raw_result`), optionally routed through the vision slot. The API key lives in Windows Credential Manager and never in files or logs; with escalation off there are no network calls at all. A legacy `[vision]` section is ignored (clean break).
+- Transfer integrity (C8): `read_file` and `write_file` chunks carry a per-chunk SHA-256, and completing chunks return the whole-file SHA-256 computed by the server. With a `transfer_id`, a transfer resumes from the last acknowledged chunk after an interruption; omit `offset` to resume. Chunk size and the resume window are `[transfer]` config. `write_file` also accepts `atomic: true` (chunks assemble in a temp file beside the target and rename over it only on the completing chunk, so the target is never observed partially written) and `backup: true` (previous target copied to `<path>.bak` before the completing overwrite).
+- Unified cloud escalation (Addendum 2, off by default): exactly four model slots behind one master switch in `[escalation]` — a vision chat model, a text-only decision model, an image decision model, and an embedding model — each picked from the provider's live catalog with a capability record and a Test connection action in Settings. Nothing model-specific is hardcoded, and there is no System-1, document-OCR, or distillation slot: grounding stays local (UIA/OCR, measured), documents read locally first with the vision slot as escalation, and the image decision slot's box questions are the marked model-estimated fallback for structureless surfaces. Decision answers (D6) are advisory, probability-scored in results and the audit log, with fallthrough to ordinary verification below 0.6 confidence or on provider failure. Oversized results are trimmed deterministically (marked, raw retrievable via `fetch_raw_result`), optionally routed through the vision slot. Model calls are cached by exact match (`[escalation] cache_ttl_seconds`/`cache_max_entries`, bypassed per call with `no_cache: true` on `verify_state`/`recall`), budgeted (`max_calls_per_minute` default 60 → `BUDGET_EXCEEDED`; `max_calls_per_operation` default 50 for the automatic paths), and reported with telemetry (`model_slot`, `model`, `latency_ms`, `cached`) — `verify_slots` probes slots live, and automatic `find_text` escalation never fires while a password field is focused (`escalation_skipped: "sensitive"`). The API key lives in Windows Credential Manager and never in files or logs; with escalation off there are no network calls at all. A legacy `[vision]` section is ignored (clean break).
 
 ## Tray icon and Settings
 
@@ -404,8 +411,8 @@ tray (and its Start/Stop control) back.
 repo checkout: `.\winmuse\target\release\winmuse.exe settings`). It edits the
 profile, the allowlist (a checklist of *currently running apps* — no
 typing executable names), the safety toggles, the audit log, the
-optional bearer token (with a generator), cloud escalation, and the overlay (including the operating-popup
-toggle). The GUI and the resident process are
+optional bearer token (with a generator), cloud escalation, and the overlay (operating popup,
+glow mode `input_only`/`always`/`off`, and the input hint banner toggle). The GUI and the resident process are
 the same executable; they communicate through the config file
 (hot-reloaded) and a `status.json` heartbeat in
 `%LOCALAPPDATA%\winmuse\`.

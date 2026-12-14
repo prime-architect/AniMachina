@@ -191,6 +191,24 @@ unsafe extern "system" fn popup_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+
+/// Render a configured hotkey chord for display ("ctrl+alt+f8"
+/// -> "Ctrl+Alt+F8"); empty stays empty.
+fn format_hotkey_display(hk: &str) -> String {
+    hk.split('+')
+        .map(|p| {
+            let p = p.trim();
+            let mut c = p.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => String::new(),
+            }
+        })
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 fn run(shared: Arc<Shared>) {
     let hinst = unsafe {
         match GetModuleHandleW(None) {
@@ -289,6 +307,58 @@ fn run(shared: Arc<Shared>) {
             Err(_) => (None, None, None),
         }
     };
+    let (banner, banner_text) = unsafe {
+        let wc3 = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(popup_wndproc),
+            hInstance: hinst,
+            lpszClassName: windows::core::w!("WinmuseHintBanner"),
+            hbrBackground: CreateSolidBrush(COLORREF(0x202020)),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc3);
+        let exstyle_ban =
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+        let bh = CreateWindowExW(
+            exstyle_ban,
+            windows::core::w!("WinmuseHintBanner"),
+            windows::core::w!("winmuse hint"),
+            WS_POPUP,
+            0,
+            0,
+            680,
+            38,
+            None,
+            None,
+            Some(hinst),
+            None,
+        );
+        match bh {
+            Ok(bh) => {
+                let bt = CreateWindowExW(
+                    windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
+                    windows::core::w!("Static"),
+                    windows::core::w!(""),
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0x1),
+                    8,
+                    8,
+                    664,
+                    22,
+                    Some(bh),
+                    None,
+                    Some(hinst),
+                    None,
+                );
+                (Some(bh), bt.ok())
+            }
+            Err(_) => (None, None),
+        }
+    };
+    let mut banner_visible = false;
+    let mut banner_text_cache = String::new();
+    let mut banner_pos_cache: (i32, i32, i32) = (i32::MIN, i32::MIN, 0);
     let mut popup_visible = false;
     let mut popup_label_cache = String::new();
     let mut popup_detail_cache = String::new();
@@ -331,14 +401,26 @@ fn run(shared: Arc<Shared>) {
         esc_was_down = esc_down || esc_hit;
 
         let popup_on = read_cfg(&shared).operating_popup_enabled;
-        let want = {
-            // Read the config value BEFORE taking the op lock and
+        // Prompt 12 glow policy: overlay_enabled=false wins in
+        // every mode; overlay_mode=off never shows; "always" is
+        // the legacy any-operation glow; "input_only" (default)
+        // shows only while physical input is being delivered
+        // (plus the brief red ESC flash that ends such an
+        // operation). glow_intent ignores the capture suspend so
+        // the hint banner still renders inside screenshots taken
+        // during input; the frame itself stays suspend-hidden.
+        let (want, glow_intent, banner_on) = {
+            // Read config values BEFORE taking the op lock and
             // drop the guard at the semicolon: holding op while
             // taking config inverts the config -> op lock order
             // used elsewhere and can deadlock with the watcher.
-            let overlay_on = read_cfg(&shared).overlay_enabled;
+            let (overlay_on, mode_str, banner_cfg) = {
+                let c = read_cfg(&shared);
+                (c.overlay_enabled, c.overlay_mode.clone(), c.input_hint_banner)
+            };
             let op = lock_op(&shared);
-            let m = if op.flash_until.map_or(false, |f| now < f) {
+            let flash = op.flash_until.map_or(false, |f| now < f);
+            let base = if flash {
                 Some(OverlayMode::Cancelled)
             } else if op.awaiting_arm {
                 Some(OverlayMode::Waiting)
@@ -347,10 +429,30 @@ fn run(shared: Arc<Shared>) {
             } else {
                 None
             };
-            if op.suspend > 0 || !overlay_on {
-                None
+            if !overlay_on || mode_str == "off" {
+                (None, false, banner_cfg)
+            } else if mode_str == "always" {
+                let intent = base.is_some();
+                (
+                    if op.suspend > 0 { None } else { base },
+                    intent,
+                    banner_cfg,
+                )
             } else {
-                m
+                // input_only (and any unknown value read live).
+                let intent = flash || op.input_active;
+                let frame = if flash {
+                    Some(OverlayMode::Cancelled)
+                } else if op.input_active {
+                    Some(OverlayMode::Active)
+                } else {
+                    None
+                };
+                (
+                    if op.suspend > 0 { None } else { frame },
+                    intent,
+                    banner_cfg,
+                )
             }
         };
 
@@ -528,6 +630,66 @@ fn run(shared: Arc<Shared>) {
                 popup_visible = false;
             }
         }
+        // Hint banner sync (Prompt 12): one click-through banner
+        // at the top-centre of the primary screen, shown exactly
+        // while the glow intent holds (and the toggle is on).
+        // Re-centres whenever the primary geometry changes.
+        let want_banner = glow_intent && banner_on;
+        if let (Some(bh), Some(bt)) = (banner, banner_text) {
+            if want_banner {
+                let hk = read_cfg(&shared).operator_hotkey.clone();
+                let hk_disp = format_hotkey_display(&hk);
+                let text = if hk_disp.is_empty() {
+                    "winmuse is using your mouse & keyboard \u{2014} Press ESC to cancel".to_string()
+                } else {
+                    format!(
+                        "winmuse is using your mouse & keyboard \u{2014} Press ESC to cancel \u{2022} {hk_disp} to pause"
+                    )
+                };
+                if text != banner_text_cache {
+                    let wide: Vec<u16> =
+                        text.encode_utf16().chain(std::iter::once(0)).collect();
+                    unsafe {
+                        let _ = SetWindowTextW(bt, windows::core::PCWSTR(wide.as_ptr()));
+                    }
+                    banner_text_cache = text;
+                }
+                if let Some(m) = mons.iter().find(|m| m.primary).or_else(|| mons.first()) {
+                    let bw = (m.width - 16).min(680).max(200);
+                    let x = m.left + (m.width - bw) / 2;
+                    let y = m.top + 8;
+                    if (x, y, bw) != banner_pos_cache {
+                        unsafe {
+                            let _ = SetWindowPos(
+                                bh,
+                                Some(HWND_TOPMOST),
+                                x,
+                                y,
+                                bw,
+                                38,
+                                SWP_NOACTIVATE,
+                            );
+                        }
+                        banner_pos_cache = (x, y, bw);
+                    }
+                }
+                if !banner_visible {
+                    unsafe {
+                        let _ = ShowWindow(bh, SW_SHOWNOACTIVATE);
+                    }
+                    banner_visible = true;
+                }
+            } else if banner_visible {
+                unsafe {
+                    let _ = ShowWindow(bh, SW_HIDE);
+                }
+                banner_visible = false;
+            }
+        }
+        {
+            let mut op = lock_op(&shared);
+            op.hint_banner_visible = banner_visible;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -552,5 +714,12 @@ mod tests {
             cancelled[0] > cancelled[1] && cancelled[0] > cancelled[2],
             "cancelled frame must tint red"
         );
+    }
+
+    #[test]
+    fn hotkey_display_title_cases_chord() {
+        assert_eq!(format_hotkey_display("ctrl+alt+f8"), "Ctrl+Alt+F8");
+        assert_eq!(format_hotkey_display(""), "");
+        assert_eq!(format_hotkey_display("alt+f4"), "Alt+F4");
     }
 }

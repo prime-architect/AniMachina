@@ -38,8 +38,10 @@ use windows::Win32::UI::Accessibility::{
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
 
-/// How long an issued ref stays valid.
-const REF_TTL: Duration = Duration::from_secs(120);
+/// How long an issued ref stays valid against the live cache
+/// before it is served by identity re-resolution instead
+/// (see `lookup_verified` / `reresolve`).
+const REF_TTL: Duration = Duration::from_secs(900);
 /// Reply wait bounds: a wedged UIA target must not hang the server.
 const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -57,22 +59,31 @@ enum Req {
         prune: bool,
         reply: Sender<Result<String, String>>,
     },
+    Find {
+        hwnd: isize,
+        query: FindQuery,
+        reply: Sender<Result<String, String>>,
+    },
     GetText {
         r: String,
-        reply: Sender<Result<String, String>>,
+        allow_re_resolve: bool,
+        reply: Sender<Result<(String, Option<String>), String>>,
     },
     Invoke {
         r: String,
         pattern: String,
-        reply: Sender<Result<String, String>>,
+        allow_re_resolve: bool,
+        reply: Sender<Result<(String, Option<String>), String>>,
     },
     SetValue {
         r: String,
         value: String,
-        reply: Sender<Result<String, String>>,
+        allow_re_resolve: bool,
+        reply: Sender<Result<(String, Option<String>), String>>,
     },
     ResolveRef {
         r: String,
+        allow_re_resolve: bool,
         reply: Sender<Result<ResolvedRef, String>>,
     },
     ClickPoint {
@@ -82,7 +93,8 @@ enum Req {
     },
     ClickRef {
         r: String,
-        reply: Sender<Result<String, String>>,
+        allow_re_resolve: bool,
+        reply: Sender<Result<(String, Option<String>), String>>,
     },
     ReadWindow {
         hwnd: isize,
@@ -92,6 +104,10 @@ enum Req {
     },
     Ping {
         reply: Sender<Result<String, String>>,
+    },
+    FocusedPassword {
+        region: Option<[i32; 4]>,
+        reply: Sender<Result<bool, String>>,
     },
     EnumerateRect {
         rect: [i32; 4],
@@ -182,19 +198,137 @@ pub fn list_elements(hwnd: isize, max_depth: usize, max_items: usize, prune: boo
     )
 }
 
-pub fn get_element_text(r: &str) -> Result<String, String> {
+pub fn get_element_text(
+    r: &str,
+    allow_re_resolve: bool,
+) -> Result<(String, Option<String>), String> {
     let r = r.to_string();
-    roundtrip(|reply| Req::GetText { r, reply }, CALL_TIMEOUT)
+    roundtrip(
+        |reply| Req::GetText { r, allow_re_resolve, reply },
+        CALL_TIMEOUT,
+    )
 }
 
-pub fn invoke_element(r: &str, pattern: &str) -> Result<String, String> {
+pub fn invoke_element(
+    r: &str,
+    pattern: &str,
+    allow_re_resolve: bool,
+) -> Result<(String, Option<String>), String> {
     let (r, pattern) = (r.to_string(), pattern.to_string());
-    roundtrip(|reply| Req::Invoke { r, pattern, reply }, CALL_TIMEOUT)
+    roundtrip(
+        |reply| Req::Invoke { r, pattern, allow_re_resolve, reply },
+        CALL_TIMEOUT,
+    )
 }
 
-pub fn set_element_value(r: &str, value: &str) -> Result<String, String> {
+pub fn set_element_value(
+    r: &str,
+    value: &str,
+    allow_re_resolve: bool,
+) -> Result<(String, Option<String>), String> {
     let (r, value) = (r.to_string(), value.to_string());
-    roundtrip(|reply| Req::SetValue { r, value, reply }, CALL_TIMEOUT)
+    roundtrip(
+        |reply| Req::SetValue { r, value, allow_re_resolve, reply },
+        CALL_TIMEOUT,
+    )
+}
+
+/// Identity retained for an expired ref (Prompt 3), enough to
+/// re-resolve the same element in a fresh tree walk.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReIdentity {
+    pub hwnd: isize,
+    pub automation_id: String,
+    pub control_type: String,
+    pub control_type_id: i32,
+    pub name: String,
+    pub tree_path: Vec<(String, String)>,
+    pub rect: [i32; 4],
+    pub issued: Instant,
+}
+
+/// One candidate element's identity during re-resolution.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReCandidate {
+    pub automation_id: String,
+    pub control_type: String,
+    pub name: String,
+    pub tree_path: Vec<(String, String)>,
+    pub rect: [i32; 4],
+}
+
+/// Outcome of identity matching (Prompt 3): act only on Unique.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RePick {
+    Unique(usize),
+    None,
+    Ambiguous,
+}
+
+/// Rect tolerance (real pixels, per axis on centers) for the
+/// name+type+rect re-resolution stage.
+pub const RERESOLVE_RECT_TOLERANCE_PX: i32 = 32;
+
+/// Pick the re-resolution candidate by AutomationId, then tree
+/// path, then name+control type+approximate rect. A stage with
+/// exactly one match wins; zero or many falls through to the
+/// next stage, and ambiguity overall is never guessed between.
+/// Pure (unit-tested).
+pub fn pick_reresolution(id: &ReIdentity, cands: &[ReCandidate]) -> RePick {
+    let mut saw_ambiguous = false;
+    if !id.automation_id.is_empty() {
+        let hits: Vec<usize> = cands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.automation_id == id.automation_id)
+            .map(|(i, _)| i)
+            .collect();
+        if hits.len() == 1 {
+            return RePick::Unique(hits[0]);
+        }
+        if hits.len() > 1 {
+            saw_ambiguous = true;
+        }
+    }
+    if !id.tree_path.is_empty() {
+        let hits: Vec<usize> = cands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.tree_path == id.tree_path)
+            .map(|(i, _)| i)
+            .collect();
+        if hits.len() == 1 {
+            return RePick::Unique(hits[0]);
+        }
+        if hits.len() > 1 {
+            saw_ambiguous = true;
+        }
+    }
+    let hits: Vec<usize> = cands
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            if c.name != id.name || c.control_type != id.control_type {
+                return false;
+            }
+            let (cx1, cy1) = rect_center(c.rect);
+            let (cx2, cy2) = rect_center(id.rect);
+            (cx1 - cx2).abs() <= RERESOLVE_RECT_TOLERANCE_PX
+                && (cy1 - cy2).abs() <= RERESOLVE_RECT_TOLERANCE_PX
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if hits.len() == 1 {
+        return RePick::Unique(hits[0]);
+    }
+    if hits.len() > 1 {
+        saw_ambiguous = true;
+    }
+    if saw_ambiguous {
+        RePick::Ambiguous
+    } else {
+        RePick::None
+    }
 }
 
 /// A ref resolved against the live element at action time (B1):
@@ -206,6 +340,97 @@ pub struct ResolvedRef {
     pub rect: [i32; 4],
     pub moved: bool,
     pub name: String,
+    /// True when the ref had expired and was re-resolved by
+    /// identity (Prompt 3); `new_ref` is the fresh live ref.
+    pub re_resolved: bool,
+    pub new_ref: Option<String>,
+}
+
+/// Server-side element search criteria for `find_element`
+/// (Prompt 1). All present criteria combine with AND; at
+/// least one of name/control_type/automation_id/class_name
+/// must be set (enforced by the tool layer via
+/// `find_query_has_criteria`).
+#[derive(Clone, Debug, Default)]
+pub struct FindQuery {
+    pub name: Option<String>,
+    pub name_exact: bool,
+    pub control_type: Option<String>,
+    pub automation_id: Option<String>,
+    pub class_name: Option<String>,
+    pub enabled_only: bool,
+    pub visible_only: bool,
+    pub max_depth: usize,
+    pub limit: usize,
+}
+
+/// True when at least one real query criterion is present.
+pub fn find_query_has_criteria(q: &FindQuery) -> bool {
+    q.name.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+        || q.control_type.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+        || q.automation_id.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+        || q.class_name.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+}
+
+/// Pure query predicate for one visited element (unit-tested
+/// against fixture rows): substring name match is
+/// case-insensitive, `name_exact` switches it to a whole-name
+/// case-insensitive equality, control_type is a case-insensitive
+/// exact match on the UIA control-type name, automation_id is
+/// exact, class_name is a case-insensitive substring, and the
+/// boolean flags filter on enabled / not-offscreen.
+pub fn element_matches(
+    q: &FindQuery,
+    name: &str,
+    control_type: &str,
+    automation_id: &str,
+    class_name: &str,
+    enabled: bool,
+    offscreen: bool,
+) -> bool {
+    if let Some(want) = q.name.as_deref().filter(|s| !s.is_empty()) {
+        let hit = if q.name_exact {
+            name.eq_ignore_ascii_case(want)
+        } else {
+            name.to_lowercase().contains(&want.to_lowercase())
+        };
+        if !hit {
+            return false;
+        }
+    }
+    if let Some(want) = q.control_type.as_deref().filter(|s| !s.is_empty()) {
+        if !control_type.eq_ignore_ascii_case(want) {
+            return false;
+        }
+    }
+    if let Some(want) = q.automation_id.as_deref().filter(|s| !s.is_empty()) {
+        if automation_id != want {
+            return false;
+        }
+    }
+    if let Some(want) = q.class_name.as_deref().filter(|s| !s.is_empty()) {
+        if !class_name.to_lowercase().contains(&want.to_lowercase()) {
+            return false;
+        }
+    }
+    if q.enabled_only && !enabled {
+        return false;
+    }
+    if q.visible_only && offscreen {
+        return false;
+    }
+    true
+}
+
+/// Search one window's UIA tree server-side for elements
+/// matching `query` (Prompt 1): one walk caches a live ref
+/// for every visited element (same snapshot machinery as
+/// `list_elements`) and returns only the matches.
+pub fn find_element(hwnd: isize, query: FindQuery) -> Result<String, String> {
+    roundtrip(
+        |reply| Req::Find { hwnd, query, reply },
+        LIST_TIMEOUT,
+    )
 }
 
 /// One element found by a rect enumeration (C3 set-of-marks).
@@ -298,9 +523,12 @@ fn stale_gone(r: &str, why: &str) -> String {
 /// element still exists with the same identity, refreshes its
 /// rect, and returns its current center. A moved element resolves
 /// at its new position; a vanished or changed one is STALE_REF.
-pub fn resolve_ref_point(r: &str) -> Result<ResolvedRef, String> {
+pub fn resolve_ref_point(r: &str, allow_re_resolve: bool) -> Result<ResolvedRef, String> {
     let r = r.to_string();
-    roundtrip(|reply| Req::ResolveRef { r, reply }, CALL_TIMEOUT)
+    roundtrip(
+        |reply| Req::ResolveRef { r, allow_re_resolve, reply },
+        CALL_TIMEOUT,
+    )
 }
 
 /// Read a whole window through UIA (B5): tree plus aggregated
@@ -331,9 +559,12 @@ pub fn click_at_point(x: i32, y: i32) -> Result<String, String> {
 }
 
 /// Click by UIA default action on a cached ref element (B2).
-pub fn click_ref(r: &str) -> Result<String, String> {
+pub fn click_ref(r: &str, allow_re_resolve: bool) -> Result<(String, Option<String>), String> {
     let r = r.to_string();
-    roundtrip(|reply| Req::ClickRef { r, reply }, CALL_TIMEOUT)
+    roundtrip(
+        |reply| Req::ClickRef { r, allow_re_resolve, reply },
+        CALL_TIMEOUT,
+    )
 }
 
 /// Native window handle of the UIA focused element, 0 when it
@@ -346,6 +577,16 @@ pub fn focused_native_hwnd() -> Result<isize, String> {
 /// Liveness probe for the health report (B6): a real UIA round-trip.
 pub fn ping() -> Result<String, String> {
     roundtrip(|reply| Req::Ping { reply }, Duration::from_secs(3))
+}
+
+/// P11 privacy guard: is the focused element a password field
+/// (optionally restricted to a screen region)? Err means the
+/// answer is unknown and callers must fail closed.
+pub fn focused_password(region: Option<[i32; 4]>) -> Result<bool, String> {
+    roundtrip(
+        |reply| Req::FocusedPassword { region, reply },
+        Duration::from_secs(3),
+    )
 }
 
 /// Enumerate desktop elements intersecting a real-pixel rect
@@ -386,6 +627,25 @@ pub fn clear_cache() {
 #[cfg(not(windows))]
 fn run_worker(_rx: Receiver<Req>) {}
 
+/// Result of a cache lookup, possibly via re-resolution.
+#[cfg(windows)]
+struct LookupOut {
+    el: IUIAutomationElement,
+    rect: [i32; 4],
+    moved: bool,
+    re_resolved: bool,
+    new_ref: Option<String>,
+}
+
+/// One re-resolution walk candidate (worker-internal).
+#[cfg(windows)]
+struct Cand {
+    el: IUIAutomationElement,
+    ct_id: i32,
+    class_name: String,
+    info: ReCandidate,
+}
+
 #[cfg(windows)]
 struct CacheEntry {
     el: IUIAutomationElement,
@@ -393,13 +653,23 @@ struct CacheEntry {
     automation_id: String,
     control_type: i32,
     rect: [i32; 4],
+    /// Identity kept for re-resolution after expiry (Prompt 3).
+    name: String,
+    class_name: String,
+    tree_path: Vec<(String, String)>,
+    hwnd: isize,
 }
 
 #[cfg(windows)]
+/// Expired-ref identities retained for re-resolution.
+#[cfg(windows)]
+const MAX_IDENTITIES: usize = 1000;
+
 struct Worker {
     automation: IUIAutomation,
     walker: IUIAutomationTreeWalker,
     cache: HashMap<String, CacheEntry>,
+    identities: HashMap<String, ReIdentity>,
     seq: u64,
 }
 
@@ -414,7 +684,13 @@ fn run_worker(rx: Receiver<Req>) {
             })
     };
     let mut w = match init {
-        Ok((automation, walker)) => Worker { automation, walker, cache: HashMap::new(), seq: 0 },
+        Ok((automation, walker)) => Worker {
+            automation,
+            walker,
+            cache: HashMap::new(),
+            identities: HashMap::new(),
+            seq: 0,
+        },
         Err(e) => {
             // Answer every request with the init error, forever.
             let msg = format!("UI Automation is unavailable on this PC: {e}");
@@ -423,13 +699,16 @@ fn run_worker(rx: Receiver<Req>) {
                     Req::List { reply, .. } => {
                         let _ = reply.send(Err(msg.clone()));
                     }
+                    Req::Find { reply, .. }
+                    | Req::ClickPoint { reply, .. }
+                    | Req::ReadWindow { reply, .. }
+                    | Req::Ping { reply, .. } => {
+                        let _ = reply.send(Err(msg.clone()));
+                    }
                     Req::GetText { reply, .. }
                     | Req::Invoke { reply, .. }
                     | Req::SetValue { reply, .. }
-                    | Req::ClickPoint { reply, .. }
-                    | Req::ClickRef { reply, .. }
-                    | Req::ReadWindow { reply, .. }
-                    | Req::Ping { reply, .. } => {
+                    | Req::ClickRef { reply, .. } => {
                         let _ = reply.send(Err(msg.clone()));
                     }
                     Req::ResolveRef { reply, .. } => {
@@ -439,6 +718,9 @@ fn run_worker(rx: Receiver<Req>) {
                         let _ = reply.send(Err(msg.clone()));
                     }
                     Req::FocusedHwnd { reply } => {
+                        let _ = reply.send(Err(msg.clone()));
+                    }
+                    Req::FocusedPassword { reply, .. } => {
                         let _ = reply.send(Err(msg.clone()));
                     }
                     Req::ClearCache => {}
@@ -452,23 +734,26 @@ fn run_worker(rx: Receiver<Req>) {
             Req::List { hwnd, max_depth, max_items, prune, reply } => {
                 let _ = reply.send(w.list(hwnd, max_depth, max_items, prune));
             }
-            Req::GetText { r, reply } => {
-                let _ = reply.send(w.get_text(&r));
+            Req::Find { hwnd, query, reply } => {
+                let _ = reply.send(w.find(hwnd, &query));
             }
-            Req::Invoke { r, pattern, reply } => {
-                let _ = reply.send(w.invoke(&r, &pattern));
+            Req::GetText { r, allow_re_resolve, reply } => {
+                let _ = reply.send(w.get_text(&r, allow_re_resolve));
             }
-            Req::SetValue { r, value, reply } => {
-                let _ = reply.send(w.set_value(&r, &value));
+            Req::Invoke { r, pattern, allow_re_resolve, reply } => {
+                let _ = reply.send(w.invoke(&r, &pattern, allow_re_resolve));
             }
-            Req::ResolveRef { r, reply } => {
-                let _ = reply.send(w.resolve_ref(&r));
+            Req::SetValue { r, value, allow_re_resolve, reply } => {
+                let _ = reply.send(w.set_value(&r, &value, allow_re_resolve));
+            }
+            Req::ResolveRef { r, allow_re_resolve, reply } => {
+                let _ = reply.send(w.resolve_ref(&r, allow_re_resolve));
             }
             Req::ClickPoint { x, y, reply } => {
                 let _ = reply.send(w.click_point(x, y));
             }
-            Req::ClickRef { r, reply } => {
-                let _ = reply.send(w.click_ref(&r));
+            Req::ClickRef { r, allow_re_resolve, reply } => {
+                let _ = reply.send(w.click_ref(&r, allow_re_resolve));
             }
             Req::ReadWindow {
                 hwnd,
@@ -492,20 +777,218 @@ fn run_worker(rx: Receiver<Req>) {
             Req::FocusedHwnd { reply } => {
                 let _ = reply.send(w.focused_hwnd());
             }
-            Req::ClearCache => w.cache.clear(),
+            Req::FocusedPassword { region, reply } => {
+                let _ = reply.send(w.focused_password(&region));
+            }
+            Req::ClearCache => w.clear_cache(),
         }
     }
 }
 
 #[cfg(windows)]
 impl Worker {
-    fn prune_expired(&mut self) {
-        let now = Instant::now();
-        self.cache.retain(|_, e| now.duration_since(e.issued) < REF_TTL);
+    fn remember_identity(&mut self, ref_id: &str, e: &CacheEntry) {
+        self.identities.insert(
+            ref_id.to_string(),
+            ReIdentity {
+                hwnd: e.hwnd,
+                automation_id: e.automation_id.clone(),
+                control_type: control_type_name(UIA_CONTROLTYPE_ID(e.control_type)),
+                control_type_id: e.control_type,
+                name: e.name.clone(),
+                tree_path: e.tree_path.clone(),
+                rect: e.rect,
+                issued: e.issued,
+            },
+        );
+        while self.identities.len() > MAX_IDENTITIES {
+            let oldest = self
+                .identities
+                .iter()
+                .min_by_key(|(_, id)| id.issued)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => {
+                    self.identities.remove(&k);
+                }
+                None => break,
+            }
+        }
     }
 
-    fn lookup(&mut self, r: &str) -> Result<IUIAutomationElement, String> {
-        Ok(self.lookup_verified(r)?.0)
+    fn prune_expired(&mut self) {
+        let now = Instant::now();
+        let doomed: Vec<String> = self
+            .cache
+            .iter()
+            .filter(|(_, e)| now.duration_since(e.issued) >= REF_TTL)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in doomed {
+            if let Some(e) = self.cache.remove(&id) {
+                self.remember_identity(&id, &e);
+            }
+        }
+    }
+
+    fn clear_cache(&mut self) {
+        let ids: Vec<String> = self.cache.keys().cloned().collect();
+        for id in ids {
+            if let Some(e) = self.cache.remove(&id) {
+                self.remember_identity(&id, &e);
+            }
+        }
+    }
+
+    fn lookup(&mut self, r: &str, allow_re_resolve: bool) -> Result<LookupOut, String> {
+        self.lookup_verified_allow(r, allow_re_resolve)
+    }
+
+    fn lookup_verified_allow(
+        &mut self,
+        r: &str,
+        allow_re_resolve: bool,
+    ) -> Result<LookupOut, String> {
+        self.prune_expired();
+        if self.cache.contains_key(r) {
+            return self.lookup_verified(r).map(|(el, rect, moved)| LookupOut {
+                el,
+                rect,
+                moved,
+                re_resolved: false,
+                new_ref: None,
+            });
+        }
+        if allow_re_resolve {
+            if let Some(id) = self.identities.get(r).cloned() {
+                return self.reresolve(r, &id);
+            }
+        }
+        Err(stale_unknown(r))
+    }
+
+    /// Re-resolve one expired ref by identity in a fresh walk
+    /// of its window (Prompt 3): act only on a unique pick;
+    /// zero or ambiguous matches are STALE_REF, never a guess.
+    fn reresolve(&mut self, r: &str, id: &ReIdentity) -> Result<LookupOut, String> {
+        if id.hwnd == 0 {
+            return Err(stale_unknown(r));
+        }
+        let root = match unsafe {
+            self.automation
+                .ElementFromHandle(HWND(id.hwnd as *mut _))
+        } {
+            Ok(root) => root,
+            Err(_) => return Err(stale_unknown(r)),
+        };
+        let mut budget: usize = 100_000;
+        let mut cands: Vec<Cand> = Vec::new();
+        self.collect_candidates(&root, 0, 32, &[], &mut budget, &mut cands);
+        let infos: Vec<ReCandidate> = cands
+            .iter()
+            .map(|c| c.info.clone())
+            .collect();
+        match pick_reresolution(id, &infos) {
+            RePick::Unique(i) => {
+                let cand = &cands[i];
+                // Live identity verification of the pick.
+                let (cur_ct, cur_auto) = unsafe {
+                    let ct = cand
+                        .el
+                        .CurrentControlType()
+                        .map_err(|e| stale_gone(r, &format!("element is gone: {e}")))?;
+                    let auto = cand
+                        .el
+                        .CurrentAutomationId()
+                        .map_err(|e| stale_gone(r, &format!("element is gone: {e}")))?;
+                    (ct.0, auto.to_string())
+                };
+                if identity_changed(
+                    id.control_type_id,
+                    &id.automation_id,
+                    cur_ct,
+                    &cur_auto,
+                ) {
+                    return Err(stale_gone(r, "element identity changed"));
+                }
+                self.seq += 1;
+                let new_ref = format!("uia:{}:{}", id.hwnd, self.seq);
+                let rect = cand.info.rect;
+                self.cache.insert(
+                    new_ref.clone(),
+                    CacheEntry {
+                        el: cand.el.clone(),
+                        issued: Instant::now(),
+                        automation_id: cand.info.automation_id.clone(),
+                        control_type: cand.ct_id,
+                        rect,
+                        name: cand.info.name.clone(),
+                        class_name: cand.class_name.clone(),
+                        tree_path: cand.info.tree_path.clone(),
+                        hwnd: id.hwnd,
+                    },
+                );
+                Ok(LookupOut {
+                    el: cand.el.clone(),
+                    rect,
+                    moved: rect != id.rect,
+                    re_resolved: true,
+                    new_ref: Some(new_ref),
+                })
+            }
+            RePick::Ambiguous => Err(format!(
+                "STALE_REF: ref '{r}' is ambiguous after expiry (multiple elements match its identity); call list_elements again"
+            )),
+            RePick::None => Err(stale_unknown(r)),
+        }
+    }
+
+    fn collect_candidates(
+        &mut self,
+        el: &IUIAutomationElement,
+        depth: usize,
+        max_depth: usize,
+        path: &[(String, String)],
+        budget: &mut usize,
+        out: &mut Vec<Cand>,
+    ) {
+        if *budget == 0 {
+            return;
+        }
+        *budget = budget.saturating_sub(1);
+        let (name, automation_id, class_name, control_type, rect) = unsafe {
+            (
+                el.CurrentName().map(|b| b.to_string()).unwrap_or_default(),
+                el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default(),
+                el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default(),
+                el.CurrentControlType().unwrap_or(UIA_CONTROLTYPE_ID(0)),
+                el.CurrentBoundingRectangle().unwrap_or(RECT::default()),
+            )
+        };
+        let mut cur_path: Vec<(String, String)> = path.to_vec();
+        cur_path.push((control_type_name(control_type).to_string(), name.clone()));
+        out.push(Cand {
+            el: el.clone(),
+            ct_id: control_type.0,
+            class_name,
+            info: ReCandidate {
+                automation_id,
+                control_type: control_type_name(control_type),
+                name,
+                tree_path: cur_path.clone(),
+                rect: [rect.left, rect.top, rect.right, rect.bottom],
+            },
+        });
+        if depth < max_depth {
+            let mut child = unsafe { self.walker.GetFirstChildElement(el) };
+            while let Ok(c) = child {
+                if *budget == 0 {
+                    break;
+                }
+                self.collect_candidates(&c, depth + 1, max_depth, &cur_path, budget, out);
+                child = unsafe { self.walker.GetNextSiblingElement(&c) };
+            }
+        }
     }
 
     /// Cache lookup plus live identity verification (B1): the
@@ -552,8 +1035,9 @@ impl Worker {
         Ok((el, cur_rect, moved))
     }
 
-    fn resolve_ref(&mut self, r: &str) -> Result<ResolvedRef, String> {
-        let (el, rect, moved) = self.lookup_verified(r)?;
+    fn resolve_ref(&mut self, r: &str, allow_re_resolve: bool) -> Result<ResolvedRef, String> {
+        let out = self.lookup_verified_allow(r, allow_re_resolve)?;
+        let (el, rect, moved) = (out.el.clone(), out.rect, out.moved);
         if rect[2] <= rect[0] || rect[3] <= rect[1] {
             return Err(stale_gone(r, "element has a degenerate rect"));
         }
@@ -567,6 +1051,8 @@ impl Worker {
             rect,
             moved,
             name,
+            re_resolved: out.re_resolved,
+            new_ref: out.new_ref.clone(),
         })
     }
 
@@ -676,9 +1162,10 @@ impl Worker {
         }
         *budget = budget.saturating_sub(1);
         self.seq += 1;
-        let (name, control_type, rect, enabled, native) = unsafe {
+        let (name, class_name, control_type, rect, enabled, native) = unsafe {
             (
                 el.CurrentName().map(|b| b.to_string()).unwrap_or_default(),
+                el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default(),
                 el.CurrentControlType().unwrap_or(UIA_CONTROLTYPE_ID(0)),
                 el.CurrentBoundingRectangle().unwrap_or(RECT::default()),
                 el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
@@ -697,6 +1184,10 @@ impl Worker {
                 automation_id: String::new(),
                 control_type: control_type.0,
                 rect: crect,
+                name: name.clone(),
+                class_name,
+                tree_path: Vec::new(),
+                hwnd: native,
             },
         );
         let intersects = rect_intersects(crect, target);
@@ -741,6 +1232,7 @@ impl Worker {
             max_depth.max(1),
             &mut budget,
             prune,
+            &[],
             &mut text_out,
             &mut text_total,
         );
@@ -777,6 +1269,7 @@ impl Worker {
             max_depth.max(1),
             &mut budget,
             true,
+            &[],
             &mut text_out,
             &mut text_total,
         );
@@ -801,6 +1294,7 @@ impl Worker {
         max_depth: usize,
         budget: &mut usize,
         prune: bool,
+        path: &[(String, String)],
         text_out: &mut Vec<String>,
         text_total: &mut usize,
     ) -> Value {
@@ -808,16 +1302,19 @@ impl Worker {
         self.seq += 1;
         let r = format!("uia:{hwnd}:{}", self.seq);
 
-        let (name, automation_id, control_type, rect, enabled, offscreen) = unsafe {
+        let (name, automation_id, class_name, control_type, rect, enabled, offscreen) = unsafe {
             (
                 el.CurrentName().map(|b| b.to_string()).unwrap_or_default(),
                 el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default(),
+                el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default(),
                 el.CurrentControlType().unwrap_or(UIA_CONTROLTYPE_ID(0)),
                 el.CurrentBoundingRectangle().unwrap_or(RECT::default()),
                 el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
                 el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false),
             )
         };
+        let mut cur_path: Vec<(String, String)> = path.to_vec();
+        cur_path.push((control_type_name(control_type).to_string(), name.clone()));
         self.cache.insert(
             r.clone(),
             CacheEntry {
@@ -826,6 +1323,10 @@ impl Worker {
                 automation_id: automation_id.clone(),
                 control_type: control_type.0,
                 rect: [rect.left, rect.top, rect.right, rect.bottom],
+                name: name.clone(),
+                class_name: class_name.clone(),
+                tree_path: cur_path.clone(),
+                hwnd,
             },
         );
         let patterns = pattern_names(el);
@@ -873,6 +1374,7 @@ impl Worker {
                     max_depth,
                     budget,
                     prune,
+                    &cur_path,
                     text_out,
                     text_total,
                 );
@@ -893,7 +1395,12 @@ impl Worker {
             "ref": r,
             "name": name,
             "automation_id": automation_id,
+            "class_name": class_name,
             "control_type": control_type_name(control_type),
+            "tree_path": cur_path
+                .iter()
+                .map(|(ct, nm)| json!({"control_type": ct, "name": nm}))
+                .collect::<Vec<_>>(),
             "rect": [rect.left, rect.top, rect.right, rect.bottom],
             "enabled": enabled,
             "offscreen": offscreen,
@@ -903,28 +1410,174 @@ impl Worker {
         })
     }
 
-    fn get_text(&mut self, r: &str) -> Result<String, String> {
-        let el = self.lookup(r)?;
+    /// Server-side search (Prompt 1): one walk caches refs
+    /// for every visited element exactly like `list`, but
+    /// returns only query matches (flat, same entry shape).
+    fn find(&mut self, hwnd: isize, q: &FindQuery) -> Result<String, String> {
+        self.prune_expired();
+        let root = unsafe {
+            self.automation
+                .ElementFromHandle(HWND(hwnd as *mut _))
+                .map_err(|e| format!("UIA could not read window {hwnd}: {e}"))?
+        };
+        let mut budget: usize = 100_000;
+        let mut visited: usize = 0;
+        let mut total: usize = 0;
+        let mut out: Vec<Value> = Vec::new();
+        self.collect_find(
+            hwnd,
+            &root,
+            0,
+            q.max_depth.max(1),
+            &[],
+            q,
+            &mut budget,
+            &mut visited,
+            &mut total,
+            &mut out,
+        );
+        let out_json = json!({
+            "hwnd": hwnd,
+            "matches": out,
+            "match_count": total,
+            "searched_count": visited,
+            "truncated": total > q.limit || budget == 0,
+        });
+        Ok(serde_json::to_string_pretty(&out_json).unwrap_or_else(|_| out_json.to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_find(
+        &mut self,
+        hwnd: isize,
+        el: &IUIAutomationElement,
+        depth: usize,
+        max_depth: usize,
+        path: &[(String, String)],
+        q: &FindQuery,
+        budget: &mut usize,
+        visited: &mut usize,
+        total: &mut usize,
+        out: &mut Vec<Value>,
+    ) {
+        if *budget == 0 {
+            return;
+        }
+        *budget = budget.saturating_sub(1);
+        *visited += 1;
+        self.seq += 1;
+        let r = format!("uia:{hwnd}:{}", self.seq);
+        let (name, automation_id, class_name, control_type, rect, enabled, offscreen) = unsafe {
+            (
+                el.CurrentName().map(|b| b.to_string()).unwrap_or_default(),
+                el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default(),
+                el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default(),
+                el.CurrentControlType().unwrap_or(UIA_CONTROLTYPE_ID(0)),
+                el.CurrentBoundingRectangle().unwrap_or(RECT::default()),
+                el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
+                el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false),
+            )
+        };
+        let ct_name = control_type_name(control_type);
+        let mut cur_path: Vec<(String, String)> = path.to_vec();
+        cur_path.push((ct_name.to_string(), name.clone()));
+        self.cache.insert(
+            r.clone(),
+            CacheEntry {
+                el: el.clone(),
+                issued: Instant::now(),
+                automation_id: automation_id.clone(),
+                control_type: control_type.0,
+                rect: [rect.left, rect.top, rect.right, rect.bottom],
+                name: name.clone(),
+                class_name: class_name.clone(),
+                tree_path: cur_path.clone(),
+                hwnd,
+            },
+        );
+        if element_matches(q, &name, &ct_name, &automation_id, &class_name, enabled, offscreen) {
+            *total += 1;
+            if out.len() < q.limit {
+                let patterns = pattern_names(el);
+                out.push(json!({
+                    "ref": r,
+                    "name": name,
+                    "automation_id": automation_id,
+                    "class_name": class_name,
+                    "control_type": ct_name,
+                    "tree_path": cur_path
+                        .iter()
+                        .map(|(ct, nm)| json!({"control_type": ct, "name": nm}))
+                        .collect::<Vec<_>>(),
+                    "rect": [rect.left, rect.top, rect.right, rect.bottom],
+                    "enabled": enabled,
+                    "offscreen": offscreen,
+                    "patterns": patterns,
+                    "children": [],
+                }));
+            }
+        }
+        if depth < max_depth {
+            let mut child = unsafe { self.walker.GetFirstChildElement(el) };
+            while let Ok(c) = child {
+                if *budget == 0 {
+                    break;
+                }
+                self.collect_find(
+                    hwnd,
+                    &c,
+                    depth + 1,
+                    max_depth,
+                    &cur_path,
+                    q,
+                    budget,
+                    visited,
+                    total,
+                    out,
+                );
+                child = unsafe { self.walker.GetNextSiblingElement(&c) };
+            }
+        }
+    }
+
+    fn get_text(
+        &mut self,
+        r: &str,
+        allow_re_resolve: bool,
+    ) -> Result<(String, Option<String>), String> {
+        let out = self.lookup(r, allow_re_resolve)?;
+        let new_ref = out.new_ref.clone();
+        let el = out.el;
         unsafe {
             if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
-                return Ok("This element is a password field; its value is never returned.".to_string());
+                return Ok((
+                    "This element is a password field; its value is never returned.".to_string(),
+                    new_ref,
+                ));
             }
             if let Some(vp) = pattern::<IUIAutomationValuePattern>(&el, UIA_ValuePatternId) {
                 let v = vp.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
-                return Ok(truncate_text(&v));
+                return Ok((truncate_text(&v), new_ref));
             }
             if let Some(tp) = pattern::<IUIAutomationTextPattern>(&el, UIA_TextPatternId) {
                 if let Ok(range) = tp.DocumentRange() {
                     let v = range.GetText(8192).map(|b| b.to_string()).unwrap_or_default();
-                    return Ok(truncate_text(&v));
+                    return Ok((truncate_text(&v), new_ref));
                 }
             }
         }
         Err("element exposes neither a Value nor a Text pattern; read its Name via list_elements instead".to_string())
     }
 
-    fn invoke(&mut self, r: &str, pattern: &str) -> Result<String, String> {
-        let el = self.lookup(r)?;
+    fn invoke(
+        &mut self,
+        r: &str,
+        pattern: &str,
+        allow_re_resolve: bool,
+    ) -> Result<(String, Option<String>), String> {
+        let out = self.lookup(r, allow_re_resolve)?;
+        let new_ref = out.new_ref.clone();
+        let el = out.el;
         let (name, ct) = unsafe {
             (
                 el.CurrentName().map(|b| b.to_string()).unwrap_or_default(),
@@ -957,7 +1610,7 @@ impl Worker {
                 other => return Err(format!("unknown pattern '{other}' (use invoke, toggle, select, expand or collapse)")),
             }
         }
-        Ok(format!("{pattern} applied to {desc}"))
+        Ok((format!("{pattern} applied to {desc}"), new_ref))
     }
 
     /// Run the element default action (B2): first available of
@@ -1056,13 +1709,53 @@ impl Worker {
         Ok(h.0 as isize)
     }
 
-    fn click_ref(&mut self, r: &str) -> Result<String, String> {
-        let (el, _, _) = self.lookup_verified(r)?;
-        self.click_at(&el)
+    fn focused_password(&self, region: &Option<[i32; 4]>) -> Result<bool, String> {
+        let el = unsafe {
+            self.automation
+                .GetFocusedElement()
+                .map_err(|e| format!("GetFocusedElement failed: {e}"))?
+        };
+        let is_pw = unsafe {
+            el.CurrentIsPassword()
+                .map_err(|e| format!("IsPassword failed: {e}"))?
+        };
+        if !is_pw.as_bool() {
+            return Ok(false);
+        }
+        match region {
+            None => Ok(true),
+            Some(r) => {
+                let rect = unsafe {
+                    el.CurrentBoundingRectangle()
+                        .map_err(|e| format!("focused rect failed: {e}"))?
+                };
+                Ok(rect.left < r[2]
+                    && rect.right > r[0]
+                    && rect.top < r[3]
+                    && rect.bottom > r[1])
+            }
+        }
     }
 
-    fn set_value(&mut self, r: &str, value: &str) -> Result<String, String> {
-        let el = self.lookup(r)?;
+    fn click_ref(
+        &mut self,
+        r: &str,
+        allow_re_resolve: bool,
+    ) -> Result<(String, Option<String>), String> {
+        let out = self.lookup_verified_allow(r, allow_re_resolve)?;
+        let desc = self.click_at(&out.el)?;
+        Ok((desc, out.new_ref.clone()))
+    }
+
+    fn set_value(
+        &mut self,
+        r: &str,
+        value: &str,
+        allow_re_resolve: bool,
+    ) -> Result<(String, Option<String>), String> {
+        let out = self.lookup(r, allow_re_resolve)?;
+        let new_ref = out.new_ref.clone();
+        let el = out.el;
         unsafe {
             if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
                 return Err("refusing to set a value on a password field via UIA".to_string());
@@ -1074,7 +1767,7 @@ impl Worker {
             p.SetValue(&windows::core::BSTR::from(value))
                 .map_err(|e| format!("SetValue failed: {e}"))?;
         }
-        Ok(format!("value set ({} chars)", value.chars().count()))
+        Ok((format!("value set ({} chars)", value.chars().count()), new_ref))
     }
 }
 
@@ -1246,5 +1939,166 @@ mod tests {
         // Degenerate rects never intersect.
         assert!(!rect_intersects([0, 0, 0, 100], [0, 0, 100, 100]));
         assert!(!rect_intersects([10, 10, 10, 10], [0, 0, 100, 100]));
+    }
+}
+
+#[cfg(test)]
+mod find_query_tests {
+    use super::*;
+
+    // (name, control_type, automation_id, class_name, enabled, offscreen)
+    const ROWS: [(&str, &str, &str, &str, bool, bool); 5] = [
+        ("Save File", "Button", "btnSave", "Button", true, false),
+        ("Save As...", "MenuItem", "", "MenuItem", true, false),
+        ("Name", "Edit", "txtName", "Edit", true, false),
+        ("Hidden Button", "Button", "btnHidden", "Button", false, true),
+        ("Other", "Text", "", "Static", true, true),
+    ];
+
+    fn hits(q: &FindQuery) -> Vec<usize> {
+        ROWS.iter()
+            .enumerate()
+            .filter(|(_, r)| element_matches(q, r.0, r.1, r.2, r.3, r.4, r.5))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn q() -> FindQuery {
+        FindQuery { max_depth: 16, limit: 25, ..Default::default() }
+    }
+
+    #[test]
+    fn name_substring_and_exact() {
+        let mut query = q();
+        query.name = Some("save".into());
+        assert_eq!(hits(&query), vec![0, 1]);
+        query.name_exact = true;
+        assert!(hits(&query).is_empty());
+        query.name = Some("save file".into());
+        assert_eq!(hits(&query), vec![0]);
+    }
+
+    #[test]
+    fn control_type_automation_class_and_flags() {
+        let mut query = q();
+        query.control_type = Some("button".into());
+        assert_eq!(hits(&query), vec![0, 3]);
+        let mut query = q();
+        query.automation_id = Some("btnSave".into());
+        assert_eq!(hits(&query), vec![0]);
+        let mut query = q();
+        query.class_name = Some("sta".into());
+        assert_eq!(hits(&query), vec![4]);
+        let mut query = q();
+        query.enabled_only = true;
+        assert_eq!(hits(&query), vec![0, 1, 2, 4]);
+        let mut query = q();
+        query.visible_only = true;
+        assert_eq!(hits(&query), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn combined_criteria_and_has_criteria() {
+        assert!(!find_query_has_criteria(&q()));
+        let mut query = q();
+        query.name = Some("save".into());
+        query.control_type = Some("MenuItem".into());
+        assert!(find_query_has_criteria(&query));
+        assert_eq!(hits(&query), vec![1]);
+        let mut only_flags = q();
+        only_flags.enabled_only = true;
+        assert!(!find_query_has_criteria(&only_flags));
+    }
+}
+
+#[cfg(test)]
+mod reresolve_tests {
+    use super::*;
+
+    fn ident(auto: &str, ct: &str, name: &str, rect: [i32; 4]) -> ReIdentity {
+        ReIdentity {
+            hwnd: 1,
+            automation_id: auto.into(),
+            control_type: ct.into(),
+            control_type_id: 50000,
+            name: name.into(),
+            tree_path: vec![
+                ("Window".into(), "W".into()),
+                (ct.into(), name.into()),
+            ],
+            rect,
+            issued: Instant::now(),
+        }
+    }
+
+    fn cand(id: &ReIdentity) -> ReCandidate {
+        ReCandidate {
+            automation_id: id.automation_id.clone(),
+            control_type: id.control_type.clone(),
+            name: id.name.clone(),
+            tree_path: id.tree_path.clone(),
+            rect: id.rect,
+        }
+    }
+
+    #[test]
+    fn by_automation_id() {
+        let id = ident("btn1", "Button", "Save", [0, 0, 10, 10]);
+        let mut other = cand(&id);
+        other.automation_id = "btn2".into();
+        other.name = "Other".into();
+        other.tree_path = vec![("Window".into(), "W".into())];
+        assert_eq!(
+            pick_reresolution(&id, &[other.clone(), cand(&id)]),
+            RePick::Unique(1)
+        );
+        let _ = other;
+    }
+
+    #[test]
+    fn by_tree_path_when_no_automation_id() {
+        let id = ident("", "Button", "Save", [0, 0, 10, 10]);
+        let mut twin = cand(&id);
+        twin.tree_path = vec![("Window".into(), "W".into()), ("Button".into(), "Cancel".into())];
+        assert_eq!(pick_reresolution(&id, &[twin, cand(&id)]), RePick::Unique(1));
+    }
+
+    #[test]
+    fn by_name_type_rect_within_tolerance() {
+        let mut id = ident("", "Button", "Save", [100, 100, 120, 120]);
+        id.tree_path = vec![("Window".into(), "W".into())];
+        let mut moved = cand(&id);
+        moved.tree_path = vec![("Window".into(), "Different".into())];
+        moved.rect = [115, 140, 135, 160];
+        // Center moved (15, 40): y exceeds tolerance -> no match
+        // by rect, and tree_path differs, so None overall.
+        assert_eq!(pick_reresolution(&id, &[moved.clone()]), RePick::None);
+        moved.rect = [112, 118, 132, 138];
+        assert_eq!(pick_reresolution(&id, &[moved]), RePick::Unique(0));
+    }
+
+    #[test]
+    fn ambiguous_and_gone() {
+        let id = ident("btn1", "Button", "Save", [0, 0, 10, 10]);
+        let a = cand(&id);
+        let b = cand(&id);
+        assert_eq!(pick_reresolution(&id, &[a, b]), RePick::Ambiguous);
+        let mut gone = cand(&id);
+        gone.automation_id = "nope".into();
+        gone.name = "Nope".into();
+        gone.tree_path = vec![("Window".into(), "W".into())];
+        gone.rect = [500, 500, 510, 510];
+        assert_eq!(pick_reresolution(&id, &[gone]), RePick::None);
+    }
+
+    #[test]
+    fn automation_ambiguous_falls_through_to_path() {
+        let id = ident("dup", "Button", "Save", [0, 0, 10, 10]);
+        let a = cand(&id);
+        let mut b = cand(&id);
+        b.tree_path = vec![("Window".into(), "Other".into()), ("Button".into(), "Save".into())];
+        b.rect = [500, 500, 510, 510];
+        b.name = "Save".into();
+        assert_eq!(pick_reresolution(&id, &[a, b]), RePick::Unique(0));
     }
 }

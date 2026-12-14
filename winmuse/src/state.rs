@@ -15,6 +15,43 @@ use rmcp::RoleServer;
 /// `real = origin + coord / scale`. The target description is kept
 /// so `screen_info` can report exactly which capture coordinates
 /// currently refer to.
+/// ISO-8601 UTC timestamp for a SystemTime (no chrono in this
+/// crate): `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn iso8601_time(t: std::time::SystemTime) -> String {
+    let secs = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+pub fn iso8601_now() -> String {
+    iso8601_time(std::time::SystemTime::now())
+}
+
+/// Days since 1970-01-01 -> (year, month, day), Howard
+/// Hinnant's civil-from-days algorithm.
+fn civil_from_days(z_in: i64) -> (i64, u32, u32) {
+    let z = z_in + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 #[derive(Default)]
 pub struct ScaleState {
     pub scale: f64, // 0.0 = no screenshot taken yet
@@ -28,6 +65,8 @@ pub struct ScaleState {
     pub origin_y: i32,
     /// e.g. "primary", "monitor:2", "window:1234", "virtual_desktop".
     pub target: String,
+    /// Prompt 2: the pinnable capture_id of that capture.
+    pub capture_id: String,
 }
 
 /// What the operation overlay is currently showing.
@@ -106,6 +145,10 @@ pub struct OpState {
     pub ended: bool, // operation_end latched off until next operation_begin
     pub owner: Option<String>, // session key that owns this operation
     pub end_reason: Option<OpEndReason>,
+    pub esc_calls: u32, // model-backed escalation calls this operation (P11)
+    pub input_active: bool, // physical input is being delivered now (P12 glow)
+    pub hint_banner_visible: bool, // hint banner window is up (P12, overlay thread)
+
 }
 
 impl Default for OpState {
@@ -125,6 +168,9 @@ impl Default for OpState {
             ended: false,
             owner: None,
             end_reason: None,
+            esc_calls: 0,
+            input_active: false,
+            hint_banner_visible: false,
         }
     }
 }
@@ -385,6 +431,8 @@ pub struct Shared {
     pub control_lock: Mutex<Option<ControlHolder>>,
     /// File-backed capture cache (C10).
     pub captures: crate::captures::CaptureCache,
+    pub jobs: Arc<crate::jobs::Jobs>,
+    pub event_log: Arc<crate::events::EventLog>,
     /// Most recent marked capture per session (C3).
     pub last_marks: Mutex<std::collections::HashMap<String, MarksState>>,
     /// Event subscriptions by session (C4).
@@ -477,6 +525,24 @@ impl Drop for OpGuard<'_> {
     }
 }
 
+
+/// RAII marker for physical-input delivery (Prompt 12): sets
+/// OpState.input_active for the guard's lifetime so the overlay
+/// thread shows the glow (input_only mode) exactly while a
+/// mouse/keyboard tool is delivering. Drop clears it on every
+/// return path, so the glow can never leak.
+pub struct InputActiveGuard<'a> {
+    shared: &'a Shared,
+}
+
+impl Drop for InputActiveGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut op) = self.shared.op.lock() {
+            op.input_active = false;
+        }
+    }
+}
+
 /// The session currently holding the input lock (C2).
 #[derive(Clone, Debug)]
 pub struct ControlHolder {
@@ -512,6 +578,8 @@ impl Shared {
             active_ops: Mutex::new(Default::default()),
             control_lock: Mutex::new(None),
             captures: crate::captures::CaptureCache::new(crate::captures::cache_dir()),
+            jobs: Arc::new(crate::jobs::Jobs::new()),
+            event_log: Arc::new(crate::events::EventLog::new()),
             last_marks: Mutex::new(Default::default()),
             subscriptions: Mutex::new(Default::default()),
             event_queues: Mutex::new(Default::default()),
@@ -962,6 +1030,13 @@ impl Shared {
 
     /// Mark an input operation in flight for a session (C1);
     /// the returned guard untracks it on drop.
+    pub fn guard_input_active(&self) -> InputActiveGuard<'_> {
+        if let Ok(mut op) = self.op.lock() {
+            op.input_active = true;
+        }
+        InputActiveGuard { shared: self }
+    }
+
     pub fn guard_op<'a>(&'a self, session: &str, tool: &str) -> OpGuard<'a> {
         self.track_op(session, tool);
         OpGuard {
@@ -1106,6 +1181,8 @@ impl Shared {
             return;
         }
         op.active = true;
+        op.esc_calls = 0;
+        op.input_active = false;
         op.owner = Some(session.to_string());
     }
 
@@ -1147,6 +1224,8 @@ impl Shared {
             let owner = op.owner.take();
             let label = std::mem::take(&mut op.label);
             op.active = false;
+            op.esc_calls = 0;
+            op.input_active = false;
             op.awaiting_arm = false;
             op.armed = false;
             op.ended = true;
@@ -1494,5 +1573,27 @@ mod op_tests {
         let op = s.op.lock().unwrap();
         assert!(!op.active && op.ended && op.cancelled);
         assert_eq!(op.end_reason, Some(OpEndReason::EscCancelled));
+    }
+}
+
+#[cfg(test)]
+mod iso_tests {
+    use super::*;
+
+    #[test]
+    fn iso8601_known_instants() {
+        assert_eq!(
+            iso8601_time(std::time::UNIX_EPOCH),
+            "1970-01-01T00:00:00Z"
+        );
+        // 2025-01-01T00:00:00Z and a leap-day instant.
+        assert_eq!(
+            iso8601_time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_735_689_600)),
+            "2025-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            iso8601_time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_709_164_800)),
+            "2024-02-29T00:00:00Z"
+        );
     }
 }

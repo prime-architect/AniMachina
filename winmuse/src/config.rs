@@ -171,6 +171,12 @@ pub struct Config {
     /// the tailnet address keeps working. Default true. Ignored when
     /// loopback_only is set or the primary is already loopback/any.
     pub serve_loopback: bool,
+    /// [server] refs_allow_re_resolve: server-wide default for
+    /// ref-consuming tools' `allow_re_resolve` argument
+    /// (Prompt 3). True (default) re-resolves an expired ref by
+    /// identity on use; false keeps the strict legacy contract
+    /// (expired ref = STALE_REF, no attempt).
+    pub refs_allow_re_resolve: bool,
     /// [server] public_url: canonical public base URL used for MCP
     /// OAuth discovery (issuer and protected-resource metadata),
     /// e.g. https://home.tail0.ts.net. None = derive it: the
@@ -180,6 +186,17 @@ pub struct Config {
     /// [overlay] presentation settings.
     pub overlay_enabled: bool,
     pub operating_popup_enabled: bool,
+    /// [overlay] when the glow may show (Prompt 12):
+    /// "input_only" (default: only while physical input is
+    /// delivered), "always" (legacy: any operation), or "off"
+    /// (never). Precedence: overlay_enabled = false wins over
+    /// every mode (no glow, no banner); overlay_mode then
+    /// gates the glow; input_hint_banner only toggles the
+    /// cancel/pause hint banner that accompanies the glow.
+    pub overlay_mode: String,
+    /// [overlay] show the top-centre hint banner while the
+    /// glow is on (Prompt 12); default true.
+    pub input_hint_banner: bool,
     /// [preview] action preview window (top-right, no focus steal).
     pub preview_enabled: bool,
     /// [files] jail roots for read_file/write_file/list_dir, in
@@ -268,6 +285,10 @@ pub struct Config {
     pub escalation_decision_fallbacks: Vec<EscalationFallback>,
     pub escalation_image_decision_fallbacks: Vec<EscalationFallback>,
     pub escalation_embedding_fallbacks: Vec<EscalationFallback>,
+    pub escalation_cache_ttl_s: u64,
+    pub escalation_cache_max_entries: usize,
+    pub escalation_max_calls_per_minute: u64,
+    pub escalation_max_calls_per_operation: u64,
     /// [browser] D1 browser module (CDP, attach-only): a settings
     /// opt-in to attach to an operator-launched Chromium debug
     /// endpoint. The server never launches a browser with
@@ -300,12 +321,15 @@ impl Default for Config {
             server_port: None,
             loopback_only: false,
             serve_loopback: true,
+            refs_allow_re_resolve: true,
             server_public_url: None,
             // Fork change (spec section 2): overlay and preview are
             // retained but default OFF; the app lives in the tray
             // unless the user opens it.
             overlay_enabled: false,
             operating_popup_enabled: true,
+            overlay_mode: "input_only".to_string(),
+            input_hint_banner: true,
             preview_enabled: false,
             file_roots: Vec::new(),
             gui_gate: GuiGate::Auto,
@@ -349,6 +373,10 @@ impl Default for Config {
             escalation_decision_fallbacks: Vec::new(),
             escalation_image_decision_fallbacks: Vec::new(),
             escalation_embedding_fallbacks: Vec::new(),
+            escalation_cache_ttl_s: 300,
+            escalation_cache_max_entries: 128,
+            escalation_max_calls_per_minute: 60,
+            escalation_max_calls_per_operation: 50,
             browser_cdp_enabled: false,
             browser_cdp_port: 9222,
             browser_policies: Vec::new(),
@@ -433,6 +461,7 @@ struct RawServer {
     port: Option<u16>,
     loopback_only: Option<bool>,
     serve_loopback: Option<bool>,
+    refs_allow_re_resolve: Option<bool>,
     public_url: Option<String>,
 }
 
@@ -440,6 +469,8 @@ struct RawServer {
 struct RawOverlay {
     enabled: Option<bool>,
     operating_popup: Option<bool>,
+    mode: Option<String>,
+    input_hint_banner: Option<bool>,
     // Legacy toast keys (lang/title/sub) have no fields here and
     // are ignored on load: the A6 amendment removed the toast
     // and every toast text setting.
@@ -536,6 +567,10 @@ struct RawEscalation {
     image_decision_fallbacks: Option<Vec<RawEscalationFallback>>,
     decision_image_fallbacks: Option<Vec<RawEscalationFallback>>,
     embedding_fallbacks: Option<Vec<RawEscalationFallback>>,
+    cache_ttl_seconds: Option<u64>,
+    cache_max_entries: Option<u64>,
+    max_calls_per_minute: Option<u64>,
+    max_calls_per_operation: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -668,6 +703,9 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
         if let Some(b) = sv.serve_loopback {
             cfg.serve_loopback = b;
         }
+        if let Some(b) = sv.refs_allow_re_resolve {
+            cfg.refs_allow_re_resolve = b;
+        }
         cfg.server_public_url = sv
             .public_url
             .map(|u| u.trim().trim_end_matches('/').to_string())
@@ -679,6 +717,22 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
         }
         if let Some(b) = ov.operating_popup {
             cfg.operating_popup_enabled = b;
+        }
+        if let Some(m) = ov.mode {
+            match m.trim().to_lowercase().as_str() {
+                "input_only" | "always" | "off" => {
+                    cfg.overlay_mode = m.trim().to_lowercase();
+                }
+                other => {
+                    return Err(format!(
+                        "unknown overlay mode '{other}' in {} (expected input_only|always|off)",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        if let Some(b) = ov.input_hint_banner {
+            cfg.input_hint_banner = b;
         }
     }
     if let Some(pv) = raw.preview {
@@ -911,6 +965,18 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
         if let Some(l) = v.decision_image_fallbacks.or(v.image_decision_fallbacks) {
             cfg.escalation_image_decision_fallbacks = fb(l);
         }
+        if let Some(x) = v.cache_ttl_seconds {
+            cfg.escalation_cache_ttl_s = x;
+        }
+        if let Some(x) = v.cache_max_entries {
+            cfg.escalation_cache_max_entries = x as usize;
+        }
+        if let Some(x) = v.max_calls_per_minute {
+            cfg.escalation_max_calls_per_minute = x;
+        }
+        if let Some(x) = v.max_calls_per_operation {
+            cfg.escalation_max_calls_per_operation = x;
+        }
         if let Some(l) = v.embedding_fallbacks {
             cfg.escalation_embedding_fallbacks = fb(l);
         }
@@ -988,7 +1054,7 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     out.push_str(&format!("frames_enabled = {}\n", cfg.audit_frames));
     out.push_str(&format!("frame_max_count = {}\n", cfg.audit_frame_max));
     out.push_str(&format!("max_bytes = {}\n", cfg.audit_max_bytes));
-    if cfg.server_host.is_some() || cfg.server_port.is_some() || cfg.loopback_only || !cfg.serve_loopback || cfg.server_public_url.is_some() {
+    if cfg.server_host.is_some() || cfg.server_port.is_some() || cfg.loopback_only || !cfg.serve_loopback || !cfg.refs_allow_re_resolve || cfg.server_public_url.is_some() {
         out.push_str("\n[server]\n");
         if let Some(h) = &cfg.server_host {
             out.push_str(&format!("host = \"{}\"\n", esc(h)));
@@ -1002,6 +1068,9 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
         if !cfg.serve_loopback {
             out.push_str("serve_loopback = false\n");
         }
+        if !cfg.refs_allow_re_resolve {
+            out.push_str("refs_allow_re_resolve = false\n");
+        }
         if let Some(u) = &cfg.server_public_url {
             out.push_str(&format!("public_url = \"{}\"\n", esc(u)));
         }
@@ -1009,6 +1078,8 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     out.push_str("\n[overlay]\n");
     out.push_str(&format!("enabled = {}\n", cfg.overlay_enabled));
     out.push_str(&format!("operating_popup = {}\n", cfg.operating_popup_enabled));
+    out.push_str(&format!("mode = \"{}\"\n", esc(&cfg.overlay_mode)));
+    out.push_str(&format!("input_hint_banner = {}\n", cfg.input_hint_banner));
     out.push_str("\n[preview]\n");
     out.push_str(&format!("enabled = {}\n", cfg.preview_enabled));
     out.push_str("\n[operator]\n");
@@ -1080,6 +1151,10 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     out.push_str(&format!("decision_text_fallbacks = [{}]\n", fb_toml(&cfg.escalation_decision_fallbacks)));
     out.push_str(&format!("decision_image_fallbacks = [{}]\n", fb_toml(&cfg.escalation_image_decision_fallbacks)));
     out.push_str(&format!("embedding_fallbacks = [{}]\n", fb_toml(&cfg.escalation_embedding_fallbacks)));
+    out.push_str(&format!("cache_ttl_seconds = {}\n", cfg.escalation_cache_ttl_s));
+    out.push_str(&format!("cache_max_entries = {}\n", cfg.escalation_cache_max_entries));
+    out.push_str(&format!("max_calls_per_minute = {}\n", cfg.escalation_max_calls_per_minute));
+    out.push_str(&format!("max_calls_per_operation = {}\n", cfg.escalation_max_calls_per_operation));
     out.push_str(&format!(
         "triggers = [{}]\n",
         cfg.escalation_triggers

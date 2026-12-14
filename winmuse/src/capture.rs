@@ -128,6 +128,33 @@ pub enum CaptureTarget {
     Monitor(usize),
     Window(isize),
     VirtualDesktop,
+    /// Real virtual-desktop pixel rect (Prompt 4); clipped to
+    /// the virtual desktop at grab time.
+    Region { x: i32, y: i32, width: i32, height: i32 },
+}
+
+/// Clip a requested region to the virtual desktop, returning
+/// the actual `(x, y, width, height)` or None when fully
+/// outside. Pure (unit-tested).
+pub fn clip_region(
+    vl: i32,
+    vt: i32,
+    vw: i32,
+    vh: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let cx = x.max(vl);
+    let cy = y.max(vt);
+    let cx2 = x.saturating_add(width).min(vl.saturating_add(vw));
+    let cy2 = y.saturating_add(height).min(vt.saturating_add(vh));
+    if cx2 <= cx || cy2 <= cy {
+        None
+    } else {
+        Some((cx, cy, cx2 - cx, cy2 - cy))
+    }
 }
 
 impl CaptureTarget {
@@ -137,6 +164,9 @@ impl CaptureTarget {
             CaptureTarget::Monitor(i) => format!("monitor:{i}"),
             CaptureTarget::Window(h) => format!("window:{h}"),
             CaptureTarget::VirtualDesktop => "virtual_desktop".to_string(),
+            CaptureTarget::Region { x, y, width, height } => {
+                format!("region:{x},{y},{width}x{height}")
+            }
         }
     }
 }
@@ -238,6 +268,23 @@ pub fn grab_fullres(
                 None
             };
             Ok((canvas, vl, vt, degraded))
+        }
+        CaptureTarget::Region { x, y, width, height } => {
+            let monitors = list_monitors();
+            let (vl, vt, vw, vh) = crate::monitors::virtual_desktop_rect(&monitors);
+            let (cx, cy, cw, ch) = clip_region(vl, vt, vw, vh, *x, *y, *width, *height)
+                .ok_or_else(|| {
+                    format!(
+                        "region {x},{y} {width}x{height} is entirely outside the virtual desktop ({vl},{vt} {vw}x{vh})"
+                    )
+                })?;
+            let img = capture_region_rgba(cx, cy, cw, ch)?;
+            let degraded = if image_is_black(&img) {
+                Some("all-black: protected content".to_string())
+            } else {
+                None
+            };
+            Ok((img, cx, cy, degraded))
         }
         _ => {
             let m = resolve_monitor(target)?;
@@ -985,5 +1032,28 @@ mod tests {
         let mut lit = image::RgbaImage::from_pixel(40, 40, image::Rgba([0, 0, 0, 255]));
         lit.put_pixel(0, 0, image::Rgba([9, 0, 0, 255]));
         assert!(!image_is_black(&lit));
+    }
+}
+
+#[cfg(test)]
+mod region_clip_tests {
+    use super::*;
+
+    #[test]
+    fn clip_cases() {
+        // Fully inside.
+        assert_eq!(clip_region(0, 0, 100, 100, 20, 30, 10, 10), Some((20, 30, 10, 10)));
+        // Partially outside top-left: clipped to the corner.
+        assert_eq!(clip_region(0, 0, 100, 100, -10, -5, 30, 20), Some((0, 0, 20, 15)));
+        // Partially outside bottom-right.
+        assert_eq!(clip_region(0, 0, 100, 100, 90, 90, 30, 30), Some((90, 90, 10, 10)));
+        // Non-zero virtual-desktop origin.
+        assert_eq!(
+            clip_region(-1920, 10, 3840, 1080, -2000, 0, 200, 50),
+            Some((-1920, 10, 120, 40))
+        );
+        // Fully outside and degenerate requests.
+        assert_eq!(clip_region(0, 0, 100, 100, 200, 0, 10, 10), None);
+        assert_eq!(clip_region(0, 0, 100, 100, 10, 10, 0, 10), None);
     }
 }
