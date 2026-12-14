@@ -10,6 +10,7 @@ Run these and fix what is missing before continuing:
 
 ```powershell
 cargo --version          # Rust present? If not, install via https://rustup.rs/
+gcc --version            # GNU linker for the Rust build; must be on PATH
 tailscale status         # Tailscale running and signed in?
 tailscale ip -4          # note the PC's tailnet address
 ```
@@ -131,11 +132,12 @@ just launch `winmuse\target\release\winmuse.exe`.
 ## 5. Verify, then report
 
 1. On the PC, read `%LOCALAPPDATA%\winmuse\status.json`: `serving`
-   is true and `addr` is the tailnet address (not `127.0.0.1` —
-   if it is, Tailscale was down at start; restart winmuse).
+   is true and `addr` is the tailnet address. Loopback-only
+   at first is normal before Tailscale is ready; the server
+   rebinds dual automatically when the tailnet address appears.
 2. From the agent machine:
    `python client/client.py --host <addr> list-tools` (add
-   `--token <token>` if one was set) — the full tool list should answer (70 tools currently).
+   `--token <token>` if one was set) — the full tool list should answer (89 tools currently).
 3. Take a screenshot through the client and **show it to the
    user** as proof, then `operation_end`.
 4. Report in a few lines: the endpoint address, the profile you
@@ -143,3 +145,11 @@ just launch `winmuse\target\release\winmuse.exe`.
    (run `winmuse.exe settings`, or edit the config — it hot-reloads)
    and how to stop it (`scripts\stop-winmuse.ps1`, or
    `scripts\uninstall-task.ps1` to remove the logon task).
+
+## 6. Test scaffolding
+
+The isolated test instance's scaffolding, data, and artifacts live in
+`.winmuse-test\` inside this repo (git-ignored). Test runs use that
+folder - test port 18099 and a redirected localappdata profile - kept
+separate from the production server and the real profile. Do not
+recreate `E:\.winmuse-test`; the folder lives in the project now.

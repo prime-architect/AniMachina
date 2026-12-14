@@ -11,6 +11,7 @@ desktop.ini
 .vscode/
 *.pdb
 # Test artifacts and scratch (not part of the build)
+.winmuse-test/
 patch_*.py
 probe_*.py
 fix_*.py
