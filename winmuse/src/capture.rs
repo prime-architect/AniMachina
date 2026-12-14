@@ -978,9 +978,23 @@ fn fit_preview(img: image::RgbaImage) -> (Vec<u8>, u32, u32) {
 /// Capture for the action preview window: the target window's own
 /// content when a target is known (UIA actions), else the primary
 /// monitor. Does NOT touch the shared scale state.
+/// Bounded window capture for the preview path: PrintWindow is
+/// a synchronous WM_PRINT to the target's thread and can block
+/// indefinitely on a busy browser window, which would wedge the
+/// single preview capture worker (no further previews, ever).
+/// On timeout the capture reports Gone (screen fallback) and
+/// the stuck thread is abandoned to the OS.
+fn capture_window_rgba_timed(raw: isize, timeout: std::time::Duration) -> WindowGrab {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(capture_window_rgba(raw));
+    });
+    rx.recv_timeout(timeout).unwrap_or(WindowGrab::Gone)
+}
+
 pub fn grab_preview_rgba(target_hwnd: isize) -> Option<(Vec<u8>, u32, u32)> {
     if target_hwnd != 0 {
-        match capture_window_rgba(target_hwnd) {
+        match capture_window_rgba_timed(target_hwnd, std::time::Duration::from_secs(2)) {
             WindowGrab::Image(img) | WindowGrab::Degraded(img, _) => {
                 return Some(fit_preview(img));
             }

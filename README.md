@@ -236,7 +236,7 @@ Connection refused means the chosen address is not bound: check
 | `find_files` / `file_stat` / `dir_size` | read | jail file search (glob/substring), stat with SHA-256, recursive directory size |
 | `exec`, `shell_open`/`shell_send`/`shell_list`/`shell_close` | system | commands and persistent shells |
 | `job_start`/`job_poll`/`job_output`/`job_list`/`job_kill` | system | background jobs with cursor-based output (start: full profile only; reads allowed under observe) |
-| `process_list`, `disk_info`, `service_list`, `startup_list`, `event_log_query`, `windows_update_status`, `installed_programs` | read | native PC-health reads (Win32/registry/WMI/COM, no shell scraping); honest nulls and explicit unavailable objects |
+| `process_list`, `disk_info`, `service_list`, `startup_list`, `event_log_query`, `windows_update_status`, `installed_programs` | read | native PC-health reads (Win32/registry/WMI/COM, no shell scraping); honest nulls and explicit unavailable objects; `disk_info` lists every logical drive (per-drive `error` when one cannot be read) and names its physical-disk source in `physical_disks_source` |
 | `open_path` | action | open a document, folder, or URL with the default handler (B9); program/script targets are exec-class (full profile) |
 
 | Tool | Kind | Notes |
@@ -312,6 +312,7 @@ buttons the person at the PC can click: **Bring to front** raises
 the window the last action targeted, and **Close** dismisses the
 preview until the next action. Like the overlay, it hides itself
 while the agent takes a screenshot, so agent screenshots stay clean.
+A shown preview dismisses itself after `[preview] timeout_seconds` (default 30 seconds; `0` disables it), so it can never get stuck on screen.
 Disable it with `[preview] enabled = false` in the config or in the
 Settings GUI.
 

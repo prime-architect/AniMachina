@@ -162,6 +162,9 @@ fn capture_worker(shared: Arc<Shared>) {
             pv.target_hwnd = pending.target_hwnd;
             pv.seq += 1;
             pv.dismissed = false;
+            // New frame: the timeout clock starts when this frame
+            // is presented, not at the previous frame's show time.
+            pv.shown_at = None;
         }
     }
 }
@@ -228,6 +231,18 @@ fn target_hwnd(name: &str, args: Option<&Map<String, Value>>) -> isize {
                 .and_then(|rest| rest.split(':').next())
                 .and_then(|h| h.parse::<isize>().ok())
                 .unwrap_or(0)
+        }
+        "window_op" => {
+            // The preview should name the window the action acted
+            // on (e.g. a minimized window the Bring-to-front
+            // button can restore), not whatever is foreground
+            // after delivery.
+            let h = arg_i64(args, "hwnd", 0);
+            if h != 0 {
+                h as isize
+            } else {
+                win::foreground_hwnd()
+            }
         }
         "focus_window" => {
             let title = arg_str(args, "title").to_lowercase();
@@ -635,6 +650,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+
+/// Preview auto-dismiss: true when a shown frame has been up at
+/// least timeout_s seconds (0 disables the timeout).
+fn preview_timed_out(
+    shown_at: Option<std::time::Instant>,
+    timeout_s: u64,
+    now: std::time::Instant,
+) -> bool {
+    timeout_s > 0
+        && shown_at.map_or(false, |t| now.duration_since(t).as_secs() >= timeout_s)
+}
+
 fn run(shared: Arc<Shared>) {
     let (sw, _sh) = capture::screen_size();
     if sw <= 0 {
@@ -698,22 +725,35 @@ fn run(shared: Arc<Shared>) {
         // op -> config while this thread took config -> op, which
         // (with the config watcher's write) could deadlock.
         let (want, frame, seq, ja) = {
-            let (preview_on, ja) = {
+            let (preview_on, ja, timeout_s) = {
                 let cfg = shared.config.read().unwrap();
-                (cfg.preview_enabled, crate::config::os_is_japanese())
+                (
+                    cfg.preview_enabled,
+                    crate::config::os_is_japanese(),
+                    cfg.preview_timeout_s,
+                )
             };
             let (active, cancelled, op_suspend) = {
                 let op = shared.op.lock().unwrap();
                 (op.active, op.cancelled, op.suspend)
             };
-            let pv = shared.preview.lock().unwrap();
+            let mut pv = shared.preview.lock().unwrap();
+            let timed_out = preview_timed_out(
+                pv.shown_at,
+                timeout_s,
+                std::time::Instant::now(),
+            );
+            if timed_out && !pv.dismissed {
+                pv.dismissed = true;
+            }
             let want = preview_on
                 && active
                 && !cancelled
                 && op_suspend == 0
                 && pv.suspend == 0
                 && pv.seq > 0
-                && !pv.dismissed;
+                && !pv.dismissed
+                && !timed_out;
             let frame = if want && pv.seq != rendered_seq {
                 Some(Frame {
                     rgba: pv.rgba.clone(),
@@ -728,10 +768,16 @@ fn run(shared: Arc<Shared>) {
         };
         let visible = shared.preview.lock().unwrap().visible;
         if !want {
+            // Unconditional SW_HIDE: tracked visibility can desync
+            // from the OS window (UpdateLayeredWindow presents
+            // implicitly), and a hide gated on the tracked flag
+            // then never fires, leaving the preview stuck on
+            // screen with dead buttons. SW_HIDE on an already
+            // hidden window is a no-op, so always reconcile.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
             if visible {
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                }
                 let mut pv = shared.preview.lock().unwrap();
                 pv.visible = false;
             }
@@ -749,7 +795,16 @@ fn run(shared: Arc<Shared>) {
                 }
                 let mut pv = shared.preview.lock().unwrap();
                 pv.visible = true;
+                pv.shown_at = Some(std::time::Instant::now());
                 rendered_seq = seq;
+            } else {
+                // Never leave an implicitly presented window
+                // unaccounted: force hidden so tracked state and
+                // the OS window agree, then retry next tick.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                shared.preview.lock().unwrap().visible = false;
             }
         } else if !visible {
             // Frame unchanged but the window was hidden (e.g. a new
@@ -758,5 +813,28 @@ fn run(shared: Arc<Shared>) {
             rendered_seq = 0;
         }
         std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_timeout_math() {
+        let now = std::time::Instant::now();
+        assert!(!preview_timed_out(None, 30, now));
+        assert!(!preview_timed_out(Some(now), 30, now));
+        assert!(preview_timed_out(
+            Some(now - Duration::from_secs(31)),
+            30,
+            now
+        ));
+        assert!(!preview_timed_out(
+            Some(now - Duration::from_secs(3600)),
+            0,
+            now
+        ));
     }
 }

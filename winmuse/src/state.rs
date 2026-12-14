@@ -202,6 +202,7 @@ pub struct PreviewState {
     pub visible: bool,
     pub btn_front: (i32, i32, i32, i32), // x, y, w, h, window coords
     pub btn_close: (i32, i32, i32, i32),
+    pub shown_at: Option<std::time::Instant>, // last present time (timeout)
 }
 
 impl Default for PreviewState {
@@ -220,6 +221,7 @@ impl Default for PreviewState {
             visible: false,
             btn_front: (0, 0, 0, 0),
             btn_close: (0, 0, 0, 0),
+            shown_at: None,
         }
     }
 }

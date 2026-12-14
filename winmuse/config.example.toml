@@ -109,6 +109,10 @@ enabled = false
 # did, with Bring to front / Close buttons; never steals focus).
 # Default OFF in the fork.
 enabled = false
+# Auto-dismiss (seconds) after which a shown preview hides itself
+# so it can never stick on screen; 0 disables the timeout.
+# Default 30.
+# timeout_seconds = 30
 
 [files]
 # Additional jail roots for read_file / write_file / list_dir,

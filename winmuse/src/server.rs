@@ -953,7 +953,7 @@ fn output_schema_for(name: &str) -> Option<std::sync::Arc<serde_json::Map<String
             ),
             Tool::new(
                 "disk_info",
-                "Logical drives plus physical-disk facts (Prompt 8, read-only; allowed under observe): per drive — letter, volume label, file system, type (fixed/removable/remote/cdrom), total/free/available bytes, and is_system for the Windows volume; plus physical_disks (model, media_type hdd/ssd, size_bytes, health) from storage WMI. If physical-disk WMI is unavailable the field is `physical_disks_error` with the reason instead. No arguments.",
+                "Logical drives plus physical-disk facts (Prompt 8, read-only; allowed under observe): per drive — letter, volume label, file system, type (fixed/removable/remote/cdrom), total/free/available bytes, and is_system for the Windows volume; plus physical_disks (model, media_type hdd/ssd, size_bytes, health) and physical_disks_source naming the source (storage_wmi, falling back to cimv2_win32_diskdrive when the Storage namespace is denied; fallback media_type comes from ATA rotation evidence where available, else null with media_type_error). If every physical-disk source fails, physical_disks_error lists each source and its error. A drive that cannot be enumerated appears with an `error` field instead of being dropped. No arguments.",
                 schema(json!({"type": "object", "properties": {}})),
             ),
             Tool::new(

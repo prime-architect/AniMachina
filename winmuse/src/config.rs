@@ -199,6 +199,9 @@ pub struct Config {
     pub input_hint_banner: bool,
     /// [preview] action preview window (top-right, no focus steal).
     pub preview_enabled: bool,
+    /// [preview] auto-dismiss seconds after a frame is shown;
+    /// 0 = never time out. Default 30.
+    pub preview_timeout_s: u64,
     /// [files] jail roots for read_file/write_file/list_dir, in
     /// addition to the default root (the user profile).
     pub file_roots: Vec<PathBuf>,
@@ -331,6 +334,7 @@ impl Default for Config {
             overlay_mode: "input_only".to_string(),
             input_hint_banner: true,
             preview_enabled: false,
+            preview_timeout_s: 30,
             file_roots: Vec::new(),
             gui_gate: GuiGate::Auto,
             gate_idle_seconds: 60,
@@ -453,6 +457,7 @@ struct RawFiles {
 #[derive(Deserialize, Default)]
 struct RawPreview {
     enabled: Option<bool>,
+    timeout_seconds: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -738,6 +743,9 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
     if let Some(pv) = raw.preview {
         if let Some(b) = pv.enabled {
             cfg.preview_enabled = b;
+        }
+        if let Some(n) = pv.timeout_seconds {
+            cfg.preview_timeout_s = n;
         }
     }
     if let Some(f) = raw.files {
@@ -1082,6 +1090,7 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     out.push_str(&format!("input_hint_banner = {}\n", cfg.input_hint_banner));
     out.push_str("\n[preview]\n");
     out.push_str(&format!("enabled = {}\n", cfg.preview_enabled));
+    out.push_str(&format!("timeout_seconds = {}\n", cfg.preview_timeout_s));
     out.push_str("\n[operator]\n");
     out.push_str(&format!("hotkey = \"{}\"\n", esc(&cfg.operator_hotkey)));
     out.push_str(&format!("suspend_scope = \"{}\"\n", cfg.suspend_scope.as_str()));

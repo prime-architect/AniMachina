@@ -439,6 +439,7 @@ struct SettingsApp {
     preview_enabled: bool,
     overlay_mode: String,
     input_hint_banner: bool,
+    preview_timeout_s: u64,
     status: String,
     status_checked: std::time::Instant,
     saved_note: String,
@@ -736,6 +737,7 @@ impl SettingsApp {
             preview_enabled: cfg.preview_enabled,
             overlay_mode: cfg.overlay_mode.clone(),
             input_hint_banner: cfg.input_hint_banner,
+            preview_timeout_s: cfg.preview_timeout_s,
             status: String::new(),
             status_checked: std::time::Instant::now() - std::time::Duration::from_secs(10),
             saved_note: String::new(),
@@ -986,6 +988,7 @@ impl SettingsApp {
         cfg.preview_enabled = self.preview_enabled;
         cfg.overlay_mode = self.overlay_mode.clone();
         cfg.input_hint_banner = self.input_hint_banner;
+        cfg.preview_timeout_s = self.preview_timeout_s;
         cfg.escalation_enabled = self.esc_enabled;
         cfg.escalation_provider = self.esc_provider.trim().to_string();
         cfg.escalation_vision_model = self.esc_models[0].trim().to_string();
@@ -2254,6 +2257,10 @@ impl eframe::App for SettingsApp {
                 ui.checkbox(&mut self.overlay_enabled, t.overlay_enable);
                 ui.checkbox(&mut self.operating_popup_enabled, t.operating_popup);
                 ui.checkbox(&mut self.preview_enabled, t.preview_enable);
+            ui.horizontal(|ui| {
+                ui.label("Preview timeout (s, 0 = never)");
+                ui.add(egui::DragValue::new(&mut self.preview_timeout_s).range(0..=600));
+            });
             ui.checkbox(&mut self.input_hint_banner, t.input_hint_banner);
             egui::ComboBox::from_id_salt("overlay-mode")
                 .selected_text(self.overlay_mode.clone())

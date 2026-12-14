@@ -300,6 +300,20 @@ fn wmi_query(
                 None::<&IWbemContext>,
             )
             .map_err(|e| format!("WMI connect to {namespace} failed: {e}"))?;
+        // Impersonating proxy blanket: without it the proxy runs
+        // at auth level none and stricter providers (the Storage
+        // namespace) deny enumeration with WBEM_E_ACCESS_DENIED
+        // at Next() even for elevated callers.
+        let _ = windows::Win32::System::Com::CoSetProxyBlanket(
+            &services,
+            10, // RPC_C_AUTHN_WINNT
+            0,  // RPC_C_AUTHZ_NONE
+            None::<&windows::core::PCWSTR>,
+            windows::Win32::System::Com::RPC_C_AUTHN_LEVEL_CALL,
+            windows::Win32::System::Com::RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            windows::Win32::System::Com::EOLE_AUTHENTICATION_CAPABILITIES(0),
+        );
         let enumerator = services
             .ExecQuery(
                 &BSTR::from("WQL"),
@@ -491,7 +505,202 @@ pub fn process_list(name_contains: &str, sort: &str, limit: usize) -> Result<Val
 
 // ---------------- disk_info ----------------
 
-fn physical_disks() -> Result<Vec<Value>, String> {
+fn parse_logical_drive_roots(buf: &[u16]) -> Vec<String> {
+    String::from_utf16_lossy(buf)
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// ATA IDENTIFY word 217 (nominal media rotation rate):
+/// 1 = non-rotating (SSD), >1 = revolutions per minute (HDD),
+/// 0 = unspecified.
+fn ata_rotation_media(word: u16) -> Option<&'static str> {
+    match word {
+        1 => Some("ssd"),
+        0 => None,
+        _ => Some("hdd"),
+    }
+}
+
+/// Media evidence available from cimv2 Win32_DiskDrive alone.
+/// "Fixed hard disk media" is deliberately NOT mapped: it is
+/// returned for SATA/NVMe SSDs and HDDs alike.
+fn fallback_media_by_evidence(media_type: &str, pnp: &str) -> Option<&'static str> {
+    let m = media_type.to_lowercase();
+    let p = pnp.to_lowercase();
+    if p.contains("ven_nvme") {
+        return Some("ssd");
+    }
+    if m.contains("external hard disk") {
+        return Some("hdd");
+    }
+    if m.contains("ssd") {
+        return Some("ssd");
+    }
+    if m.contains("scm") {
+        return Some("scm");
+    }
+    None
+}
+
+/// ATA IDENTIFY (0xEC) nominal rotation rate for a physical
+/// drive index, via IOCTL_ATA_PASS_THROUGH. Err carries the
+/// open/ioctl failure for the caller's media_type_error field.
+fn ata_rotation_rate(index: u32) -> Result<u16, String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE,
+        FILE_CREATION_DISPOSITION,
+    };
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            device: windows::Win32::Foundation::HANDLE,
+            code: u32,
+            in_buf: *const std::ffi::c_void,
+            in_len: u32,
+            out_buf: *mut std::ffi::c_void,
+            out_len: u32,
+            returned: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> windows::core::BOOL;
+    }
+    use windows::Win32::Storage::IscsiDisc::{ATA_PASS_THROUGH_EX, IOCTL_ATA_PASS_THROUGH};
+    #[repr(C)]
+    struct Packet {
+        hdr: ATA_PASS_THROUGH_EX,
+        data: [u8; 512],
+    }
+    let path_w: Vec<u16> = format!(r"\\.\PhysicalDrive{index}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            windows::core::PCWSTR(path_w.as_ptr()),
+            0x8000_0000 | 0x4000_0000,
+            FILE_SHARE_MODE(0x3),
+            None,
+            FILE_CREATION_DISPOSITION(3),
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(|e| format!("open PhysicalDrive{index}: {e}"))?;
+    let result = (|| -> Result<u16, String> {
+        let mut pkt = Packet {
+            hdr: ATA_PASS_THROUGH_EX {
+                Length: std::mem::size_of::<ATA_PASS_THROUGH_EX>() as u16,
+                AtaFlags: 0x02, // ATA_FLAGS_DATA_IN
+                PathId: 0,
+                TargetId: 0,
+                Lun: 0,
+                ReservedAsUchar: 0,
+                DataTransferLength: 512,
+                TimeOutValue: 10,
+                ReservedAsUlong: 0,
+                DataBufferOffset: std::mem::offset_of!(Packet, data),
+                PreviousTaskFile: [0; 8],
+                CurrentTaskFile: [0, 0, 0, 0, 0, 0, 0xEC, 0],
+            },
+            data: [0; 512],
+        };
+        let mut returned: u32 = 0;
+        let call_ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_ATA_PASS_THROUGH,
+                std::ptr::addr_of!(pkt) as *const std::ffi::c_void,
+                std::mem::size_of::<Packet>() as u32,
+                std::ptr::addr_of_mut!(pkt) as *mut std::ffi::c_void,
+                std::mem::size_of::<Packet>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+            .as_bool()
+        };
+        if !call_ok {
+            return Err(format!(
+                "ATA IDENTIFY PhysicalDrive{index}: DeviceIoControl failed ({}): {}",
+                returned,
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(u16::from_le_bytes([pkt.data[434], pkt.data[435]]))
+    })();
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    result
+}
+
+const PHYSICAL_SOURCE_STORAGE: &str = "storage_wmi";
+const PHYSICAL_SOURCE_CIMV2: &str = "cimv2_win32_diskdrive";
+
+/// Physical disks per-source: Storage WMI first, Win32_DiskDrive
+/// (root\cimv2) when the Storage namespace is denied. Only when
+/// every source fails does the caller see an error, listing each
+/// source with its own error.
+fn physical_disks() -> Result<(Vec<Value>, &'static str), String> {
+    match physical_disks_storage() {
+        Ok(v) => Ok((v, PHYSICAL_SOURCE_STORAGE)),
+        Err(e1) => match physical_disks_cimv2() {
+            Ok(v) => Ok((v, PHYSICAL_SOURCE_CIMV2)),
+            Err(e2) => Err(format!(
+                "{PHYSICAL_SOURCE_STORAGE}: {e1}; {PHYSICAL_SOURCE_CIMV2}: {e2}"
+            )),
+        },
+    }
+}
+
+fn physical_disks_cimv2() -> Result<Vec<Value>, String> {
+    let rows = wmi_query(
+        "root\\cimv2",
+        "SELECT Model, MediaType, Size, Status, PNPDeviceID, Index FROM Win32_DiskDrive",
+        &["Model", "MediaType", "Size", "Status", "PNPDeviceID", "Index"],
+        32,
+    )?;
+    let mut out = Vec::new();
+    for r in &rows {
+        let model_raw = r.get("Model").cloned().unwrap_or_default();
+        let model = model_raw
+            .strip_suffix(" SCSI Disk Device")
+            .unwrap_or(&model_raw)
+            .to_string();
+        let size: Option<u64> = r.get("Size").and_then(|s| s.parse().ok());
+        let health = r.get("Status").cloned().unwrap_or_default();
+        let media_type_str = r.get("MediaType").cloned().unwrap_or_default();
+        let pnp = r.get("PNPDeviceID").cloned().unwrap_or_default();
+        let mut media: Option<&'static str> = None;
+        let mut media_err: Option<String> = None;
+        if let Some(idx) = r.get("Index").and_then(|s| s.parse::<u32>().ok()) {
+            match ata_rotation_rate(idx) {
+                Ok(word) => media = ata_rotation_media(word),
+                Err(e) => media_err = Some(e),
+            }
+        }
+        if media.is_none() {
+            media = fallback_media_by_evidence(&media_type_str, &pnp);
+        }
+        let mut entry = json!({
+            "model": model,
+            "media_type": media,
+            "size_bytes": size,
+            "health": health,
+        });
+        if media.is_none() {
+            entry["media_type_error"] = json!(media_err.unwrap_or_else(|| {
+                "cimv2 MediaType does not distinguish SSD from HDD for this device".to_string()
+            }));
+        }
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+fn physical_disks_storage() -> Result<Vec<Value>, String> {
     let rows = wmi_query(
         r"root\Microsoft\Windows\Storage",
         "SELECT FriendlyName, MediaType, Size, HealthStatus FROM MSFT_PhysicalDisk",
@@ -521,14 +730,25 @@ fn physical_disks() -> Result<Vec<Value>, String> {
 
 pub fn disk_info() -> Result<Value, String> {
     let mut wide = vec![0u16; 512];
-    let len = unsafe { GetLogicalDriveStringsW(Some(&mut wide[..])) };
+    let mut len = unsafe { GetLogicalDriveStringsW(Some(&mut wide[..])) } as usize;
     if len == 0 {
         return Err("GetLogicalDriveStringsW failed".to_string());
     }
-    let drives_str = wide_to_string(&wide[..len as usize]);
+    if len > wide.len() {
+        wide.resize(len, 0);
+        len = unsafe { GetLogicalDriveStringsW(Some(&mut wide[..])) } as usize;
+        if len == 0 {
+            return Err("GetLogicalDriveStringsW failed".to_string());
+        }
+    }
+    // Root cause of the one-drive bug: GetLogicalDriveStringsW
+    // returns NUL-separated roots; wide_to_string truncates at
+    // the first NUL, so converting the whole buffer that way
+    // kept only the first drive and made the rest
+    // indistinguishable from absence.
     let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
     let mut disks = Vec::new();
-    for root in drives_str.split('\0').filter(|s| !s.is_empty()) {
+    for root in parse_logical_drive_roots(&wide[..len.min(wide.len())]) {
         let wide_root: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
         let dtype = unsafe { GetDriveTypeW(PCWSTR(wide_root.as_ptr())) };
         let type_name = match dtype {
@@ -564,7 +784,7 @@ pub fn disk_info() -> Result<Value, String> {
             .is_ok()
         };
         let letter = root.chars().next().unwrap_or('?');
-        disks.push(json!({
+        let mut entry = json!({
             "drive": format!("{letter}:"),
             "label": if vol_ok { wide_to_string(&label_buf) } else { String::new() },
             "file_system": if vol_ok { wide_to_string(&fs_buf) } else { String::new() },
@@ -573,12 +793,29 @@ pub fn disk_info() -> Result<Value, String> {
             "free_bytes": if free_ok { Some(free) } else { None },
             "available_bytes": if free_ok { Some(avail) } else { None },
             "is_system": format!("{letter}:").eq_ignore_ascii_case(&system_drive),
-        }));
+        });
+        let mut drive_errors: Vec<String> = Vec::new();
+        if !free_ok {
+            drive_errors.push("GetDiskFreeSpaceExW failed".to_string());
+        }
+        if !vol_ok {
+            drive_errors.push("GetVolumeInformationW failed".to_string());
+        }
+        if !drive_errors.is_empty() {
+            entry["error"] = json!(drive_errors.join("; "));
+        }
+        disks.push(entry);
     }
     let mut out = json!({"disks": disks});
     match physical_disks() {
-        Ok(p) => out["physical_disks"] = json!(p),
-        Err(e) => out["physical_disks_error"] = json!(e),
+        Ok((p, source)) => {
+            out["physical_disks"] = json!(p);
+            out["physical_disks_source"] = json!(source);
+        }
+        Err(e) => {
+            out["physical_disks_error"] = json!(e);
+            out["physical_disks_source"] = Value::Null;
+        }
     }
     Ok(out)
 }
@@ -1311,3 +1548,63 @@ mod tests {
     }
 }
 
+
+
+#[cfg(test)]
+mod disk_fix_tests {
+    use super::*;
+
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn drive_roots_parse_all_nul_separated() {
+        let mut buf: Vec<u16> = Vec::new();
+        for d in ["C", "D", "E", "G"] {
+            buf.extend(d.encode_utf16());
+            buf.push(':' as u16);
+            buf.push('\\' as u16);
+            buf.push(0);
+        }
+        buf.push(0);
+        let _ = utf16("");
+        assert_eq!(
+            parse_logical_drive_roots(&buf),
+            vec![
+                "C:\\".to_string(),
+                "D:\\".to_string(),
+                "E:\\".to_string(),
+                "G:\\".to_string()
+            ]
+        );
+        assert!(parse_logical_drive_roots(&[]).is_empty());
+    }
+
+    #[test]
+    fn ata_rotation_word_mapping() {
+        assert_eq!(ata_rotation_media(1), Some("ssd"));
+        assert_eq!(ata_rotation_media(7200), Some("hdd"));
+        assert_eq!(ata_rotation_media(0), None);
+    }
+
+    #[test]
+    fn fallback_evidence_rules() {
+        assert_eq!(
+            fallback_media_by_evidence(
+                "Fixed hard disk media",
+                r"SCSI\DISK&VEN_NVME&PROD_X\1"
+            ),
+            Some("ssd")
+        );
+        assert_eq!(
+            fallback_media_by_evidence("External hard disk media", r"USB\VID_1"),
+            Some("hdd")
+        );
+        // Generic fixed-disk media alone must not be guessed.
+        assert_eq!(
+            fallback_media_by_evidence("Fixed hard disk media", r"SCSI\DISK&VEN_SANDISK\1"),
+            None
+        );
+    }
+}

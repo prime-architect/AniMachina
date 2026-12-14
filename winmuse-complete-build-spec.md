@@ -220,9 +220,13 @@ that involves displays uses a freshly enumerated layout (§9.1).
   registry, WMI, and COM APIs only — never shell scraping:
   `process_list` (pid, name, session, CPU seconds, memory,
   start time; name filter, sort, limit; fields the caller cannot
-  open are null, never fabricated zeroes), `disk_info` (logical
-  drives plus physical disks via storage WMI, with an explicit
-  `physical_disks_error` when unavailable), `service_list` (SCM
+  open are null, never fabricated zeroes), `disk_info` (every logical drive, each with its own
+  fields and an explicit per-drive `error` when that drive
+  cannot be read, so partial enumeration is distinguishable
+  from complete; physical disks via storage WMI with fallback
+  to `Win32_DiskDrive` in `root\cimv2`, `physical_disks_source`
+  naming the source that supplied the data, and a per-source
+  `physical_disks_error` only when every source fails), `service_list` (SCM
   state and start type), `startup_list` (Run/RunOnce keys plus
   Startup folders), `event_log_query` (System/Application/Security
   via WMI with typed `invalid_request` validation), `windows_update_status`
@@ -590,7 +594,12 @@ the policy: `input_only` (default, the behavior above), `always`
 `[overlay] enabled = false` wins over every mode; `mode` then
 gates the glow. The action preview (§4, separate feature) is
 unaffected: non-input actions may still be previewed and audited
-without raising glow or banner. While the glow is on — and only
+without raising glow or banner. The preview window carries
+clickable **Bring to front** (raises the last targeted window)
+and **Close** buttons, never takes focus, and auto-dismisses
+after `[preview] timeout_seconds` (default 30; `0` disables)
+so it cannot stick on screen; its window capture is
+time-bounded so a hung target cannot wedge the preview worker. While the glow is on — and only
 then — a click-through hint banner sits at the top-centre of the
 primary screen: "winmuse is using your mouse & keyboard — Press
 ESC to cancel • <operator hotkey> to pause", rendered from the
