@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal MCP client for the winmuse Computer Use server.
+"""Minimal MCP client for the animachina Computer Use server.
 
 Connects directly to the server's Streamable HTTP endpoint
 (http://<PC tailnet IP>:18081/mcp) from any machine on the same
@@ -9,9 +9,9 @@ membership is the first access control.
 
 Configuration (first match wins):
   --host / --port / --token command-line options
-  WINMUSE_HOST / WINMUSE_PORT / WINMUSE_TOKEN environment
+  ANIMACHINA_HOST / ANIMACHINA_PORT / ANIMACHINA_TOKEN environment
   variables (the legacy CU_BRIDGE_* names still work)
-  defaults: 127.0.0.1 / 18081 (set WINMUSE_HOST to your PC's
+  defaults: 127.0.0.1 / 18081 (set ANIMACHINA_HOST to your PC's
   `tailscale ip -4` address for real use)
 
 Usage:
@@ -210,7 +210,7 @@ def find_judge():
 
 
 def _env(*names, default=None):
-    """First set environment variable wins (WINMUSE_* preferred,
+    """First set environment variable wins (ANIMACHINA_* preferred,
     the legacy CU_BRIDGE_* names still work)."""
     for name in names:
         value = os.environ.get(name)
@@ -220,19 +220,19 @@ def _env(*names, default=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="winmuse Computer Use MCP client")
+    parser = argparse.ArgumentParser(description="animachina Computer Use MCP client")
     parser.add_argument(
-        "--host", default=_env("WINMUSE_HOST", "CU_BRIDGE_HOST", default="127.0.0.1")
+        "--host", default=_env("ANIMACHINA_HOST", "CU_BRIDGE_HOST", default="127.0.0.1")
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=int(_env("WINMUSE_PORT", "CU_BRIDGE_PORT", default="18081")),
+        default=int(_env("ANIMACHINA_PORT", "CU_BRIDGE_PORT", default="18081")),
     )
     parser.add_argument(
         "--token",
-        default=_env("WINMUSE_TOKEN", "CU_BRIDGE_TOKEN"),
-        help="bearer token, when the server has auth_token set (or env WINMUSE_TOKEN)",
+        default=_env("ANIMACHINA_TOKEN", "CU_BRIDGE_TOKEN"),
+        help="bearer token, when the server has auth_token set (or env ANIMACHINA_TOKEN)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list-tools")

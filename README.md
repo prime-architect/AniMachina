@@ -1,6 +1,6 @@
-# winmuse
+# AniMachina
 
-**winmuse** lets an AI agent (an MCP client) on **another machine** see
+**AniMachina** lets an AI agent (an MCP client) on **another machine** see
 and operate a real Windows desktop — screenshots, mouse, keyboard,
 window management — reached **only over Tailscale**, while the person
 at the PC always knows it is happening and can stop it instantly.
@@ -16,7 +16,7 @@ Design principles:
   new, user-approved operation.
 - **Permissioned.** A profile system decides which apps the agent may
   touch. Denials return `REFUSED: <reason>` — distinct from cancels.
-  There is no silent default: with no configuration, winmuse starts
+  There is no silent default: with no configuration, animachina starts
   in the read-only `observe` profile and says so.
 - **Local.** One tray-resident Rust process with a native MCP server
   (no proxy). By default it binds the machine's Tailscale address
@@ -34,7 +34,7 @@ included.
 ```
  agent machine (any OS, on your tailnet)          Windows PC
  ┌───────────────────────────────┐                 ┌──────────────────────────────┐
- │ client/client.py              │  Streamable     │ winmuse.exe (tray-resident)  │
+ │ client/client.py              │  Streamable     │ animachina.exe (tray-resident)  │
  │  - or any MCP client          │  HTTP / MCP     │  native MCP server (:18081,  │
  │                               │ ───────────────▶│  bound to the tailnet IP)    │
  │ judge/judge.py (optional)     │                 │  overlay + ESC/F9 watch      │
@@ -54,7 +54,7 @@ included.
 
 ### Prerequisites
 
-- A **Windows 10 or 11** PC (the machine being driven). winmuse only
+- A **Windows 10 or 11** PC (the machine being driven). animachina only
   runs on Windows.
 - **Rust** on that PC — install via [rustup](https://rustup.rs/)
   (the default MSVC toolchain is fine).
@@ -66,9 +66,9 @@ included.
 ### 1. Build and first run (on the PC)
 
 ```powershell
-cd winmuse
+cd animachina
 cargo build --release
-.\target\release\winmuse.exe
+.\target\release\animachina.exe
 ```
 
 The first build downloads dependencies and can take several
@@ -83,8 +83,8 @@ read-only by design. Either:
 - **Settings GUI** — (tabbed; hover any control for a tooltip explaining it) — pick a profile, tick the apps the agent may
   control (for `guided`), and save. The resident process picks the
   new config up within seconds, no restart needed.
-- **Config file** — copy `winmuse/config.example.toml` to
-  `%LOCALAPPDATA%\winmuse\config.toml` and edit it. Same hot-reload.
+- **Config file** — copy `animachina/config.example.toml` to
+  `%LOCALAPPDATA%\AniMachina\config.toml` and edit it. Same hot-reload.
 
 For a personal PC you fully control, `full` is the classic
 behavior; `guided` with your browser ticked is the safer default.
@@ -94,21 +94,21 @@ See [Permission profiles](#permission-profiles) below.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install-task.ps1
-Start-ScheduledTask -TaskName Winmuse   # to start it right away
+Start-ScheduledTask -TaskName AniMachina   # to start it right away
 ```
 
-The task matters: winmuse must run in your **interactive session**.
+The task matters: animachina must run in your **interactive session**.
 A session-0 service cannot see or drive the desktop. To remove it
 later: `scripts\uninstall-task.ps1`.
 
 ### 4. Connect an LLM or harness to the MCP server
 
 Any MCP client that speaks Streamable HTTP (protocol version
-2025-03-26) can drive winmuse. There are two ways to authenticate,
+2025-03-26) can drive animachina. There are two ways to authenticate,
 and the URL you choose decides which one fits.
 
 **First, confirm the server is up and pick a URL.** On the PC,
-`%LOCALAPPDATA%\winmuse\status.json` lists every bound address.
+`%LOCALAPPDATA%\AniMachina\status.json` lists every bound address.
 On any tailnet machine, this should answer `200`:
 
 ```bash
@@ -118,7 +118,7 @@ curl http://<tailscale-ip-of-the-pc>:18081/health
 
 | Where the client runs | URL to configure |
 |---|---|
-| Same PC as winmuse | `http://127.0.0.1:18081/mcp` |
+| Same PC as animachina | `http://127.0.0.1:18081/mcp` |
 | Another machine on your tailnet | `http://<tailscale-ip>:18081/mcp` (`tailscale ip -4` on the PC) |
 | A client that needs HTTPS (required for OAuth) | `https://<pc-name>.<tailnet>.ts.net/mcp`, after running `tailscale serve --bg http://127.0.0.1:18081` on the PC |
 
@@ -134,19 +134,19 @@ If your harness supports MCP authorization (OAuth), configure
 ```json
 {
   "mcpServers": {
-    "winmuse": { "url": "https://<pc-name>.<tailnet>.ts.net/mcp" }
+    "animachina": { "url": "https://<pc-name>.<tailnet>.ts.net/mcp" }
   }
 }
 ```
 
 (Some harnesses spell the key `servers` or ask for a
 "streamable HTTP" server type; the URL is the same.) On first
-connect the harness discovers winmuse's authorization server,
+connect the harness discovers animachina's authorization server,
 registers itself, and opens a browser consent page on the PC's
-winmuse server. Approve there and pick the lowest access level
+animachina server. Approve there and pick the lowest access level
 that fits: `observe` (look only), `guided` (act in allowed apps),
 or `full`. The page never offers more than the harness requested.
-winmuse then issues the harness a token automatically; a
+animachina then issues the harness a token automatically; a
 compliant client refreshes it on its own. If a client cannot
 complete the browser flow, use Path B for that client instead.
 
@@ -161,7 +161,7 @@ Then give it to the harness as a header, for example:
 ```json
 {
   "mcpServers": {
-    "winmuse": {
+    "animachina": {
       "url": "http://<tailscale-ip>:18081/mcp",
       "headers": { "Authorization": "Bearer <token>" }
     }
@@ -183,7 +183,7 @@ python client/client.py --host <tailscale-ip-of-the-pc> --token <token> list-too
 ```
 
 `--host` / `--port` / `--token` can also come from the
-`WINMUSE_HOST` / `WINMUSE_PORT` / `WINMUSE_TOKEN` environment
+`ANIMACHINA_HOST` / `ANIMACHINA_PORT` / `ANIMACHINA_TOKEN` environment
 variables.
 
 **Verify the connection.** From the harness, list tools (89) or
@@ -294,9 +294,9 @@ space; the server converts them back to real pixels using the scale
 of the most recent screenshot. The server is DPI-aware, so this
 holds under Windows display scaling ≠ 100%. Pass a screenshot's `capture_id` to mouse tools to pin coordinates to that capture's frame instead of the most recent screenshot (valid for the captures TTL, 15 minutes by default; expired ids refuse with `STALE_CAPTURE`).
 
-Any tool call implicitly begins an operation. The blue glow overlay appears only while physical input is delivered (`[overlay] mode = "input_only"`, the default; `mode = "always"` restores the legacy any-operation glow and `mode = "off"` disables it), with a top-centre hint banner — “winmuse is using your mouse & keyboard — Press ESC to cancel” on the first line and “<hotkey> to pause” on the second — while it is on (`[overlay] input_hint_banner`, default on). An idle operation ends itself after 2 minutes.
+Any tool call implicitly begins an operation. The blue glow overlay appears only while physical input is delivered (`[overlay] mode = "input_only"`, the default; `mode = "always"` restores the legacy any-operation glow and `mode = "off"` disables it), with a top-centre hint banner — “animachina is using your mouse & keyboard — Press ESC to cancel” on the first line and “<hotkey> to pause” on the second — while it is on (`[overlay] input_hint_banner`, default on). An idle operation ends itself after 2 minutes.
 
-Under `guided` or `full`, `operation_begin` itself never prompts: the handoff gate arms at begin (`operation_status` reports `handoff_result = "pending"`) and evaluates lazily at the operation's first input-class tool call (`click`, `drag`, `scroll`, `mouse_move`, `key_press`, `type_text`, `paste_text`, or `input_batch` with an input step). Non-input work (exec, shell, files, screenshots) never prompts, so a shell-only operation settles to `not_required` with no prompt and no audit entry. When that first input arrives, winmuse checks whether you are active at the PC: if you typed or clicked within the last minute (`[overlay] handoff_idle_threshold_s`, default 60), a borderless topmost winmuse prompt — just the verification box, no window header, and no way to dismiss it except its own buttons — asks whether to hand over control, with **Proceed** and **Cancel** buttons (Enter/Esc work too) and a countdown. Not answering within 30 seconds (`handoff_timeout_s`) hands over automatically, so a remote instruction never deadlocks; **Cancel** fails that input call with `user_declined_handoff`, delivers no input, and marks the operation declined (later input calls in it fail the same way without prompting again; non-input tools keep working). An approval suppresses further prompts for 5 minutes (`handoff_cooldown_s`, default 300). Idle or locked sessions skip the prompt, `observe` is never gated, and `[overlay] handoff_prompt = "off"` restores the legacy behaviour exactly. `operation_status` reports `handoff_prompt_shown`, `handoff_result`, and `handoff_idle_seconds` for the current operation.
+Under `guided` or `full`, `operation_begin` itself never prompts: the handoff gate arms at begin (`operation_status` reports `handoff_result = "pending"`) and evaluates lazily at the operation's first input-class tool call (`click`, `drag`, `scroll`, `mouse_move`, `key_press`, `type_text`, `paste_text`, or `input_batch` with an input step). Non-input work (exec, shell, files, screenshots) never prompts, so a shell-only operation settles to `not_required` with no prompt and no audit entry. When that first input arrives, animachina checks whether you are active at the PC: if you typed or clicked within the last minute (`[overlay] handoff_idle_threshold_s`, default 60), a borderless topmost animachina prompt — just the verification box, no window header, and no way to dismiss it except its own buttons — asks whether to hand over control, with **Proceed** and **Cancel** buttons (Enter/Esc work too) and a countdown. Not answering within 30 seconds (`handoff_timeout_s`) hands over automatically, so a remote instruction never deadlocks; **Cancel** fails that input call with `user_declined_handoff`, delivers no input, and marks the operation declined (later input calls in it fail the same way without prompting again; non-input tools keep working). An approval suppresses further prompts for 5 minutes (`handoff_cooldown_s`, default 300). Idle or locked sessions skip the prompt, `observe` is never gated, and `[overlay] handoff_prompt = "off"` restores the legacy behaviour exactly. `operation_status` reports `handoff_prompt_shown`, `handoff_result`, and `handoff_idle_seconds` for the current operation.
 
 ### Action preview window
 
@@ -320,8 +320,8 @@ Settings GUI.
 
 ## Permission profiles
 
-Set in `%LOCALAPPDATA%\winmuse\config.toml` or via the Settings GUI.
-Example: [`winmuse/config.example.toml`](winmuse/config.example.toml).
+Set in `%LOCALAPPDATA%\AniMachina\config.toml` or via the Settings GUI.
+Example: [`animachina/config.example.toml`](animachina/config.example.toml).
 
 | Profile | Behavior |
 |---|---|
@@ -346,7 +346,7 @@ Options:
   above when both are on. `"off"` restores the legacy begin
   with no prompt.
 - **Audit log** — every tool call is appended as one JSON line to
-  `%LOCALAPPDATA%\winmuse\audit.jsonl` with the profile and the
+  `%LOCALAPPDATA%\AniMachina\audit.jsonl` with the profile and the
   decision (`ok` / `refused` / `cancelled`). `type_text` and
   `set_element_value` are logged as a character count plus a short
   SHA-256 prefix, never as raw text. Screenshots are not stored.
@@ -401,7 +401,7 @@ Options:
 ## Scoped tokens, transfers, and vision
 
 - Scoped tokens (C7): besides the legacy `auth_token` (still an implicit full token, capped by the server profile), Settings can issue per-client tokens capped at observe, guided, or full, with an optional guided allowlist per token. Only SHA-256 hashes are stored (`tokens.toml`); values show once at issue and apply without a restart. An observe-scoped token has its input calls refused while its reads keep working, and revocation takes effect immediately.
-- MCP OAuth negotiation: unauthenticated `/mcp` calls answer `401` with a `WWW-Authenticate` header pointing at protected-resource metadata, and winmuse acts as its own OAuth 2.1 authorization server (public clients, PKCE S256, browser consent page, one-hour access tokens with rotating refresh tokens, hashes only in `oauth.toml`). The consent page offers at most the profile scope the client requested, mapped onto the same observe/guided/full credential as scoped tokens. The issuer base URL is the `[server] public_url` setting when set, else the Tailscale DNS name over HTTPS. Static tokens keep working as a fallback, so headless clients need no change.
+- MCP OAuth negotiation: unauthenticated `/mcp` calls answer `401` with a `WWW-Authenticate` header pointing at protected-resource metadata, and animachina acts as its own OAuth 2.1 authorization server (public clients, PKCE S256, browser consent page, one-hour access tokens with rotating refresh tokens, hashes only in `oauth.toml`). The consent page offers at most the profile scope the client requested, mapped onto the same observe/guided/full credential as scoped tokens. The issuer base URL is the `[server] public_url` setting when set, else the Tailscale DNS name over HTTPS. Static tokens keep working as a fallback, so headless clients need no change.
 - Transfer integrity (C8): `read_file` and `write_file` chunks carry a per-chunk SHA-256, and completing chunks return the whole-file SHA-256 computed by the server. With a `transfer_id`, a transfer resumes from the last acknowledged chunk after an interruption; omit `offset` to resume. Chunk size and the resume window are `[transfer]` config. `write_file` also accepts `atomic: true` (chunks assemble in a temp file beside the target and rename over it only on the completing chunk, so the target is never observed partially written) and `backup: true` (previous target copied to `<path>.bak` before the completing overwrite).
 - Unified cloud escalation (Addendum 2, off by default): exactly four model slots behind one master switch in `[escalation]` — a vision chat model, a text-only decision model, an image decision model, and an embedding model — each picked from the provider's live catalog with a capability record and a Test connection action in Settings. Nothing model-specific is hardcoded, and there is no System-1, document-OCR, or distillation slot: grounding stays local (UIA/OCR, measured), documents read locally first with the vision slot as escalation, and the image decision slot's box questions are the marked model-estimated fallback for structureless surfaces. Decision answers (D6) are advisory, probability-scored in results and the audit log, with fallthrough to ordinary verification below 0.6 confidence or on provider failure. Oversized results are trimmed deterministically (marked, raw retrievable via `fetch_raw_result`), optionally routed through the vision slot. Model calls are cached by exact match (`[escalation] cache_ttl_seconds`/`cache_max_entries`, bypassed per call with `no_cache: true` on `verify_state`/`recall`), budgeted (`max_calls_per_minute` default 60 → `BUDGET_EXCEEDED`; `max_calls_per_operation` default 50 for the automatic paths), and reported with telemetry (`model_slot`, `model`, `latency_ms`, `cached`) — `verify_slots` probes slots live, and automatic `find_text` escalation never fires while a password field is focused (`escalation_skipped: "sensitive"`). The API key lives in Windows Credential Manager and never in files or logs; with escalation off there are no network calls at all. A legacy `[vision]` section is ignored (clean break).
 
@@ -411,21 +411,21 @@ The tray icon mirrors the state: gray = serving stopped, green =
 idle, blue = operating, amber = waiting for local arm, red =
 cancelled. Its menu offers Settings, Start/Stop serving, the audit
 log, the config folder, and Quit. Double-clicking the icon — or
-launching `winmuse.exe` again while it is resident — opens Settings.
-If Explorer's notification area is not ready yet when winmuse
+launching `animachina.exe` again while it is resident — opens Settings.
+If Explorer's notification area is not ready yet when animachina
 starts at logon, or Explorer restarts later, the icon re-adds
-itself automatically; no restart of winmuse is needed to get the
+itself automatically; no restart of animachina is needed to get the
 tray (and its Start/Stop control) back.
 
-`winmuse.exe settings` opens the Settings GUI directly (from a
-repo checkout: `.\winmuse\target\release\winmuse.exe settings`). It edits the
+`animachina.exe settings` opens the Settings GUI directly (from a
+repo checkout: `.\animachina\target\release\animachina.exe settings`). It edits the
 profile, the allowlist (a checklist of *currently running apps* — no
 typing executable names), the safety toggles, the audit log, the
 optional bearer token (with a generator), cloud escalation, and the overlay (operating popup,
 glow mode `input_only`/`always`/`off`, and the input hint banner toggle). The window is tabbed — General, Profiles & Access, Control & Presence, Overlay & Feedback, Cloud Models, Privacy & Audit, and Advanced — with one registered row per setting (label, one-line description, and a right-aligned control that shows its unit where numeric), a tooltip on every control explaining the consequence of changing it, and Ctrl+Tab / Ctrl+Shift+Tab to move between tabs. Granular values that previously lived only in the config file or code are first-class rows bound to the same keys: presence-gate and handoff timers, the operation idle auto-off, escalation budgets and cache bounds, protected-path mass-operation limits, capture retention, transfer chunk/resume, file roots, and the default input method and capture backend. The GUI and the resident process are
 the same executable; they communicate through the config file
 (hot-reloaded) and a `status.json` heartbeat in
-`%LOCALAPPDATA%\winmuse\`.
+`%LOCALAPPDATA%\AniMachina\`.
 
 ## The Jev gate (optional)
 
@@ -472,7 +472,7 @@ can stand in for it.
   to `127.0.0.1`. With no `auth_token` set, any local process can
   then operate the PC without authentication — the server logs a
   warning when this happens. Set a token on shared PCs.
-- Run it only on a tailnet you trust. Stop the `Winmuse` scheduled
+- Run it only on a tailnet you trust. Stop the `AniMachina` scheduled
   task (or Quit from the tray) to revoke access.
 - The overlay is a notification, not a security boundary; the
   profile checks and the ESC cancel are the enforcement.
@@ -482,19 +482,19 @@ can stand in for it.
 ## Troubleshooting
 
 - **A local client cannot connect, but the tailnet address works.**
-  winmuse binds both by default; check that `serve_loopback` is not
+  animachina binds both by default; check that `serve_loopback` is not
   set to false in `[server]`, then Stop/Start the server from the
   tray so the bind is re-read. `curl.exe -i -X POST http://127.0.0.1:18081/mcp -H "Content-Type: application/json" --data "{}"`
   should return `401` (token required), not connection refused.
 - **The client cannot connect.** On the PC, check the `addr` field
-  of `%LOCALAPPDATA%\winmuse\status.json`. If it says `127.0.0.1`,
-  no tailnet address was found when winmuse started and it fell
+  of `%LOCALAPPDATA%\AniMachina\status.json`. If it says `127.0.0.1`,
+  no tailnet address was found when animachina started and it fell
   back to loopback, which no other machine can reach. A serve
   start with an automatic bind waits up to 15 seconds for the
   Tailscale adapter before falling back, and if the adapter
   appears later the server rebinds to the dual binds on its own
   within seconds. So a start that stays loopback-only means
-  Tailscale was down when winmuse started — bring Tailscale up
+  Tailscale was down when animachina started — bring Tailscale up
   and it heals itself, or pin the address with `[server] host`
   in the config. Also make sure no other program
   is holding port 18081.
@@ -526,13 +526,13 @@ can stand in for it.
   Fixed: operations are owned by their session and auto-end on
   session close or after `control_idle_expiry_seconds` (default
   20) with no acting call. `operation_status` reports the owner
-  and end reason. Restart winmuse to pick up the fix.
+  and end reason. Restart animachina to pick up the fix.
 - **Every action returns `CANCELLED`.** Someone pressed ESC at the
   PC. Start a new operation with `operation_begin` — with the PC
   user's approval.
-- **The Settings window did not appear.** Run `winmuse.exe settings`
-  (from a repo checkout: `.\winmuse\target\release\winmuse.exe settings`),
-  or launch `winmuse.exe` again while it is resident.
+- **The Settings window did not appear.** Run `animachina.exe settings`
+  (from a repo checkout: `.\animachina\target\release\animachina.exe settings`),
+  or launch `animachina.exe` again while it is resident.
 
 ## Limitations
 
@@ -549,7 +549,7 @@ can stand in for it.
 ## Repository layout
 
 ```
-winmuse/   the Rust server (tray-resident, MCP over Streamable HTTP) + config example
+animachina/   the Rust server (tray-resident, MCP over Streamable HTTP) + config example
 client/    dependency-light Python client (stdlib only)
 judge/     optional screenshot judge
 server/    original Python implementation (reference only; see its README)

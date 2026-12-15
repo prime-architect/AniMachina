@@ -10,7 +10,7 @@ you do not fully control, and do not mistake it for the protected
 server.
 
 The supported server is the Rust implementation in
-[`../winmuse/`](../winmuse/) — tray-resident, with permission
+[`../animachina/`](../animachina/) — tray-resident, with permission
 profiles, an optional bearer token, an audit log, and a settings
 GUI. Its configuration example lives at
-[`../winmuse/config.example.toml`](../winmuse/config.example.toml).
+[`../animachina/config.example.toml`](../animachina/config.example.toml).

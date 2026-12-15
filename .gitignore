@@ -11,7 +11,7 @@ desktop.ini
 .vscode/
 *.pdb
 # Test artifacts and scratch (not part of the build)
-.winmuse-test/
+.animachina-test/
 patch_*.py
 probe_*.py
 fix_*.py
@@ -21,11 +21,13 @@ artifacts/
 *.bak
 *.orig
 *~
-winmuse-*-backup-*
+animachina-*-backup-*
 coverage/
 /*.png
 /*.exe
 CHANGES.md
 SANITIZATION-REPORT.md
 SECURITY.md
-winmuse-addendum-3.md
+animachina-addendum-3.md
+# Handoff working material (implementation prompt + design docs); never commit
+animachina-implementation-handoff/

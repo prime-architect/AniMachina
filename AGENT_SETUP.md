@@ -1,6 +1,6 @@
-# Installing winmuse — a guide for the AI agent
+# Installing animachina — a guide for the AI agent
 
-The user asked you to install winmuse. Do the work yourself; the
+The user asked you to install animachina. Do the work yourself; the
 user should only have to answer a few questions. Do not hand them a
 list of manual steps.
 
@@ -15,22 +15,22 @@ tailscale status         # Tailscale running and signed in?
 tailscale ip -4          # note the PC's tailnet address
 ```
 
-winmuse must end up running in the PC's **interactive desktop
+animachina must end up running in the PC's **interactive desktop
 session**. If you are installing through a remote shell (SSH lands
 in session 0, where the desktop is invisible), never launch
-`winmuse.exe` from that shell — use the logon task in step 4 to
+`animachina.exe` from that shell — use the logon task in step 4 to
 start it instead.
 
 ## 1. Build
 
 ```powershell
-cd winmuse
+cd animachina
 cargo build --release    # first build takes several minutes
 ```
 
 ## 2. Interview the user (ask; do not decide silently)
 
-winmuse has no silent default profile on purpose. Ask these
+animachina has no silent default profile on purpose. Ask these
 questions in plain language, in one short message:
 
 1. **How much may the agent do?**
@@ -62,13 +62,13 @@ questions in plain language, in one short message:
    it needs a **TypeSafe API key** (from console.typesafe.ai).
    Default is no; it can be enabled later at any time.
 
-If a config already exists at `%LOCALAPPDATA%\winmuse\config.toml`,
+If a config already exists at `%LOCALAPPDATA%\AniMachina\config.toml`,
 do not overwrite it silently: tell the user the current profile and
 ask whether to change anything.
 
 ## 3. Write the config
 
-Create `%LOCALAPPDATA%\winmuse\` if needed and write `config.toml`
+Create `%LOCALAPPDATA%\AniMachina\` if needed and write `config.toml`
 with the answers (omit blocks that do not apply):
 
 ```toml
@@ -121,7 +121,7 @@ is no server setting for it.
   `config.toml`, not into this repository, not into a script.
 - If the user has no TypeSafe key yet, point them at
   console.typesafe.ai and leave Jev off until they have one;
-  winmuse works fully without it.
+  animachina works fully without it.
 
 ## 4. Start it
 
@@ -129,15 +129,15 @@ Preferred (also covers remote-shell installs):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install-task.ps1
-Start-ScheduledTask -TaskName Winmuse
+Start-ScheduledTask -TaskName AniMachina
 ```
 
 If the user declined autostart and you are at the PC's own desktop,
-just launch `winmuse\target\release\winmuse.exe`.
+just launch `animachina\target\release\animachina.exe`.
 
 ## 5. Verify, then report
 
-1. On the PC, read `%LOCALAPPDATA%\winmuse\status.json`: `serving`
+1. On the PC, read `%LOCALAPPDATA%\AniMachina\status.json`: `serving`
    is true and `addr` is the tailnet address. Loopback-only
    at first is normal before Tailscale is ready; the server
    rebinds dual automatically when the tailnet address appears.
@@ -148,14 +148,14 @@ just launch `winmuse\target\release\winmuse.exe`.
    user** as proof, then `operation_end`.
 4. Report in a few lines: the endpoint address, the profile you
    set, whether a token is in use, and how to change things later
-   (run `winmuse.exe settings` — tabbed GUI; hover any control for its tooltip — or edit the config; it hot-reloads)
-   and how to stop it (`scripts\stop-winmuse.ps1`, or
+   (run `animachina.exe settings` — tabbed GUI; hover any control for its tooltip — or edit the config; it hot-reloads)
+   and how to stop it (`scripts\stop-animachina.ps1`, or
    `scripts\uninstall-task.ps1` to remove the logon task).
 
 ## 6. Test scaffolding
 
 The isolated test instance's scaffolding, data, and artifacts live in
-`.winmuse-test\` inside this repo (git-ignored). Test runs use that
+`.animachina-test\` inside this repo (git-ignored). Test runs use that
 folder - test port 18099 and a redirected localappdata profile - kept
 separate from the production server and the real profile. Do not
-recreate `E:\.winmuse-test`; the folder lives in the project now.
+recreate `E:\.animachina-test`; the folder lives in the project now.

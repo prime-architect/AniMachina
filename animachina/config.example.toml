@@ -1,7 +1,7 @@
-# winmuse server configuration — example
+# animachina server configuration — example
 #
-# Copy to:  %LOCALAPPDATA%\winmuse\config.toml
-# (override the location with the WINMUSE_CONFIG environment variable)
+# Copy to:  %LOCALAPPDATA%\AniMachina\config.toml
+# (override the location with the ANIMACHINA_CONFIG environment variable)
 #
 # There is NO default profile. If this file is missing or `profile`
 # is unset, the server starts in `observe` (read-only) and says so.
@@ -16,7 +16,7 @@ profile = "guided"
 # Bearer token (mandatory outside loopback-only mode, see
 # [server] below). Clients must send
 # "Authorization: Bearer <token>" (client.py: --token or the
-# WINMUSE_TOKEN environment variable). Without a token
+# ANIMACHINA_TOKEN environment variable). Without a token
 # the server refuses to serve. The Settings GUI can generate
 # one for you (32 random bytes, hex).
 # auth_token = "<random hex>"
@@ -57,7 +57,7 @@ require_local_arm = false
 
 [audit]
 # Append-only JSONL log of every tool call and its decision.
-# Location: %LOCALAPPDATA%\winmuse\audit.jsonl — never in temp.
+# Location: %LOCALAPPDATA%\AniMachina\audit.jsonl — never in temp.
 enabled = true
 frames_enabled = true
 frame_max_count = 400
@@ -72,7 +72,7 @@ default_method = "sendinput"
 # address exists. The dual bind lets local clients and
 # `tailscale serve` (which needs a loopback backend, e.g.
 # `tailscale serve --bg http://127.0.0.1:18081`) work without
-# giving up direct tailnet access. The WINMUSE_HOST / WINMUSE_PORT
+# giving up direct tailnet access. The ANIMACHINA_HOST / ANIMACHINA_PORT
 # environment variables override these, as do the Bind host / Port
 # fields in Settings (bind changes apply after Stop/Start server
 # in the tray, or a restart). Auto-detection only ever picks
@@ -106,7 +106,7 @@ enabled = false
 # User-presence handoff prompt at an operation's first input
 # tool call (click/drag/scroll/mouse_move/key_press/type_text/
 # paste_text/input_batch): when the PC user is active (idle
-# below the threshold), winmuse asks on screen whether to hand
+# below the threshold), animachina asks on screen whether to hand
 # over control. "auto" (default) prompts when active; "off"
 # never prompts (legacy behaviour). Shell-only operations
 # never prompt. No answer within the timeout proceeds
@@ -160,7 +160,7 @@ backend = "auto"
 [protected]
 # Walled garden (C9). Tier 0 (boot chain, recovery, live
  # registry hives, System Volume Information, paging files,
-# winmuse's own files) is never writable. Tier 1 (rest of
+# animachina's own files) is never writable. Tier 1 (rest of
  # %SystemRoot%, %ProgramFiles%, %ProgramData%, other users,' # profiles, credential stores) needs confirm_protected=true
  # per call and is audit-logged. Operator additions:
  # operator_tier0 = ["C:\\path\\never"]
