@@ -1501,7 +1501,7 @@ fn output_schema_for(name: &str) -> Option<std::sync::Arc<serde_json::Map<String
             ),
             Tool::new(
                 "delete_my_data",
-                "Delete all local winmuse data: the audit log and its frames, the captures cache, the recall index, the capability and model-usage caches, diagnostics bundles, and quarantined items. The config file (settings and keys) is preserved. Requires confirm: true and the local arm like other actions; refused under the observe profile. The deletion itself is written to the fresh audit log.",
+                "Delete all local AniMachina data: the audit log and its frames, the captures cache, the recall index, the capability and model-usage caches, diagnostics bundles, and quarantined items. The config file (settings and keys) is preserved. Requires confirm: true and the local arm like other actions; refused under the observe profile. The deletion itself is written to the fresh audit log.",
                 schema(json!({"type": "object", "properties": {
                     "confirm": {"type": "boolean", "default": false}},
                     "required": ["confirm"]})),
@@ -1972,7 +1972,7 @@ const INPUT_TOOLS: [&str; 15] = [
         // the agent's own screenshots, so without this the agent's
         // clicks in the top-right corner would land on the preview
         // itself — and the guided point check would see
-        // 'winmuse.exe' there and refuse.
+        // 'animachina.exe' there and refuse.
         let _pv_guard = if matches!(name, "click" | "drag" | "scroll") {
             Some(crate::preview::SuspendGuard::new(&self.shared))
         } else {
@@ -2055,7 +2055,7 @@ const INPUT_TOOLS: [&str; 15] = [
                         CallToolResult::error(vec![ContentBlock::text(
                             json!({
                                 "error": "user_declined_handoff",
-                                "detail": "The PC user declined the winmuse handoff prompt; no input was delivered. Non-input tools still work in this operation.",
+                                "detail": "The PC user declined the AniMachina handoff prompt; no input was delivered. Non-input tools still work in this operation.",
                                 "handoff_idle_seconds": outcome.idle_seconds,
                                 "handoff_prompt_shown": outcome.shown,
                                 "trigger_tool": trigger,
@@ -2138,7 +2138,7 @@ const INPUT_TOOLS: [&str; 15] = [
                         self.shared.control_release(session);
                         return with_code_block(
                             CallToolResult::success(vec![ContentBlock::text(format!(
-                                "ELEVATED_TARGET: '{proc_name}' runs at a higher Windows integrity level than winmuse; Windows would silently drop this input. Run winmuse elevated to drive it, or use a non-input read instead."
+                                "ELEVATED_TARGET: '{proc_name}' runs at a higher Windows integrity level than AniMachina; Windows would silently drop this input. Run animachina elevated to drive it, or use a non-input read instead."
                             ))]),
                             "error",
                         );
@@ -3785,7 +3785,7 @@ const INPUT_TOOLS: [&str; 15] = [
                                 "shell": shell,
                                 "pid": info.pid,
                             }),
-                            "winmuse",
+                            "animachina",
                             session,
                         );
                         text(info.to_json().to_string())
@@ -3844,7 +3844,7 @@ const INPUT_TOOLS: [&str; 15] = [
                                     cfg.profile.as_str(),
                                     "ok",
                                     &json!({"job_id": id, "label": label, "pid": info.pid}),
-                                    "winmuse",
+                                    "animachina",
                                     session,
                                 );
                                 text(info.to_json().to_string())
@@ -6910,7 +6910,7 @@ impl ServerHandler for CuServer {
         // from_build_env() would report rmcp's own name/version (the
         // env! macros expand in rmcp's crate), so set ours explicitly.
         let mut info = Implementation::default();
-        info.name = "winmuse".to_string();
+        info.name = "animachina".to_string();
         info.version = env!("CARGO_PKG_VERSION").to_string();
         config.server_info = info;
         config.instructions = Some(
@@ -7081,7 +7081,7 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
-/// Where to bind: WINMUSE_HOST/WINMUSE_PORT env, then the config's
+/// Where to bind: ANIMACHINA_HOST/ANIMACHINA_PORT env, then the config's
 /// [server] section, then the auto-detected tailnet address on the
 /// default port 18081 (loopback if no tailnet address exists).
 /// Loopback-only mode always binds 127.0.0.1. Disallowed hosts
@@ -7092,14 +7092,14 @@ pub fn detect_bind(cfg: &Config) -> (String, u16) {
 }
 
 /// Every address to bind, primary first. Loopback-only binds only
-/// 127.0.0.1. Otherwise the primary is WINMUSE_HOST, then the config
+/// 127.0.0.1. Otherwise the primary is ANIMACHINA_HOST, then the config
 /// host, then the auto tailnet address (loopback if none), and --
 /// unless serve_loopback is off or the primary already covers it --
 /// 127.0.0.1 is added second so local clients and `tailscale serve`
 /// work at the same time as direct tailnet access. Binding 0.0.0.0
 /// already covers loopback, so no second entry is added for it.
 pub fn detect_binds(cfg: &Config) -> Vec<(String, u16)> {
-    let port = std::env::var("WINMUSE_PORT")
+    let port = std::env::var("ANIMACHINA_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .or(cfg.server_port)
@@ -7107,7 +7107,7 @@ pub fn detect_binds(cfg: &Config) -> Vec<(String, u16)> {
     if cfg.loopback_only {
         return vec![("127.0.0.1".to_string(), port)];
     }
-    let env_host = std::env::var("WINMUSE_HOST").ok().filter(|h| !h.is_empty());
+    let env_host = std::env::var("ANIMACHINA_HOST").ok().filter(|h| !h.is_empty());
     let explicit = env_host.is_some() || cfg.server_host.is_some();
     let mut host = env_host
         .or_else(|| cfg.server_host.clone())
@@ -7124,7 +7124,7 @@ pub fn detect_binds(cfg: &Config) -> Vec<(String, u16)> {
         let is_tailnet = matches!(o, Ok(o) if o[0] == 100 && (64..=127).contains(&o[1]));
         if !is_tailnet {
             tracing::warn!(
-                "binding explicitly requested host '{host}': this exposes winmuse beyond the tailnet; the bearer token still applies"
+                "binding explicitly requested host '{host}': this exposes AniMachina beyond the tailnet; the bearer token still applies"
             );
         }
     }
@@ -7319,7 +7319,7 @@ fn public_base_url(cfg: &Config) -> String {
     if let Some(dns) = tailnet_dns_name() {
         return format!("https://{dns}");
     }
-    let port = std::env::var("WINMUSE_PORT")
+    let port = std::env::var("ANIMACHINA_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .or(cfg.server_port)
@@ -7422,7 +7422,7 @@ async fn http_protected_resource_metadata(
         "authorization_servers": [public_base_url(&cfg)],
         "scopes_supported": crate::oauth::SCOPES_SUPPORTED,
         "bearer_methods_supported": ["header"],
-        "resource_name": "winmuse",
+        "resource_name": "animachina",
     }))
 }
 
@@ -7635,9 +7635,9 @@ async fn http_oauth_authorize_form(
         )
     };
     let body = format!(
-        "<!DOCTYPE html><html><head><title>winmuse authorization</title></head><body>\
+        "<!DOCTYPE html><html><head><title>animachina authorization</title></head><body>\
          <h1>Authorize MCP client</h1>\
-         <p><strong>{}</strong> is asking to control this PC through winmuse.</p>\
+         <p><strong>{}</strong> is asking to control this PC through AniMachina.</p>\
          <form method=\"post\" action=\"/oauth/authorize\">\
          {} {} {} {} {} {} {}\
          <p>Access level for this client:</p>{}\
@@ -7887,7 +7887,7 @@ fn tailnet_dns_name_wait() -> Option<String> {
 /// run; clients re-initialize after a stop/start).
 pub fn build_router(shared: Arc<Shared>, host: &str, port: u16) -> axum::Router {
     let mut http_config = StreamableHttpServerConfig::default();
-    // rmcp defaults Host validation to loopback only; winmuse is
+    // rmcp defaults Host validation to loopback only; animachina is
     // meant to be reachable at the tailnet address and, via
     // `tailscale serve`, at its public DNS name.
     let public_host = shared
@@ -7950,7 +7950,7 @@ mod fg_tests {
         let cfg = crate::config::Config::default();
         let shared = std::sync::Arc::new(crate::state::Shared::new(
             cfg.clone(),
-            std::env::temp_dir().join(format!("winmuse-op-test-{}.jsonl", std::process::id())),
+            std::env::temp_dir().join(format!("animachina-op-test-{}.jsonl", std::process::id())),
         ));
         let server = CuServer { shared: shared.clone() };
         shared.touch_session_at(
@@ -8287,7 +8287,7 @@ fn path_size(path: &std::path::Path) -> (u64, u64) {
     (bytes, files)
 }
 
-/// Byte footprint of every winmuse-owned data area. The config
+/// Byte footprint of every animachina-owned data area. The config
 /// file is reported but never counted as deletable data.
 fn data_footprint(audit_path: &std::path::PathBuf) -> Value {
     let data = crate::config::data_dir();

@@ -1,5 +1,5 @@
-//! The settings window (`winmuse settings`): an egui form over
-//! `%LOCALAPPDATA%\winmuse\config.toml`. The resident process
+//! The settings window (`animachina settings`): an egui form over
+//! `%LOCALAPPDATA%\AniMachina\config.toml`. The resident process
 //! hot-reloads whatever this writes — no IPC, and this window can
 //! crash or close without touching the server. Jev settings are
 //! deliberately NOT here: the judge runs on the agent machine.
@@ -137,7 +137,7 @@ struct Txt {
 }
 
 const JA: Txt = Txt {
-    window_title: "winmuse 設定",
+    window_title: "AniMachina 設定",
     welcome: "ようこそ。最初に権限プロファイルを選んで保存してください。選ぶまでは読み取り専用（observe）で動きます。",
     status_serving: "常駐プロセス: 応答中（{} ・ プロファイル {} ・ 状態 {}）",
     status_stopped: "常駐プロセス: 起動していますがサーバー停止中（プロファイル {}）",
@@ -233,7 +233,7 @@ const JA: Txt = Txt {
     tab_cloud: "クラウドモデル",
     tab_privacy: "プライバシーと監査",
     tab_advanced: "詳細設定",
-    input_hint_banner: "Hint banner while winmuse uses mouse & keyboard",
+    input_hint_banner: "Hint banner while animachina uses mouse & keyboard",
     save: "保存",
     close: "閉じる",
     saved_ok: "保存しました。数秒で常駐プロセスに自動反映されます。",
@@ -241,7 +241,7 @@ const JA: Txt = Txt {
 };
 
 const EN: Txt = Txt {
-    window_title: "winmuse Settings",
+    window_title: "AniMachina Settings",
     welcome: "Welcome. Choose a permission profile and save. Until you do, the server runs read-only (observe).",
     status_serving: "Resident: serving ({} - profile {} - state {})",
     status_stopped: "Resident: running, but the server is stopped (profile {})",
@@ -325,7 +325,7 @@ const EN: Txt = Txt {
     overlay_heading: "Overlay",
     overlay_enable: "Show the operation overlay (glow frame)",
     operating_popup: "Operating popup while a task runs",
-    input_hint_banner: "Hint banner while winmuse uses mouse & keyboard",
+    input_hint_banner: "Hint banner while animachina uses mouse & keyboard",
     tab_general: "General",
     tab_profiles: "Profiles & Access",
     tab_control: "Control & Presence",
@@ -367,7 +367,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
     eframe::run_native(
-        "winmuse settings",
+        "animachina settings",
         options,
         Box::new(|cc| {
             install_fonts(&cc.egui_ctx);
@@ -607,27 +607,27 @@ fn section_subtitle(tab: SettingsTab) -> &'static str {
         }
         (SettingsTab::General, true) => "サーバーの識別、バインド、接続トークン。",
         (SettingsTab::Profiles, false) => {
-            "Choose what winmuse may do, and which apps it may touch."
+            "Choose what animachina may do, and which apps it may touch."
         }
         (SettingsTab::Profiles, true) => {
-            "winmuse に許可する操作と、触れてよいアプリを選びます。"
+            "animachina に許可する操作と、触れてよいアプリを選びます。"
         }
         (SettingsTab::Control, false) => {
-            "Manage how winmuse requests and maintains control during operations."
+            "Manage how animachina requests and maintains control during operations."
         }
         (SettingsTab::Control, true) => "操作中の制御の要求と維持の方法を管理します。",
         (SettingsTab::Overlay, false) => {
-            "The glow, banner, and preview that show winmuse at work."
+            "The glow, banner, and preview that show animachina at work."
         }
         (SettingsTab::Overlay, true) => {
-            "winmuse の動作を示すグロー、バナー、プレビュー。"
+            "animachina の動作を示すグロー、バナー、プレビュー。"
         }
         (SettingsTab::Cloud, false) => {
             "Optional cloud models that help with hard screen elements."
         }
         (SettingsTab::Cloud, true) => "難しい画面要素を助ける任意のクラウドモデル。",
-        (SettingsTab::Privacy, false) => "What winmuse records, and how long it keeps it.",
-        (SettingsTab::Privacy, true) => "winmuse が記録する内容と、その保持期間。",
+        (SettingsTab::Privacy, false) => "What animachina records, and how long it keeps it.",
+        (SettingsTab::Privacy, true) => "animachina が記録する内容と、その保持期間。",
         (SettingsTab::Advanced, false) => "File roots, input methods, and transfer tuning.",
         (SettingsTab::Advanced, true) => "ファイルルート、入力方式、転送の調整。",
     }
@@ -2273,7 +2273,7 @@ impl eframe::App for SettingsApp {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 9.0, egui::Color32::from_rgb(59, 130, 246));
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "W", egui::FontId::new(19.0, egui::FontFamily::Proportional), egui::Color32::WHITE);
-                ui.label(egui::RichText::new("winmuse").size(17.0).color(egui::Color32::from_rgb(159, 176, 193)));
+                ui.label(egui::RichText::new("AniMachina").size(17.0).color(egui::Color32::from_rgb(159, 176, 193)));
             });
             ui.add_space(16.0);
             for sec in SECTIONS {

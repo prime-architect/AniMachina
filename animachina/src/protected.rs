@@ -345,7 +345,7 @@ mod tests {
             local_appdata: r"c:\users\alice\appdata\local".into(),
             username: "alice".into(),
             volumes: vec![r"c:\".into(), r"d:\".into()],
-            own_files: vec![r"e:\bin\winmuse.exe".into()],
+            own_files: vec![r"e:\bin\animachina.exe".into()],
             operator_t0: vec![],
             operator_t1: vec![r"c:\data\keep".into()],
         }
@@ -364,7 +364,7 @@ mod tests {
         assert_eq!(t(r"D:\hiberfil.sys"), Tier::Tier0);
         assert_eq!(t(r"E:\System Volume Information\restore\file.dat"), Tier::Tier0);
         assert_eq!(t(r"C:\Recovery\WinRE\winre.wim"), Tier::Tier0);
-        assert_eq!(t(r"E:\bin\winmuse.exe"), Tier::Tier0);
+        assert_eq!(t(r"E:\bin\animachina.exe"), Tier::Tier0);
         assert_eq!(t(r"C:\EFI\Microsoft\Boot\BCD"), Tier::Tier0);
         assert_eq!(t(r"C:\Users\alice\Documents\f.txt"), Tier::None);
         assert_eq!(t(r"C:\Users\bob\Documents\f.txt"), Tier::Tier1);

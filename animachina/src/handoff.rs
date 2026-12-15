@@ -1,7 +1,7 @@
 ﻿//! User-presence handoff prompt (first-input gate).
 //!
-//! When winmuse is about to deliver its first input of an
-//! operation and the PC user is present and active, a winmuse
+//! When animachina is about to deliver its first input of an
+//! operation and the PC user is present and active, a animachina
 //! prompt window asks on screen whether to hand control over.
 //! Approval or timeout proceeds; an explicit Cancel fails the
 //! input call with a typed error and marks the operation
@@ -240,7 +240,7 @@ fn run_prompt(timeout: Duration) -> (HandoffAnswer, bool) {
             Ok(m) => HINSTANCE(m.0),
             Err(_) => return (HandoffAnswer::Timeout, false),
         };
-        let class_name = windows::core::w!("WinmuseHandoffPrompt");
+        let class_name = windows::core::w!("AniMachinaHandoffPrompt");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),
@@ -456,7 +456,7 @@ unsafe fn paint(hwnd: HWND, st: &PromptState) {
     let btn = make_font(16, 700);
     let old = SelectObject(dc, HGDIOBJ(heading.0));
     let _ = SetTextColor(dc, COLORREF(0x00FFFFFF));
-    draw_centered(dc, "winmuse is about to take control", cx, card.top + 24);
+    draw_centered(dc, "animachina is about to take control", cx, card.top + 24);
     let _ = SelectObject(dc, old);
     let old = SelectObject(dc, HGDIOBJ(body.0));
     let _ = SetTextColor(dc, COLORREF(0x00CCC0B8));

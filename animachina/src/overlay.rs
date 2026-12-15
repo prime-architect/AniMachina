@@ -11,7 +11,7 @@
 //! function of the distance to the nearest screen edge. The buffer
 //! is straight-alpha RGBA; it is premultiplied only when presented
 //! through UpdateLayeredWindow. A preview PNG of each mode is
-//! saved under %TEMP%\winmuse\. The controlling session is named
+//! saved under %TEMP%\animachina\. The controlling session is named
 //! in tray text, never on screen.
 
 use std::sync::Arc;
@@ -59,7 +59,7 @@ fn frame_color(mode: OverlayMode) -> (u8, u8, u8) {
 }
 
 /// Render the full-screen overlay bitmap (straight RGBA) for a mode,
-/// and save a preview PNG under %TEMP%\winmuse\.
+/// and save a preview PNG under %TEMP%\animachina\.
 fn render_bitmap(mode: OverlayMode, w: i32, h: i32) -> Vec<u8> {
     let mut buf = vec![0u8; (w * h * 4) as usize];
     let (fr, fg, fb) = frame_color(mode);
@@ -90,7 +90,7 @@ fn render_bitmap(mode: OverlayMode, w: i32, h: i32) -> Vec<u8> {
     }
 
     // preview copy for the owner / for muse to show what it looks like
-    let dir = std::env::temp_dir().join("winmuse");
+    let dir = std::env::temp_dir().join("animachina");
     if std::fs::create_dir_all(&dir).is_ok() {
         if let Some(img) = image::RgbaImage::from_raw(w as u32, h as u32, buf.clone()) {
             let _ = img.save(dir.join(format!("cu-overlay-preview-{}.png", mode.as_str())));
@@ -447,7 +447,7 @@ fn run(shared: Arc<Shared>) {
             Err(_) => return,
         }
     };
-    let class_name = windows::core::w!("WinmuseOverlay");
+    let class_name = windows::core::w!("AniMachinaOverlay");
     unsafe {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -482,7 +482,7 @@ fn run(shared: Arc<Shared>) {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(popup_wndproc),
             hInstance: hinst,
-            lpszClassName: windows::core::w!("WinmuseOperatingPopup"),
+            lpszClassName: windows::core::w!("AniMachinaOperatingPopup"),
             hbrBackground: CreateSolidBrush(COLORREF(0x30241F)),
             ..Default::default()
         };
@@ -491,8 +491,8 @@ fn run(shared: Arc<Shared>) {
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
         CreateWindowExW(
             exstyle_pop,
-            windows::core::w!("WinmuseOperatingPopup"),
-            windows::core::w!("winmuse operating"),
+            windows::core::w!("AniMachinaOperatingPopup"),
+            windows::core::w!("animachina operating"),
             WS_POPUP,
             0,
             0,
@@ -510,7 +510,7 @@ fn run(shared: Arc<Shared>) {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(popup_wndproc),
             hInstance: hinst,
-            lpszClassName: windows::core::w!("WinmuseHintBanner"),
+            lpszClassName: windows::core::w!("AniMachinaHintBanner"),
             hbrBackground: CreateSolidBrush(COLORREF(0x30241F)),
             ..Default::default()
         };
@@ -519,8 +519,8 @@ fn run(shared: Arc<Shared>) {
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
         CreateWindowExW(
             exstyle_ban,
-            windows::core::w!("WinmuseHintBanner"),
-            windows::core::w!("winmuse hint"),
+            windows::core::w!("AniMachinaHintBanner"),
+            windows::core::w!("animachina hint"),
             WS_POPUP,
             0,
             0,
@@ -813,7 +813,7 @@ fn run(shared: Arc<Shared>) {
                 let hk = read_cfg(&shared).operator_hotkey.clone();
                 let hk_disp = format_hotkey_display(&hk);
                 let line1 =
-                    "winmuse is using your mouse & keyboard \u{2014} Press ESC to cancel".to_string();
+                    "animachina is using your mouse & keyboard \u{2014} Press ESC to cancel".to_string();
                 let mut text = line1.clone();
                 if !hk_disp.is_empty() {
                     text = format!("{line1} \u{2022} {hk_disp} to pause");

@@ -1,5 +1,5 @@
-//! Server configuration: `%LOCALAPPDATA%\winmuse\config.toml`
-//! (override with the WINMUSE_CONFIG environment variable).
+//! Server configuration: `%LOCALAPPDATA%\AniMachina\config.toml`
+//! (override with the ANIMACHINA_CONFIG environment variable).
 //!
 //! There is NO silent default profile: a missing file or an unset
 //! `profile` means the server runs in `observe` and says so. The
@@ -622,8 +622,19 @@ struct RawBrowserPolicy {
     mode: Option<String>,
 }
 
-/// The winmuse data directory: %LOCALAPPDATA%\winmuse.
+/// The AniMachina data directory: %LOCALAPPDATA%\AniMachina.
 pub fn data_dir() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        PathBuf::from(local).join("AniMachina")
+    } else if let Ok(home) = std::env::var("USERPROFILE") {
+        PathBuf::from(home).join("AppData").join("Local").join("AniMachina")
+    } else {
+        PathBuf::from("AniMachina")
+    }
+}
+
+/// Legacy winmuse data directory (pre-rebrand installs).
+pub fn legacy_data_dir() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         PathBuf::from(local).join("winmuse")
     } else if let Ok(home) = std::env::var("USERPROFILE") {
@@ -633,8 +644,39 @@ pub fn data_dir() -> PathBuf {
     }
 }
 
+/// One-time first-run import from a legacy winmuse install: when the
+/// AniMachina data dir is absent and the winmuse one exists, copy the
+/// config, audit log, OAuth registrations, and token store across
+/// (as files; contents are never read or printed). No-op afterwards.
+pub fn import_legacy_data_once() {
+    if std::env::var("ANIMACHINA_CONFIG").is_ok() {
+        return;
+    }
+    let dir = data_dir();
+    if dir.exists() {
+        return;
+    }
+    let legacy = legacy_data_dir();
+    if !legacy.is_dir() {
+        return;
+    }
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        tracing::warn!("legacy data import: cannot create {}: {e}", dir.display());
+        return;
+    }
+    for name in ["config.toml", "audit.jsonl", "oauth.toml", "tokens.toml"] {
+        let src = legacy.join(name);
+        if src.is_file() {
+            if let Err(e) = std::fs::copy(&src, dir.join(name)) {
+                tracing::warn!("legacy data import: cannot copy {name}: {e}");
+            }
+        }
+    }
+    tracing::info!("imported legacy winmuse data into {}", dir.display());
+}
+
 pub fn config_path() -> PathBuf {
-    if let Ok(p) = std::env::var("WINMUSE_CONFIG") {
+    if let Ok(p) = std::env::var("ANIMACHINA_CONFIG") {
         PathBuf::from(p)
     } else {
         data_dir().join("config.toml")
@@ -1086,7 +1128,7 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
         out
     };
     let mut out = String::new();
-    out.push_str("# winmuse configuration\n");
+    out.push_str("# animachina configuration\n");
     out.push_str("# Written by the settings GUI; the resident process hot-reloads this file.\n\n");
     out.push_str(&format!("profile = \"{}\"\n", cfg.profile.as_str()));
     if let Some(t) = &cfg.auth_token {
@@ -1347,7 +1389,7 @@ mod tests {
     #[test]
     fn save_load_roundtrip_preserves_escalation() {
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("winmuse-cfg-test-{}.toml", std::process::id()));
+        let path = dir.join(format!("animachina-cfg-test-{}.toml", std::process::id()));
         let mut cfg = Config::default();
         cfg.auth_token = Some("test-token-123".to_string());
         cfg.escalation_enabled = true;
@@ -1380,7 +1422,7 @@ mod tests {
     #[test]
     fn legacy_escalation_key_names_still_load() {
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("winmuse-cfg-legacy-{}.toml", std::process::id()));
+        let path = dir.join(format!("animachina-cfg-legacy-{}.toml", std::process::id()));
         std::fs::write(&path, "[escalation]\ndecision_model = \"dec/old\"\nimage_decision_model = \"dec/imgold\"\nassist_trimming = true\ndecision_fallbacks = [{ model = \"fb/old\", endpoint = \"\", custom = false }]\n").unwrap();
         let loaded = load(&path).expect("legacy config must parse");
         assert_eq!(loaded.escalation_decision_model, "dec/old");
@@ -1432,7 +1474,7 @@ mod browser_policy_tests {
     #[test]
     fn browser_policies_roundtrip() {
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("winmuse-cfg-policy-{}.toml", std::process::id()));
+        let path = dir.join(format!("animachina-cfg-policy-{}.toml", std::process::id()));
         let mut cfg = Config::default();
         cfg.browser_policies.push(BrowserPolicy {
             browser: "Chrome".to_string(),
@@ -1458,7 +1500,7 @@ mod fb_custom_tests {
         // endpoint: set endpoint = custom, empty = inherit. This
         // preserves pre-toggle behavior exactly.
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("winmuse-cfg-fbcustom-{}.toml", std::process::id()));
+        let path = dir.join(format!("animachina-cfg-fbcustom-{}.toml", std::process::id()));
         std::fs::write(
             &path,
             "[escalation]\nvision_fallbacks = [{ model = \"fb/a\", endpoint = \"http://127.0.0.1:9/v1\" }, { model = \"fb/b\", endpoint = \"\" }]\n",
@@ -1482,7 +1524,7 @@ mod fb_position_tests {
         // indices never shift across a save (keys are stored by
         // row position in Credential Manager).
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("winmuse-cfg-fbpos-{}.toml", std::process::id()));
+        let path = dir.join(format!("animachina-cfg-fbpos-{}.toml", std::process::id()));
         let mut cfg = Config::default();
         cfg.escalation_vision_fallbacks = vec![
             EscalationFallback {
@@ -1512,7 +1554,7 @@ mod handoff_config_tests {
 
     fn write_tmp(name: &str, text: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "winmuse-cfg-handoff-{}-{}.toml",
+            "animachina-cfg-handoff-{}-{}.toml",
             name,
             std::process::id()
         ));

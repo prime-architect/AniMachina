@@ -1478,7 +1478,7 @@ mod op_tests {
         let mut cfg = crate::config::Config::default();
         cfg.require_local_arm = false;
         cfg.control_idle_s = 5;
-        Shared::new(cfg, std::env::temp_dir().join(format!("winmuse-op-test-{}.jsonl", std::process::id())))
+        Shared::new(cfg, std::env::temp_dir().join(format!("animachina-op-test-{}.jsonl", std::process::id())))
     }
 
     fn touch_at(s: &Shared, session: &str, at: Instant) {

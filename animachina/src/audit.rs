@@ -1,5 +1,5 @@
 //! Append-only audit log: one JSONL line per tool call at
-//! `%LOCALAPPDATA%\winmuse\audit.jsonl` (never in temp — an audit
+//! `%LOCALAPPDATA%\AniMachina\audit.jsonl` (never in temp — an audit
 //! trail Disk Cleanup can erase is not an audit trail).
 //!
 //! `type_text` and `set_element_value` are logged as length + a
@@ -467,9 +467,9 @@ pub fn export_html(
         ));
     }
     let head = r#"<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>winmuse audit replay</title>
+<html><head><meta charset="utf-8"><title>animachina audit replay</title>
 <style>body{font-family:system-ui,sans-serif;margin:2rem;background:#0b1220;color:#e5e7eb}section{border-top:1px solid #334155;padding:1rem 0}h2{font-size:1rem}.dec{color:#93c5fd}.args{font-family:ui-monospace,monospace;font-size:.8rem;color:#9ca3af;word-break:break-all}.pair{display:flex;gap:1rem;flex-wrap:wrap}figure{margin:0}figcaption{font-size:.8rem;color:#9ca3af}img{max-width:480px;border:1px solid #334155}.missing{color:#f87171}</style>
-</head><body><h1>winmuse audit replay</h1>"#;
+</head><body><h1>animachina audit replay</h1>"#;
     let html = format!("{head}{rows}</body></html>");
     let parent = log_path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let out = parent.join(out_name);
@@ -486,7 +486,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir()
-            .join(format!("winmuse-audit-test-{}-{tag}", std::process::id()));
+            .join(format!("animachina-audit-test-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn review_session_scopes_and_counts() {
-        let dir = std::env::temp_dir().join(format!("winmuse-audit-review-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("animachina-audit-review-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("audit.jsonl");
         let args = json!({"target": "invoice"});

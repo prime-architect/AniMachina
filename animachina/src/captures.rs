@@ -353,7 +353,7 @@ mod tests {
 
     fn temp_cache(tag: &str) -> (CaptureCache, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "winmuse-captures-test-{tag}-{}",
+            "animachina-captures-test-{tag}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -458,7 +458,7 @@ mod frame_tests {
     #[test]
     fn frame_expiry_and_cross_id_lookup() {
         let dir = std::env::temp_dir().join(format!(
-            "winmuse-captures-frame-test-{}",
+            "animachina-captures-frame-test-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

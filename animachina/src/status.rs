@@ -1,5 +1,5 @@
 //! status.json: the resident process's heartbeat file at
-//! `%LOCALAPPDATA%\winmuse\status.json`, read by the settings GUI
+//! `%LOCALAPPDATA%\AniMachina\status.json`, read by the settings GUI
 //! to show server state. Rewritten whenever anything it reports
 //! changes, and at least every 30 s as a liveness signal.
 

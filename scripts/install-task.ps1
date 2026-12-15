@@ -1,14 +1,14 @@
-# Registers the Winmuse logon task: winmuse starts (tray-resident)
+# Registers the AniMachina logon task: animachina starts (tray-resident)
 # when the user logs on, in the interactive session.
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File scripts\install-task.ps1
-#         ... -ExePath "C:\path\to\winmuse.exe"
+#         ... -ExePath "C:\path\to\animachina.exe"
 param(
-    [string]$ExePath = (Join-Path $PSScriptRoot "..\winmuse\target\release\winmuse.exe")
+    [string]$ExePath = (Join-Path $PSScriptRoot "..\animachina\target\release\animachina.exe")
 )
 $ErrorActionPreference = "Stop"
 $ExePath = [IO.Path]::GetFullPath($ExePath)
-if (-not (Test-Path $ExePath)) { throw "winmuse.exe not found: $ExePath (build it first: cargo build --release)" }
+if (-not (Test-Path $ExePath)) { throw "animachina.exe not found: $ExePath (build it first: cargo build --release)" }
 $action = New-ScheduledTaskAction -Execute $ExePath
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
@@ -19,12 +19,12 @@ $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) 
 $runLevel = "Highest"
 try {
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
-    Register-ScheduledTask -TaskName "Winmuse" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+    Register-ScheduledTask -TaskName "AniMachina" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 } catch {
     $runLevel = "Limited (fallback: re-run this script from an elevated PowerShell for Highest)"
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName "Winmuse" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+    Register-ScheduledTask -TaskName "AniMachina" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
     Write-Warning "Could not register the task at Highest run level ($($_.Exception.Message)). Registered at Limited instead."
 }
-Write-Host "Task 'Winmuse' registered ($runLevel) -> $ExePath"
-Write-Host "It will start at the next logon. To start it now: Start-ScheduledTask -TaskName Winmuse"
+Write-Host "Task 'AniMachina' registered ($runLevel) -> $ExePath"
+Write-Host "It will start at the next logon. To start it now: Start-ScheduledTask -TaskName AniMachina"

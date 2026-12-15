@@ -241,6 +241,8 @@ fn enqueue_event(shared: &Arc<Shared>, sid: &str, params: Value) {
             }
             let mut failed = false;
             for params in seq {
+                // "winmuse/event" is protocol-pinned (pre-rebrand name);
+                // subscribed clients match on it. Do not rename.
                 let notif = rmcp::model::ServerNotification::CustomNotification(
                     rmcp::model::CustomNotification::new(
                         "winmuse/event",

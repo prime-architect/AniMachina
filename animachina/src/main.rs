@@ -1,20 +1,20 @@
 #![recursion_limit = "512"]
 
-//! winmuse: Computer Use MCP server for Windows.
+//! animachina: Computer Use MCP server for Windows.
 //!
 //! One binary, two faces:
-//!   winmuse            the resident process (MCP server + tray icon
+//!   animachina            the resident process (MCP server + tray icon
 //!                      + operation overlay), single-instance
-//!   winmuse settings   the settings window (separate process)
+//!   animachina settings   the settings window (separate process)
 //!
 //! The server binds to this PC's tailnet address (auto-detected,
 //! config-overridable) on port 18081. Configuration lives in
-//! %LOCALAPPDATA%\winmuse\config.toml and hot-reloads; with no
+//! %LOCALAPPDATA%\AniMachina\config.toml and hot-reloads; with no
 //! config the server runs read-only in the `observe` profile.
 
 // Built for the Windows (GUI) subsystem so the resident process
 // shows no console window on the desktop. Diagnostics therefore go
-// to a log file (%LOCALAPPDATA%\winmuse\winmuse.log), not stdout.
+// to a log file (%LOCALAPPDATA%\AniMachina\animachina.log), not stdout.
 #![windows_subsystem = "windows"]
 
 mod audit;
@@ -90,7 +90,7 @@ fn signal_open_settings() {
         if let Ok(ev) = OpenEventW(
             EVENT_MODIFY_STATE,
             false,
-            windows::core::w!("Local\\winmuse-open-settings"),
+            windows::core::w!("Local\\AniMachina-open-settings"),
         ) {
             let _ = SetEvent(ev);
             let _ = CloseHandle(ev);
@@ -116,7 +116,7 @@ fn spawn_open_settings_listener() {
             None,
             true,
             false,
-            windows::core::w!("Local\\winmuse-open-settings"),
+            windows::core::w!("Local\\AniMachina-open-settings"),
         ) {
             Ok(e) => e,
             Err(_) => return,
@@ -134,7 +134,7 @@ fn spawn_open_settings_listener() {
 /// Tailscale adapter, and never rebind when it appears.
 fn explicit_host_configured(cfg: &config::Config) -> bool {
     cfg.server_host.is_some()
-        || std::env::var("WINMUSE_HOST")
+        || std::env::var("ANIMACHINA_HOST")
             .map(|v| !v.is_empty())
             .unwrap_or(false)
 }
@@ -193,7 +193,7 @@ async fn supervise(shared: Arc<state::Shared>) {
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 } else {
                     let mut binds = server::detect_binds(&cfg);
-                    // Logon race: winmuse can start before the
+                    // Logon race: animachina can start before the
                     // Tailscale adapter is up. Binds are computed
                     // once per start, so wait briefly for the
                     // adapter instead of locking into loopback-only
@@ -230,7 +230,7 @@ async fn supervise(shared: Arc<state::Shared>) {
                         match tokio::net::TcpListener::bind(format!("{host}:{port}")).await {
                             Ok(listener) => {
                                 let app = server::build_router(shared.clone(), host, *port);
-                                tracing::info!("winmuse serving on http://{host}:{port}/mcp");
+                                tracing::info!("animachina serving on http://{host}:{port}/mcp");
                                 addrs.push(format!("http://{host}:{port}/mcp"));
                                 handles.push(tokio::spawn(async move {
                                     let _ = axum::serve(listener, app).await;
@@ -267,7 +267,7 @@ async fn supervise(shared: Arc<state::Shared>) {
                 active_binds.clear();
                 shared.control.running.store(false, Ordering::Relaxed);
                 *shared.listen.write().unwrap() = None;
-                tracing::info!("winmuse serving stopped");
+                tracing::info!("animachina serving stopped");
             }
             _ => {}
         }
@@ -284,11 +284,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
     }
+    // One-time import from a legacy winmuse install (no-op once the
+    // AniMachina data dir exists; tracing not yet initialized here).
+    config::import_legacy_data_once();
     if std::env::args().any(|a| a == "settings") {
         // Single settings window: a second launch focuses
         // the open window and exits.
         let _settings_mutex = unsafe {
-            CreateMutexW(None, true, windows::core::w!("Local\\winmuse-settings-window"))
+            CreateMutexW(None, true, windows::core::w!("Local\\AniMachina-settings-window"))
         };
         if unsafe { GetLastError() } == WIN32_ERROR(183) {
             focus_settings_window();
@@ -303,11 +306,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     crate::escalation::ensure_winrt_main_thread();
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "winmuse=info,rmcp=warn".into());
+        .unwrap_or_else(|_| "animachina=info,rmcp=warn".into());
     let log_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(config::data_dir().join("winmuse.log"));
+        .open(config::data_dir().join("animachina.log"));
     match log_file {
         Ok(f) => {
             tracing_subscriber::fmt()
@@ -322,7 +325,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Single instance: a second launch just asks the running
     // instance to open Settings, then exits.
-    let _mutex = unsafe { CreateMutexW(None, true, windows::core::w!("Local\\winmuse-resident")) };
+    let _mutex = unsafe { CreateMutexW(None, true, windows::core::w!("Local\\AniMachina-resident")) };
     if unsafe { GetLastError() } == WIN32_ERROR(183) {
         // ERROR_ALREADY_EXISTS
         signal_open_settings();

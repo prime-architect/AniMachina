@@ -10,7 +10,7 @@
 //! discarded; the API key lives under the escalation credential
 //! target and never approaches the audit log.
 //!
-//! Grounding stays in winmuse: local UIA/OCR return measured
+//! Grounding stays in animachina: local UIA/OCR return measured
 //! coordinates and text. The vision slot is the hard-read
 //! escalation for `find_text` misses (documents included); the
 //! image decision slot's box questions are the grounding fallback
@@ -304,10 +304,10 @@ pub fn slot_endpoint(cfg: &Config, kind: SlotKind) -> String {
 /// Credential Manager target for a slot's own API key.
 pub fn slot_cred_target(kind: SlotKind) -> &'static str {
     match kind {
-        SlotKind::Vision => "winmuse-escalation-api-vision",
-        SlotKind::DecisionText => "winmuse-escalation-api-decision",
-        SlotKind::DecisionImage => "winmuse-escalation-api-decision-image",
-        SlotKind::Embedding => "winmuse-escalation-api-embedding",
+        SlotKind::Vision => "animachina-escalation-api-vision",
+        SlotKind::DecisionText => "animachina-escalation-api-decision",
+        SlotKind::DecisionImage => "animachina-escalation-api-decision-image",
+        SlotKind::Embedding => "animachina-escalation-api-embedding",
     }
 }
 
@@ -493,7 +493,7 @@ pub fn endpoint_host(cfg: &Config) -> String {
 
 // --- API key in Windows Credential Manager (escalation target) ---
 
-const CRED_TARGET: &str = "winmuse-escalation-api";
+const CRED_TARGET: &str = "animachina-escalation-api";
 
 pub fn cred_get_named(target_name: &str) -> Option<String> {
     use windows::Win32::Security::Credentials::{
@@ -3251,8 +3251,8 @@ mod tests {
         assert_eq!(chain[1].base, "http://127.0.0.1:9/v1");
         assert_eq!(chain[2].cred_index, 2);
         assert_eq!(chain[2].base, provider_base(&cfg));
-        assert_eq!(entry_cred_target(SlotKind::Vision, 0), "winmuse-escalation-api-vision");
-        assert_eq!(entry_cred_target(SlotKind::Vision, 2), "winmuse-escalation-api-vision-f2");
+        assert_eq!(entry_cred_target(SlotKind::Vision, 0), "animachina-escalation-api-vision");
+        assert_eq!(entry_cred_target(SlotKind::Vision, 2), "animachina-escalation-api-vision-f2");
         // Empty primary with a fallback still forms a chain.
         let mut cfg2 = Config::default();
         cfg2.escalation_embedding_fallbacks = vec![crate::config::EscalationFallback {

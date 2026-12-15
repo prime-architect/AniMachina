@@ -82,6 +82,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "animachina"
+version = "1.2.1"
+dependencies = [
+ "arboard",
+ "axum",
+ "base64 0.22.1",
+ "eframe",
+ "image",
+ "rand 0.8.8",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "windows",
+ "windows-future",
+]
+
+[[package]]
 name = "arboard"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3573,28 +3595,6 @@ dependencies = [
  "web-time",
  "windows-sys 0.52.0",
  "xkbcommon-dl",
-]
-
-[[package]]
-name = "winmuse"
-version = "1.2.1"
-dependencies = [
- "arboard",
- "axum",
- "base64 0.22.1",
- "eframe",
- "image",
- "rand 0.8.8",
- "rmcp",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "windows",
- "windows-future",
 ]
 
 [[package]]

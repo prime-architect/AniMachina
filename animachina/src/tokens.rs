@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn save_load_resolve_roundtrip() {
         let path = std::env::temp_dir().join(format!(
-            "winmuse-tokens-test-{}.toml",
+            "animachina-tokens-test-{}.toml",
             std::process::id()
         ));
         let store = TokenStore::new(path.clone());

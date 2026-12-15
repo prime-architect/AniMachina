@@ -1,6 +1,6 @@
 //! Integrated OAuth 2.1 authorization server for MCP clients.
 //!
-//! winmuse is normally a single-operator server, so the MCP
+//! animachina is normally a single-operator server, so the MCP
 //! server doubles as its own authorization server: it publishes
 //! protected-resource and authorization-server metadata, accepts
 //! dynamic client registration, shows a local consent page, and
@@ -525,7 +525,7 @@ mod tests {
 
     fn test_store(tag: &str) -> (OAuthStore, PathBuf) {
         let path = std::env::temp_dir().join(format!(
-            "winmuse-oauth-test-{tag}-{}.toml",
+            "animachina-oauth-test-{tag}-{}.toml",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);

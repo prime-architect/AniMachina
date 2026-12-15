@@ -1,8 +1,8 @@
-# OPTIONAL, separate from the winmuse binary: installs Microsoft's
+# OPTIONAL, separate from the animachina binary: installs Microsoft's
 # Win32-OpenSSH server (official GitHub release) so the machine can
-# also be reached over SSH from the tailnet. winmuse itself does
+# also be reached over SSH from the tailnet. animachina itself does
 # not depend on this script in any way; delete it and nothing
-# about winmuse changes.
+# about animachina changes.
 #
 # What it does:
 #   1. Downloads the latest Win64 release ZIP of
@@ -43,7 +43,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 
 # 1. Resolve the latest Win64 asset of microsoft/OpenSSH-Portable.
 Write-Host "Finding the latest Win32-OpenSSH release..."
-$headers = @{ "User-Agent" = "winmuse-setup-openssh" }
+$headers = @{ "User-Agent" = "animachina-setup-openssh" }
 $release = Invoke-RestMethod -Uri "https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases/latest" -Headers $headers
 $asset = $release.assets | Where-Object { $_.name -like "*Win64*.zip" } | Select-Object -First 1
 if (-not $asset) { throw "No Win64 ZIP asset found on the latest Win32-OpenSSH release." }

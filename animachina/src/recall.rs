@@ -339,7 +339,7 @@ mod tests {
     fn index_file_delete_roundtrip() {
         // File half, at a temp path (the in-memory half shares
         // clear_index's code path, covered by construction).
-        let dir = std::env::temp_dir().join(format!("winmuse-recall-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("animachina-recall-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("recall-index.jsonl");
         std::fs::write(&path, "{}\n").unwrap();

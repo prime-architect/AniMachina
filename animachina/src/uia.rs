@@ -126,7 +126,7 @@ static WORKER: RwLock<Option<Sender<Req>>> = RwLock::new(None);
 fn spawn_worker() -> Sender<Req> {
     let (tx, rx) = channel::<Req>();
     std::thread::Builder::new()
-        .name("winmuse-uia".to_string())
+        .name("animachina-uia".to_string())
         .spawn(move || run_worker(rx))
         .expect("spawn UIA worker thread");
     tx

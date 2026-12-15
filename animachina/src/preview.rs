@@ -88,7 +88,7 @@ pub fn queue_after_action(shared: &Arc<Shared>, name: &str, args: Option<&Map<St
 /// preview is not click-through (it carries buttons), so without
 /// this it would absorb the agent's own input in the top-right
 /// corner and trip the guided profile's point check (the window at
-/// that point would be winmuse.exe itself).
+/// that point would be animachina.exe itself).
 pub struct SuspendGuard(Arc<Shared>);
 
 impl SuspendGuard {
@@ -715,7 +715,7 @@ fn run(shared: Arc<Shared>) {
             Ok(m) => HINSTANCE(m.0),
             Err(_) => return,
         };
-        let class_name = windows::core::w!("WinmusePreview");
+        let class_name = windows::core::w!("AniMachinaPreview");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),

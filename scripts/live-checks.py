@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Live checks for the winmuse supplement/addendum fixes (A1, C3, A3 visibility).
+"""Live checks for the animachina supplement/addendum fixes (A1, C3, A3 visibility).
 
-Runs against a live winmuse server on this machine. By default it reads
-the listen address from %LOCALAPPDATA%\\winmuse\\status.json and a bearer
+Runs against a live animachina server on this machine. By default it reads
+the listen address from %LOCALAPPDATA%\\animachina\\status.json and a bearer
 token (if any) from the sibling config.toml. Overrides: --host/--port/--token,
-or environment WINMUSE_HOST / WINMUSE_PORT / WINMUSE_TOKEN.
+or environment ANIMACHINA_HOST / ANIMACHINA_PORT / ANIMACHINA_TOKEN.
 
 Checks (in order):
   health        health tool answers
@@ -54,7 +54,7 @@ HOTKEY = "ctrl+alt+f8"
 
 def load_client_class(repo_root):
     path = os.path.join(repo_root, "client", "client.py")
-    spec = importlib.util.spec_from_file_location("winmuse_client", path)
+    spec = importlib.util.spec_from_file_location("animachina_client", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod.McpClient
@@ -62,7 +62,7 @@ def load_client_class(repo_root):
 
 def server_addr_from_status():
     status = os.path.join(
-        os.environ.get("LOCALAPPDATA", ""), "winmuse", "status.json"
+        os.environ.get("LOCALAPPDATA", ""), "AniMachina", "status.json"
     )
     try:
         with open(status, encoding="utf-8") as f:
@@ -77,7 +77,7 @@ def server_addr_from_status():
 
 def token_from_config():
     cfg = os.path.join(
-        os.environ.get("LOCALAPPDATA", ""), "winmuse", "config.toml"
+        os.environ.get("LOCALAPPDATA", ""), "AniMachina", "config.toml"
     )
     try:
         with open(cfg, encoding="utf-8") as f:
@@ -161,7 +161,7 @@ class Harness:
 
 
 def popup_state():
-    # [(visible, [child texts])] for every WinmuseOperatingPopup.
+    # [(visible, [child texts])] for every AniMachinaOperatingPopup.
     user32 = ctypes.windll.user32
     found = []
     WNDENUMPROC = ctypes.WINFUNCTYPE(
@@ -171,7 +171,7 @@ def popup_state():
     def cb(hwnd, _):
         cls = ctypes.create_unicode_buffer(256)
         user32.GetClassNameW(hwnd, cls, 256)
-        if cls.value == "WinmuseOperatingPopup":
+        if cls.value == "AniMachinaOperatingPopup":
             texts = []
 
             def ccb(ch, __):
@@ -200,10 +200,10 @@ def wait_popup(want_visible, tries=12):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="winmuse live checks (A1/C3/A3, W5-W8)")
-    parser.add_argument("--host", default=os.environ.get("WINMUSE_HOST"))
+    parser = argparse.ArgumentParser(description="animachina live checks (A1/C3/A3, W5-W8)")
+    parser.add_argument("--host", default=os.environ.get("ANIMACHINA_HOST"))
     parser.add_argument("--port", type=int, default=None)
-    parser.add_argument("--token", default=os.environ.get("WINMUSE_TOKEN"))
+    parser.add_argument("--token", default=os.environ.get("ANIMACHINA_TOKEN"))
     parser.add_argument(
         "--a3",
         action="store_true",
@@ -416,7 +416,7 @@ def main():
     err, texts, _ = h.call("delete_my_data", {}, timeout=60)
     joined = " ".join(texts)
     audit_path = os.path.join(
-        os.environ.get("LOCALAPPDATA", ""), "winmuse", "audit.jsonl"
+        os.environ.get("LOCALAPPDATA", ""), "AniMachina", "audit.jsonl"
     )
     h.report(
         "w7-delete",

@@ -205,7 +205,7 @@ fn temp_sibling(path: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
-    let tmp = format!(".{name}.winmuse-tmp-{}", std::process::id());
+    let tmp = format!(".{name}.animachina-tmp-{}", std::process::id());
     match path.parent() {
         Some(p) => p.join(tmp),
         None => PathBuf::from(tmp),
@@ -787,13 +787,13 @@ mod maint_tests {
         assert!(glob_match("*", ""));
         assert!(glob_match("a?c.txt", "abc.txt"));
         assert!(!glob_match("a?c.txt", "ac.txt"));
-        assert!(glob_match("winmuse*", "winmuse-old.log"));
-        assert!(!glob_match("winmuse*", "xwinmuse.log"));
+        assert!(glob_match("animachina*", "animachina-old.log"));
+        assert!(!glob_match("animachina*", "xanimachina.log"));
     }
 
     fn temp_tree(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "winmuse-maint-test-{}-{tag}",
+            "animachina-maint-test-{}-{tag}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -851,7 +851,7 @@ mod atomic_tests {
 
     fn setup() -> (Config, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "winmuse-atomic-test-{}-{:?}",
+            "animachina-atomic-test-{}-{:?}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

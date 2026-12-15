@@ -122,13 +122,13 @@ fn tip_text(state: &str, serving: bool, profile: &str, last: Option<&str>, holde
     let ja = crate::config::os_is_japanese();
     let mut tip = if ja {
         format!(
-            "winmuse — {} ・ 権限: {}",
+            "AniMachina — {} ・ 権限: {}",
             state_label(state, serving),
             profile
         )
     } else {
         format!(
-            "winmuse — {} - Profile: {}",
+            "AniMachina — {} - Profile: {}",
             state_label(state, serving),
             profile
         )
@@ -218,7 +218,7 @@ fn render_mask_bytes(alpha: &[u8]) -> Vec<u8> {
 }
 
 /// Render a filled-circle icon in the state color, with a white
-/// "W" so winmuse is findable in the notification area.
+/// "W" so animachina is findable in the notification area.
 fn make_icon(rgb: (u8, u8, u8)) -> HICON {
     let s = ICON_SIZE as i32;
     let pixels = render_icon_pixels(rgb);
@@ -711,7 +711,7 @@ pub fn spawn(shared: Arc<Shared>) {
             Ok(m) => HINSTANCE(m.0),
             Err(e) => { tracing::error!("tray: GetModuleHandleW failed: {e}"); return; },
         };
-        let class_name = windows::core::w!("WinmuseTray");
+        let class_name = windows::core::w!("AniMachinaTray");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),
@@ -723,7 +723,7 @@ pub fn spawn(shared: Arc<Shared>) {
         let hwnd = match CreateWindowExW(
             Default::default(),
             class_name,
-            windows::core::w!("winmuse"),
+            windows::core::w!("animachina"),
             Default::default(),
             0,
             0,

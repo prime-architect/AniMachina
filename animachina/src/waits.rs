@@ -335,7 +335,7 @@ mod tests {
     fn normalize_process_names() {
         assert_eq!(normalize_process_name("Notepad.EXE"), "notepad");
         assert_eq!(normalize_process_name("C:\\Windows\\System32\\notepad.exe"), "notepad");
-        assert_eq!(normalize_process_name("winmuse"), "winmuse");
+        assert_eq!(normalize_process_name("animachina"), "animachina");
         assert_eq!(normalize_process_name("/usr/bin/Code"), "code");
     }
 
