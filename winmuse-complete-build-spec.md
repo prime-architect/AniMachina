@@ -611,11 +611,11 @@ without raising glow or banner. The preview window carries
 clickable **Bring to front** (raises the last targeted window)
 and **Close** buttons, never takes focus, and auto-dismisses
 after `[preview] timeout_seconds` (default 30; `0` disables)
-so it cannot stick on screen. It sits at the bottom-right of the primary screen as a rounded dark-glass card with a **Preview** header, the action caption, and a subtle progress shimmer under the thumbnail while an action is in flight; its window capture is
+so it cannot stick on screen. It sits at the top-right of the primary screen as a rounded dark-glass card with a **Preview** header, the action caption, and a subtle progress shimmer under the thumbnail while an action is in flight; its window capture is
 time-bounded so a hung target cannot wedge the preview worker. While the glow is on — and only
 then — a click-through hint banner sits at the top-centre of the
-primary screen as a slim dark-glass pill with a status dot, followed by the hint text: "winmuse is using your mouse & keyboard — Press
-ESC to cancel • <operator hotkey> to pause", rendered from the
+primary screen as a slim dark-glass pill with a status dot, followed by two hint lines: "winmuse is using your mouse & keyboard — Press
+ESC to cancel" and "<operator hotkey> to pause", rendered from the
 configured `operator_hotkey` (§7.3), re-centring on the primary
 geometry if the layout changes, and suppressed by
 `[overlay] input_hint_banner = false`. It appears inside agent

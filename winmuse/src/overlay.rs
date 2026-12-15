@@ -812,19 +812,34 @@ fn run(shared: Arc<Shared>) {
             if want_banner {
                 let hk = read_cfg(&shared).operator_hotkey.clone();
                 let hk_disp = format_hotkey_display(&hk);
-                let text = if hk_disp.is_empty() {
-                    "winmuse is using your mouse & keyboard \u{2014} Press ESC to cancel".to_string()
-                } else {
-                    format!(
-                        "winmuse is using your mouse & keyboard \u{2014} Press ESC to cancel \u{2022} {hk_disp} to pause"
-                    )
-                };
+                let line1 =
+                    "winmuse is using your mouse & keyboard \u{2014} Press ESC to cancel".to_string();
+                let mut text = line1.clone();
+                if !hk_disp.is_empty() {
+                    text = format!("{line1} \u{2022} {hk_disp} to pause");
+                }
                 if let Some(m) = mons.iter().find(|m| m.primary).or_else(|| mons.first()) {
                     let dot = frame_color(want.unwrap_or(OverlayMode::Active));
                     let key = (text.clone(), dot, m.left, m.top, m.width);
                     if banner_cache.as_ref() != Some(&key) {
+                            let mut pill_lines = vec![PillLine {
+                                text: line1.clone(),
+                                px: 19,
+                                weight: 500,
+                                rgb: (255, 255, 255),
+                            }];
+                            if !hk_disp.is_empty() {
+                                // Second line so the pause hint never ellipsises
+                                // away at narrow pill widths.
+                                pill_lines.push(PillLine {
+                                    text: format!("{hk_disp} to pause"),
+                                    px: 17,
+                                    weight: 400,
+                                    rgb: (148, 163, 184),
+                                });
+                            }
                         let (buf, bw, bh_px) = render_pill(
-                            &[PillLine { text: text.clone(), px: 19, weight: 500, rgb: (255, 255, 255) }],
+                            &pill_lines,
                             Some(dot),
                             ((m.width - 32).min(920)).max(240),
                             20.0,

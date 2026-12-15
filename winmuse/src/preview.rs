@@ -1,6 +1,6 @@
 //! Action preview window (v1.2.0, modelled on Cua Driver's
 //! experimental PiP preview): a small always-on-top window at the
-//! bottom-right of the primary display that shows what the agent just
+//! top-right of the primary display that shows what the agent just
 //! did — the post-action capture of the target window (or of the
 //! screen for coordinate actions) plus a one-line label.
 //!
@@ -86,7 +86,7 @@ pub fn queue_after_action(shared: &Arc<Shared>, name: &str, args: Option<&Map<St
 /// RAII guard that keeps the preview window hidden while held.
 /// Used around coordinate actions (click / drag / scroll): the
 /// preview is not click-through (it carries buttons), so without
-/// this it would absorb the agent's own input in the bottom-right
+/// this it would absorb the agent's own input in the top-right
 /// corner and trip the guided profile's point check (the window at
 /// that point would be winmuse.exe itself).
 pub struct SuspendGuard(Arc<Shared>);
@@ -706,7 +706,7 @@ fn preview_timed_out(
 }
 
 fn run(shared: Arc<Shared>) {
-    let (sw, sh) = capture::screen_size();
+    let (sw, _sh) = capture::screen_size();
     if sw <= 0 {
         return;
     }
@@ -833,7 +833,7 @@ fn run(shared: Arc<Shared>) {
                 pv.btn_close = close;
             }
             let is_new_frame = seq != rendered_seq;
-            let win_y = sh - h - MARGIN;
+            let win_y = MARGIN;
             if present(hwnd, &buf, w, h, win_x, win_y) {
                 unsafe {
                     let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), win_x, win_y, w, h, SWP_NOACTIVATE);
