@@ -361,8 +361,8 @@ pub fn window_title() -> &'static str {
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([800.0, 700.0])
-            .with_min_inner_size([660.0, 540.0])
+            .with_inner_size([1020.0, 780.0])
+            .with_min_inner_size([780.0, 600.0])
             .with_title(txt().window_title),
         ..Default::default()
     };
@@ -371,10 +371,266 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         options,
         Box::new(|cc| {
             install_fonts(&cc.egui_ctx);
+            install_theme(&cc.egui_ctx);
             Ok(Box::new(SettingsApp::load()))
         }),
     )?;
     Ok(())
+}
+
+/// Design theme from the approved mockups (2026-12-14): dark glass
+/// surfaces, one calm blue accent, rounded corners, larger type and
+/// generous spacing. Applied once at startup next to install_fonts;
+/// widget behaviour is unchanged.
+fn install_theme(ctx: &egui::Context) {
+    let panel = egui::Color32::from_rgb(22, 30, 40);
+    let card = egui::Color32::from_rgb(26, 34, 45);
+    let field = egui::Color32::from_rgb(13, 18, 24);
+    let stroke = egui::Color32::from_rgb(52, 64, 80);
+    let accent = egui::Color32::from_rgb(74, 158, 255);
+    let text = egui::Color32::from_rgb(233, 238, 243);
+
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = panel;
+    visuals.panel_fill = panel;
+    visuals.faint_bg_color = card;
+    visuals.extreme_bg_color = field;
+    visuals.code_bg_color = card;
+    visuals.window_corner_radius = egui::CornerRadius::same(14);
+    visuals.window_stroke = egui::Stroke::new(1.0f32, stroke);
+    visuals.menu_corner_radius = egui::CornerRadius::same(10);
+
+    let w = &mut visuals.widgets;
+    w.noninteractive.bg_fill = card;
+    w.noninteractive.weak_bg_fill = card;
+    w.noninteractive.bg_stroke = egui::Stroke::new(1.0f32, stroke);
+    w.noninteractive.corner_radius = egui::CornerRadius::same(12);
+    w.noninteractive.fg_stroke = egui::Stroke::new(1.0f32, text);
+    w.inactive.bg_fill = egui::Color32::from_rgb(28, 36, 47);
+    w.inactive.weak_bg_fill = egui::Color32::from_rgb(35, 44, 57);
+    w.inactive.bg_stroke = egui::Stroke::new(1.0f32, stroke);
+    w.inactive.corner_radius = egui::CornerRadius::same(9);
+    w.inactive.fg_stroke = egui::Stroke::new(1.0f32, text);
+    w.hovered.bg_fill = egui::Color32::from_rgb(38, 48, 61);
+    w.hovered.weak_bg_fill = egui::Color32::from_rgb(46, 58, 73);
+    w.hovered.bg_stroke = egui::Stroke::new(1.0f32, egui::Color32::from_rgb(70, 86, 104));
+    w.hovered.corner_radius = egui::CornerRadius::same(9);
+    w.hovered.fg_stroke = egui::Stroke::new(1.0f32, text);
+    w.active.bg_fill = accent;
+    w.active.weak_bg_fill = accent;
+    w.active.bg_stroke = egui::Stroke::new(1.0f32, accent);
+    w.active.corner_radius = egui::CornerRadius::same(9);
+    w.active.fg_stroke = egui::Stroke::new(1.0f32, egui::Color32::WHITE);
+    w.open.bg_fill = card;
+    w.open.weak_bg_fill = card;
+    w.open.bg_stroke = egui::Stroke::new(1.0f32, stroke);
+    w.open.corner_radius = egui::CornerRadius::same(9);
+    w.open.fg_stroke = egui::Stroke::new(1.0f32, text);
+
+    visuals.selection.bg_fill = egui::Color32::from_rgb(35, 74, 125);
+    visuals.selection.stroke = egui::Stroke::new(1.0f32, text);
+    visuals.hyperlink_color = accent;
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(10.0, 10.0);
+    style.spacing.button_padding = egui::vec2(12.0, 7.0);
+    style.spacing.window_margin = egui::Margin::same(14);
+    style.spacing.menu_margin = egui::Margin::same(10);
+    style.spacing.indent = 18.0;
+    let prop = egui::FontFamily::Proportional;
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::new(30.0, prop.clone()),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::new(15.0, prop.clone()),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::new(15.0, prop.clone()),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::new(13.0, prop),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        egui::FontId::new(13.5, egui::FontFamily::Monospace),
+    );
+    ctx.set_style(style);
+}
+
+/// Pill toggle switch in the mockup design, drawn with the painter.
+/// Behaviour matches a checkbox: a click toggles the value.
+fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let (rect, mut response) =
+        ui.allocate_exact_size(egui::vec2(50.0, 28.0), egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let how_on = ui.ctx().animate_bool(response.id, *on);
+    let radius = 0.5 * rect.height();
+    let bg = if *on {
+        egui::Color32::from_rgb(74, 158, 255)
+    } else if ui.is_enabled() {
+        egui::Color32::from_rgb(52, 64, 78)
+    } else {
+        egui::Color32::from_rgb(35, 43, 53)
+    };
+    ui.painter().rect_filled(rect, radius, bg);
+    let circle_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+    ui.painter().circle_filled(
+        egui::pos2(circle_x, rect.center().y),
+        0.82 * radius,
+        egui::Color32::WHITE,
+    );
+    response
+}
+
+/// Mockup pass (2026-12-15): layout helpers that move the settings
+/// window from themed stock widgets to the approved render's design —
+/// bare sections with hairline-divided rows, capsule steppers, a
+/// full-width slider block, and a light tooltip card.
+
+/// A settings section without the stock group box: just padding.
+/// Rows carry the structure, as in the mockup.
+fn bare_section<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 4,
+            right: 4,
+            top: 12,
+            bottom: 12,
+        })
+        .show(ui, add)
+        .inner
+}
+
+/// Small muted caps-style heading for a section's sub-groups.
+fn subheader(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let r = ui.label(
+        egui::RichText::new(text)
+            .size(13.0)
+            .strong()
+            .color(egui::Color32::from_rgb(148, 168, 188)),
+    );
+    ui.add_space(6.0);
+    r
+}
+
+/// A boolean setting rendered as toggle + label on one line
+/// (for option lists that used to be plain checkboxes).
+fn check_toggle_row(ui: &mut egui::Ui, value: &mut bool, label: &str, tip_id: &str) {
+    ui.horizontal(|ui| {
+        let r = toggle_switch(ui, value);
+        ui.label(label);
+        with_tip(r, tip_id);
+    });
+}
+
+/// Full-width slider setting in the mockup's style: label and
+/// description on top, the slider below with a blue value pill.
+/// Hand-drawn slider in the mockup's style: a thin track with a
+/// blue filled portion and a large round blue knob. egui's stock
+/// slider cannot be styled into this shape.
+fn mockup_slider(ui: &mut egui::Ui, value: &mut u64, min: u64, max: u64) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::click_and_drag());
+    if let Some(p) = resp.interact_pointer_pos() {
+        if resp.dragged() || resp.clicked() {
+            let f = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            let nv = min + ((max - min) as f32 * f).round() as u64;
+            if nv != *value {
+                *value = nv;
+            }
+        }
+    }
+    let frac = ((*value - min) as f32 / (max - min).max(1) as f32).clamp(0.0, 1.0);
+    let cy = rect.center().y;
+    let kx = rect.left() + frac * rect.width();
+    let painter = ui.painter();
+    painter.line_segment(
+        [egui::pos2(rect.left(), cy), egui::pos2(rect.right(), cy)],
+        egui::Stroke::new(3.0f32, egui::Color32::from_rgb(52, 64, 80)),
+    );
+    painter.line_segment(
+        [egui::pos2(rect.left(), cy), egui::pos2(kx, cy)],
+        egui::Stroke::new(3.0f32, egui::Color32::from_rgb(59, 130, 246)),
+    );
+    painter.circle_filled(egui::pos2(kx, cy), 10.0, egui::Color32::from_rgb(59, 130, 246));
+    painter.circle_stroke(
+        egui::pos2(kx, cy),
+        10.0,
+        egui::Stroke::new(2.0f32, egui::Color32::from_rgba_premultiplied(255, 255, 255, 60)),
+    );
+    resp
+}
+
+fn slider_block_row(ui: &mut egui::Ui, id: &str, value: &mut u64, min: u64, max: u64, unit: &str) {
+    let m = meta_of(id);
+    ui.label(egui::RichText::new(meta_label(m)).size(16.5).strong());
+    ui.label(egui::RichText::new(meta_desc(m)).size(14.0).weak());
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let w = (ui.available_width() - 78.0).max(120.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(w, 26.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| with_tip(mockup_slider(ui, value, min, max), id),
+        );
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(59, 130, 246))
+            .corner_radius(11.0)
+            .inner_margin(egui::Margin::symmetric(10, 3))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(format!("{}{}", *value, unit))
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                );
+            });
+    });
+    ui.add_space(7.0);
+    ui.separator();
+    ui.add_space(7.0);
+}
+
+/// One-line description under each section title, in the mockup's
+/// voice. Japanese follows the UI language like the rest of the app.
+fn section_subtitle(tab: SettingsTab) -> &'static str {
+    match (tab, is_ja()) {
+        (SettingsTab::General, false) => {
+            "Server identity, binding, and the token clients connect with."
+        }
+        (SettingsTab::General, true) => "サーバーの識別、バインド、接続トークン。",
+        (SettingsTab::Profiles, false) => {
+            "Choose what winmuse may do, and which apps it may touch."
+        }
+        (SettingsTab::Profiles, true) => {
+            "winmuse に許可する操作と、触れてよいアプリを選びます。"
+        }
+        (SettingsTab::Control, false) => {
+            "Manage how winmuse requests and maintains control during operations."
+        }
+        (SettingsTab::Control, true) => "操作中の制御の要求と維持の方法を管理します。",
+        (SettingsTab::Overlay, false) => {
+            "The glow, banner, and preview that show winmuse at work."
+        }
+        (SettingsTab::Overlay, true) => {
+            "winmuse の動作を示すグロー、バナー、プレビュー。"
+        }
+        (SettingsTab::Cloud, false) => {
+            "Optional cloud models that help with hard screen elements."
+        }
+        (SettingsTab::Cloud, true) => "難しい画面要素を助ける任意のクラウドモデル。",
+        (SettingsTab::Privacy, false) => "What winmuse records, and how long it keeps it.",
+        (SettingsTab::Privacy, true) => "winmuse が記録する内容と、その保持期間。",
+        (SettingsTab::Advanced, false) => "File roots, input methods, and transfer tuning.",
+        (SettingsTab::Advanced, true) => "ファイルルート、入力方式、転送の調整。",
+    }
 }
 
 /// egui's bundled fonts have no Japanese glyphs; load Yu Gothic
@@ -382,6 +638,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 /// On a system without any of them the bundled fonts stay in
 /// effect, which is fine for the English UI.
 fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut any = false;
+    // Segoe UI carries the Latin UI (the mockup's typeface); the
+    // Japanese system font stays in the family as glyph fallback.
+    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
+        fonts.font_data.insert(
+            "segoe".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "segoe".to_owned());
+        any = true;
+    }
     let candidates = [
         "C:\\Windows\\Fonts\\YuGothM.ttc",
         "C:\\Windows\\Fonts\\YuGothB.ttc",
@@ -390,7 +662,6 @@ fn install_fonts(ctx: &egui::Context) {
     ];
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
             fonts.font_data.insert(
                 "jp".to_owned(),
                 std::sync::Arc::new(egui::FontData::from_owned(bytes)),
@@ -399,15 +670,18 @@ fn install_fonts(ctx: &egui::Context) {
                 .families
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
-                .insert(0, "jp".to_owned());
+                .push("jp".to_owned());
             fonts
                 .families
                 .entry(egui::FontFamily::Monospace)
                 .or_default()
                 .push("jp".to_owned());
-            ctx.set_fonts(fonts);
-            return;
+            any = true;
+            break;
         }
+    }
+    if any {
+        ctx.set_fonts(fonts);
     }
 }
 
@@ -592,49 +866,88 @@ fn meta_tip(m: &SettingMeta) -> &'static str {
 }
 
 fn with_tip(resp: egui::Response, id: &str) -> egui::Response {
-    resp.on_hover_text(meta_tip(meta_of(id)))
+    let m = meta_of(id);
+    let title = meta_label(m);
+    let tip = meta_tip(m);
+    resp.on_hover_ui(|ui| {
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(240, 244, 248))
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_max_width(280.0);
+                ui.label(
+                    egui::RichText::new(format!("\u{24d8} {title}"))
+                        .strong()
+                        .color(egui::Color32::from_rgb(37, 99, 235)),
+                );
+                ui.label(egui::RichText::new(tip).color(egui::Color32::from_rgb(51, 65, 85)));
+            });
+    })
 }
 
 /// Mockup row: label and description on the left, the
 /// control right-aligned. Callers tip their own widget.
 fn setting_row<R>(ui: &mut egui::Ui, id: &str, control: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let m = meta_of(id);
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            // Cap the label column so long labels/descriptions
-            // wrap instead of pushing the control past the
-            // right edge of the group frame at narrow widths.
-            let label_w = (ui.available_width() * 0.48).clamp(120.0, 560.0);
-            ui.set_max_width(label_w);
-            ui.label(egui::RichText::new(meta_label(m)).strong());
-            ui.label(egui::RichText::new(meta_desc(m)).weak());
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| control(ui))
-    })
-    .inner.inner
+    let out = ui
+        .horizontal(|ui| {
+            ui.vertical(|ui| {
+                // Cap the label column so long labels/descriptions
+                // wrap instead of pushing the control past the
+                // right edge of the section at narrow widths.
+                let label_w = (ui.available_width() * 0.48).clamp(120.0, 560.0);
+                ui.set_max_width(label_w);
+                ui.label(egui::RichText::new(meta_label(m)).size(16.5).strong());
+                ui.label(egui::RichText::new(meta_desc(m)).size(14.0).weak());
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| control(ui))
+        })
+        .inner
+        .inner;
+    ui.add_space(7.0);
+    ui.separator();
+    ui.add_space(7.0);
+    out
 }
 
 fn toggle_row(ui: &mut egui::Ui, id: &str, value: &mut bool) {
-    setting_row(ui, id, |ui| with_tip(ui.checkbox(value, ""), id));
+    setting_row(ui, id, |ui| with_tip(toggle_switch(ui, value), id));
 }
 
 fn toggle_row_enabled(ui: &mut egui::Ui, id: &str, value: &mut bool, enabled: bool) {
     setting_row(ui, id, |ui| {
-        with_tip(ui.add_enabled(enabled, egui::Checkbox::new(value, "")), id)
+        let r = ui.add_enabled_ui(enabled, |ui| toggle_switch(ui, value)).inner;
+        with_tip(r, id)
     });
 }
 
 fn stepper_row(ui: &mut egui::Ui, id: &str, value: &mut u64, min: u64, max: u64, unit: &str, step: u64) {
     setting_row(ui, id, |ui| {
-        if ui.button("−").clicked() {
-            *value = value.saturating_sub(step).max(min);
-        }
-        let r = with_tip(ui.add(egui::DragValue::new(value).range(min..=max)), id);
-        ui.label(unit.to_string());
-        if ui.button("+").clicked() {
-            *value = value.saturating_add(step).min(max);
-        }
-        r
+        // Keep the capsule hugging its contents at the right edge
+        // instead of stretching across the whole control area.
+        ui.set_max_width(250.0);
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(13, 18, 24))
+            .stroke(egui::Stroke::new(1.0f32, egui::Color32::from_rgb(58, 72, 88)))
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(9.0, 0.0);
+                    if ui.add(egui::Button::new("\u{2212}").frame(false)).clicked() {
+                        *value = value.saturating_sub(step).max(min);
+                    }
+                    let r = with_tip(ui.add(egui::DragValue::new(value).range(min..=max)), id);
+                    ui.label(egui::RichText::new(unit.to_string()).weak());
+                    if ui.add(egui::Button::new("+").frame(false)).clicked() {
+                        *value = value.saturating_add(step).min(max);
+                    }
+                    r
+                })
+                .inner
+            })
+            .inner
     });
 }
 
@@ -1879,6 +2192,23 @@ impl SettingsApp {
 
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Mockup glass backdrop: a vertical gradient painted behind
+        // the transparent panels.
+        {
+            let rect = ctx.screen_rect();
+            let top = egui::Color32::from_rgb(44, 58, 76);
+            let mid = egui::Color32::from_rgb(33, 43, 56);
+            let bot = egui::Color32::from_rgb(23, 31, 41);
+            let mut mesh = egui::epaint::Mesh::default();
+            let (x0, x1) = (rect.left(), rect.right());
+            let (y0, ym, y1) = (rect.top(), rect.top() + rect.height() * 0.45, rect.bottom());
+            for (y, c) in [(y0, top), (ym, mid), (y1, bot)] {
+                mesh.vertices.push(egui::epaint::Vertex { pos: egui::pos2(x0, y), uv: egui::epaint::WHITE_UV, color: c });
+                mesh.vertices.push(egui::epaint::Vertex { pos: egui::pos2(x1, y), uv: egui::epaint::WHITE_UV, color: c });
+            }
+            mesh.indices.extend([0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5]);
+            ctx.layer_painter(egui::LayerId::background()).add(egui::Shape::mesh(mesh));
+        }
         self.show_battery_popup(ctx);
         if self.status_checked.elapsed() > std::time::Duration::from_secs(2) {
             self.refresh_status();
@@ -1910,10 +2240,10 @@ impl eframe::App for SettingsApp {
 
         egui::TopBottomPanel::bottom("settings-actions")
             .resizable(false)
-            .exact_height(42.0)
+            .frame(egui::Frame::new().fill(egui::Color32::from_rgba_premultiplied(11, 16, 23, 130)).inner_margin(egui::Margin::symmetric(14, 10)))
+            .exact_height(52.0)
             .show(ctx, |ui| {
-                ui.separator();
-                ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     if ui.button(t.save).clicked() {
                         self.save();
                     }
@@ -1921,6 +2251,9 @@ impl eframe::App for SettingsApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     ui.label(&self.saved_note);
+                    ui.centered_and_justified(|ui| {
+                        ui.label(egui::RichText::new(&self.status).size(12.5).weak());
+                    });
                 });
             });
 
@@ -1932,21 +2265,41 @@ impl eframe::App for SettingsApp {
             let pos = SECTIONS.iter().position(|s| s.tab == self.settings_tab).unwrap_or(0);
             self.settings_tab = SECTIONS[(pos + 1) % SECTIONS.len()].tab;
         }
-        egui::SidePanel::left("settings-tabs").resizable(false).default_width(204.0).show(ctx, |ui| {
-            ui.add_space(8.0);
-            ui.heading(t.window_title);
-            ui.separator();
+        egui::SidePanel::left("settings-tabs").resizable(false).default_width(232.0)
+            .frame(egui::Frame::new().fill(egui::Color32::from_rgba_premultiplied(11, 16, 23, 130)).inner_margin(egui::Margin::same(10)))
+            .show(ctx, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 9.0, egui::Color32::from_rgb(59, 130, 246));
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "W", egui::FontId::new(19.0, egui::FontFamily::Proportional), egui::Color32::WHITE);
+                ui.label(egui::RichText::new("winmuse").size(17.0).color(egui::Color32::from_rgb(159, 176, 193)));
+            });
+            ui.add_space(16.0);
             for sec in SECTIONS {
                 let selected = self.settings_tab == sec.tab;
-                if ui.selectable_label(selected, format!("{}  {}", sec.icon, sec.tab.title(t))).clicked() {
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::click());
+                if selected {
+                    ui.painter().rect_filled(rect, 10.0, egui::Color32::from_rgb(43, 66, 94));
+                    let bar = egui::Rect::from_min_size(rect.min, egui::vec2(4.0, rect.height()));
+                    ui.painter().rect_filled(bar, 2.0, egui::Color32::from_rgb(96, 165, 250));
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, 10.0, egui::Color32::from_rgba_premultiplied(255, 255, 255, 14));
+                }
+                ui.painter().text(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Align2::CENTER_CENTER, sec.icon, egui::FontId::new(17.0, egui::FontFamily::Proportional), egui::Color32::from_rgb(233, 238, 243));
+                let label_color = if selected { egui::Color32::WHITE } else { egui::Color32::from_rgb(203, 213, 225) };
+                ui.painter().text(egui::pos2(rect.left() + 48.0, rect.center().y), egui::Align2::LEFT_CENTER, sec.tab.title(t), egui::FontId::new(15.5, egui::FontFamily::Proportional), label_color);
+                if resp.clicked() {
                     self.settings_tab = sec.tab;
                 }
+                ui.add_space(4.0);
             }
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading(t.window_title);
-            ui.label(&self.status);
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(egui::Color32::TRANSPARENT).inner_margin(egui::Margin { left: 20, right: 20, top: 14, bottom: 10 })).show(ctx, |ui| {
+            let sec_title = SECTIONS.iter().find(|s| s.tab == self.settings_tab).map(|s| s.tab.title(t)).unwrap_or(t.window_title);
+            ui.heading(sec_title);
+            ui.label(egui::RichText::new(section_subtitle(self.settings_tab)).size(15.0).weak());
             if self.first_run {
                 egui::Frame::new()
                     .fill(egui::Color32::from_rgb(66, 52, 10))
@@ -1961,9 +2314,9 @@ impl eframe::App for SettingsApp {
             let tab = self.settings_tab;
             egui::ScrollArea::vertical().show(ui, |ui| {
                 if tab == SettingsTab::Profiles {
-                ui.group(|ui| {
+                bare_section(ui, |ui| {
                     ui.set_width(ui.available_width());
-                ui.heading(t.profile_heading);
+                subheader(ui, t.profile_heading);
                 for (p, desc) in [
                     (Profile::Observe, t.profile_observe),
                     (Profile::Guided, t.profile_guided),
@@ -1976,9 +2329,9 @@ impl eframe::App for SettingsApp {
 
                 ui.add_space(10.0);
                 if tab == SettingsTab::Profiles {
-                ui.group(|ui| {
+                bare_section(ui, |ui| {
                     ui.set_width(ui.available_width());
-                ui.heading(t.allow_heading);
+                subheader(ui, t.allow_heading);
                 ui.label(t.allow_desc);
                 let mut toggle: Vec<(String, bool)> = Vec::new();
                 for (proc, title) in self.running.clone() {
@@ -2043,9 +2396,9 @@ impl eframe::App for SettingsApp {
 
                 ui.add_space(10.0);
                 if tab == SettingsTab::Profiles {
-                ui.group(|ui| {
+                bare_section(ui, |ui| {
                     ui.set_width(ui.available_width());
-                ui.heading(t.tab_profiles);
+                subheader(ui, t.tab_profiles);
                 toggle_row(ui, "protected_tier1_hard_deny", &mut self.protected_tier1_hard_deny);
                 toggle_row(ui, "protected_quarantine", &mut self.protected_quarantine);
                 stepper_row(ui, "protected_mass_count", &mut self.protected_mass_count, 0, 10000000, "items", 100);
@@ -2055,9 +2408,9 @@ impl eframe::App for SettingsApp {
 
                 ui.add_space(10.0);
                 if tab == SettingsTab::Control {
-                ui.group(|ui| {
+                bare_section(ui, |ui| {
                     ui.set_width(ui.available_width());
-                ui.heading(t.safety_heading);
+                subheader(ui, t.safety_heading);
                 toggle_row(ui, "block_win_keys", &mut self.block_win_keys);
                 toggle_row(ui, "require_local_arm", &mut self.require_local_arm);
                 });
@@ -2065,9 +2418,9 @@ impl eframe::App for SettingsApp {
 
                 ui.add_space(10.0);
                 if tab == SettingsTab::Control {
-                ui.group(|ui| {
+                bare_section(ui, |ui| {
                     ui.set_width(ui.available_width());
-                ui.heading(t.tab_control);
+                subheader(ui, t.tab_control);
                 setting_row(ui, "gui_gate", |ui| {
                     let inner = egui::ComboBox::from_id_salt("gui-gate")
                         .selected_text(self.gui_gate.as_str())
@@ -2091,7 +2444,7 @@ impl eframe::App for SettingsApp {
                     with_tip(inner.response, "suspend_scope")
                 });
                 stepper_row(ui, "failsafe_silence", &mut self.failsafe_silence_s, 0, 3600, "seconds", 1);
-                setting_row(ui, "control_idle", |ui| with_tip(ui.add(egui::Slider::new(&mut self.control_idle_s, 1..=300).custom_formatter(|n, _| format!("{n:.0}s"))), "control_idle"));
+                slider_block_row(ui, "control_idle", &mut self.control_idle_s, 1, 300, "s");
                 setting_row(ui, "handoff_prompt", |ui| {
                     let inner = egui::ComboBox::from_id_salt("handoff-prompt")
                         .selected_text(self.handoff_prompt.clone())
@@ -2110,9 +2463,9 @@ impl eframe::App for SettingsApp {
 
                 ui.add_space(10.0);
                 if tab == SettingsTab::Privacy {
-                ui.group(|ui| {
+                bare_section(ui, |ui| {
                     ui.set_width(ui.available_width());
-                ui.heading(t.audit_heading);
+                subheader(ui, t.audit_heading);
                     setting_row(ui, "audit_enabled", |ui| {
                         if ui.button(t.audit_open).clicked() {
                             let path = config::audit_path();
@@ -2124,7 +2477,7 @@ impl eframe::App for SettingsApp {
                             }
                             let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
                         }
-                        with_tip(ui.checkbox(&mut self.audit_enabled, ""), "audit_enabled")
+                        with_tip(toggle_switch(ui, &mut self.audit_enabled), "audit_enabled")
                     });
                     ui.label(format!(
                     "{}{}",
@@ -2139,11 +2492,12 @@ impl eframe::App for SettingsApp {
                 });
                 }
 
+                if tab == SettingsTab::General || tab == SettingsTab::Profiles {
                 ui.add_space(10.0);
-                ui.group(|ui| {
+                bare_section(ui, |ui| {
                     ui.set_width(ui.available_width());
                 if tab == SettingsTab::General {
-                ui.heading(t.server_heading);
+                subheader(ui, t.server_heading);
                 ui.horizontal(|ui| {
                     ui.label(t.token_label);
                     with_tip(ui.add(egui::TextEdit::singleline(&mut self.token).password(true).desired_width(260.0)), "auth_token");
@@ -2186,7 +2540,7 @@ impl eframe::App for SettingsApp {
                 ui.add_space(10.0);
                 if tab == SettingsTab::Profiles {
                 ui.separator();
-                with_tip(ui.heading(t.tokens_heading), "scoped_tokens");
+                with_tip(subheader(ui, t.tokens_heading), "scoped_tokens");
                 ui.label(t.tokens_note);
                 if self.scoped_tokens.is_empty() {
                     ui.label(t.token_none);
@@ -2256,12 +2610,13 @@ impl eframe::App for SettingsApp {
                 }
                 }
                 });
+                }
 
                 ui.add_space(10.0);
                 if tab == SettingsTab::Cloud {
-                ui.group(|ui| {
+                bare_section(ui, |ui| {
                     ui.set_width(ui.available_width());
-                ui.heading(t.esc_heading);
+                subheader(ui, t.esc_heading);
                 toggle_row(ui, "esc_enabled", &mut self.esc_enabled);
                 ui.horizontal(|ui| {
                     ui.label(t.esc_provider_label);
@@ -2298,10 +2653,10 @@ impl eframe::App for SettingsApp {
                     }
                 }
                 ui.separator();
-                with_tip(ui.checkbox(&mut self.esc_trig_miss, t.esc_trig_miss), "esc_triggers");
-                with_tip(ui.checkbox(&mut self.esc_trig_lowconf, t.esc_trig_lowconf), "esc_triggers");
-                with_tip(ui.checkbox(&mut self.esc_trig_manual, t.esc_trig_manual), "esc_triggers");
-                with_tip(ui.checkbox(&mut self.esc_region_only, t.esc_region_only), "esc_region_only");
+                check_toggle_row(ui, &mut self.esc_trig_miss, t.esc_trig_miss, "esc_triggers");
+                check_toggle_row(ui, &mut self.esc_trig_lowconf, t.esc_trig_lowconf, "esc_triggers");
+                check_toggle_row(ui, &mut self.esc_trig_manual, t.esc_trig_manual, "esc_triggers");
+                check_toggle_row(ui, &mut self.esc_region_only, t.esc_region_only, "esc_region_only");
                 toggle_row(ui, "esc_assist_trimming", &mut self.esc_trim_via);
                 stepper_row(ui, "esc_trim_threshold", &mut self.esc_trim_threshold_chars, 0, 1000000, "chars", 1000);
                 stepper_row(ui, "esc_cache_ttl", &mut self.esc_cache_ttl_s, 0, 86400, "seconds", 60);
@@ -2318,7 +2673,7 @@ impl eframe::App for SettingsApp {
                 ];
                 if tab == SettingsTab::Cloud {
                 for slot in 0..4 {
-                    ui.group(|ui| {
+                    bare_section(ui, |ui| {
                         ui.set_width(ui.available_width());
                     ui.label(egui::RichText::new(slot_labels[slot]).strong());
                     ui.horizontal(|ui| {
@@ -2707,9 +3062,9 @@ impl eframe::App for SettingsApp {
 
                 ui.add_space(10.0);
                 if tab == SettingsTab::Profiles {
-                ui.group(|ui| {
+                bare_section(ui, |ui| {
                     ui.set_width(ui.available_width());
-                ui.heading(t.browser_heading);
+                subheader(ui, t.browser_heading);
                 toggle_row(ui, "browser_enabled", &mut self.browser_enabled);
                 ui.horizontal(|ui| {
                     ui.label(t.browser_port_label);
@@ -2747,9 +3102,9 @@ impl eframe::App for SettingsApp {
 
                 ui.add_space(10.0);
                 if tab == SettingsTab::Overlay {
-                ui.group(|ui| {
+                bare_section(ui, |ui| {
                     ui.set_width(ui.available_width());
-                ui.heading(t.overlay_heading);
+                subheader(ui, t.overlay_heading);
                 toggle_row(ui, "overlay_enabled", &mut self.overlay_enabled);
                 toggle_row(ui, "operating_popup", &mut self.operating_popup_enabled);
                 toggle_row(ui, "preview_enabled", &mut self.preview_enabled);
@@ -2770,9 +3125,9 @@ impl eframe::App for SettingsApp {
 
                 ui.add_space(10.0);
                 if tab == SettingsTab::Advanced {
-                ui.group(|ui| {
+                bare_section(ui, |ui| {
                     ui.set_width(ui.available_width());
-                ui.heading(t.tab_advanced);
+                subheader(ui, t.tab_advanced);
                 setting_row(ui, "file_roots", |ui| with_tip(ui.add(egui::TextEdit::multiline(&mut self.file_roots_text).desired_width(420.0).desired_rows(3)), "file_roots"));
                 setting_row(ui, "default_input_method", |ui| {
                     let inner = egui::ComboBox::from_id_salt("default-input-method")
