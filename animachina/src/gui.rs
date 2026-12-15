@@ -116,7 +116,6 @@ struct Txt {
     server_bind_note: &'static str,
     overlay_heading: &'static str,
     overlay_enable: &'static str,
-    operating_popup: &'static str,
     input_hint_banner: &'static str,
     tab_general: &'static str,
     tab_profiles: &'static str,
@@ -255,7 +254,6 @@ const JA: Txt = Txt {
     server_bind_note: "Host may be 127.0.0.1, a Tailscale 100.x address, or 0.0.0.0 (all interfaces; bearer token still required outside loopback-only). Bind changes apply automatically when you save.",
     overlay_heading: "オーバーレイ",
     overlay_enable: "操作中オーバーレイ（発光フレームのみ）を表示する",
-    operating_popup: "タスク実行中に動作ポップアップを表示",
     preview_enable: "操作アクティビティ表示を表示する（手順と効果・右上）",
     handoff_prompt_label: "ユーザーが操作中のときのハンドオフ確認:",
     handoff_idle_label: "ハンドオフのアイドル判定 (秒):",
@@ -394,7 +392,6 @@ const EN: Txt = Txt {
     server_bind_note: "Host may be 127.0.0.1, a Tailscale 100.x address, or 0.0.0.0 (all interfaces; bearer token still required outside loopback-only). Bind changes apply automatically when you save.",
     overlay_heading: "Overlay",
     overlay_enable: "Show the operation overlay (glow frame)",
-    operating_popup: "Operating popup while a task runs",
     input_hint_banner: "Hint banner while animachina uses mouse & keyboard",
     tab_general: "Setup & Connection",
     tab_profiles: "Profiles & Access",
@@ -943,7 +940,7 @@ const SETTING_META: &[SettingMeta] = &[
     SettingMeta { id: "handoff_idle_threshold", tab: SettingsTab::Control, label_en: "Handoff idle threshold", label_ja: "ハンドオフのアイドル判定", desc_en: "Idle seconds below which the user counts as active.", desc_ja: "ユーザーを操作中とするアイドル秒数のしきい値。", tip_en: "Idle at or past this value skips the prompt and proceeds immediately. Locked and unknown-idle sessions also skip. Default 60 seconds.", tip_ja: "この値以上のアイドルでは確認を飛ばして即時開始します。ロック中と不明なアイドルも飛ばします。既定は60秒です。" },
     SettingMeta { id: "handoff_timeout", tab: SettingsTab::Control, label_en: "Handoff timeout", label_ja: "ハンドオフのタイムアウト", desc_en: "Seconds to wait for an answer before proceeding.", desc_ja: "回答を待ってから進むまでの秒数。", tip_en: "No answer means consent, so a remote instruction never deadlocks. Cancel is the only refusal. Default 30 seconds.", tip_ja: "無回答は同意とみなされ、リモート指示がデッドロックすることはありません。拒否はキャンセルのみです。既定は30秒です。" },
     SettingMeta { id: "handoff_cooldown", tab: SettingsTab::Control, label_en: "Handoff cooldown", label_ja: "ハンドオフのクールダウン", desc_en: "Seconds to suppress repeat prompts after approval.", desc_ja: "承認後に再確認を抑止する秒数。", tip_en: "An approval, explicit or by timeout, suppresses prompts for this window. A decline never starts the cooldown. Default 300 seconds.", tip_ja: "承認（明示またはタイムアウト）でこの時間の再確認を抑止します。拒否ではクールダウンは始まりません。既定は300秒です。" },
-    SettingMeta { id: "overlay_enabled", tab: SettingsTab::Overlay, label_en: "Overlay glow", label_ja: "オーバーレイグロー", desc_en: "Show the operation glow frame.", desc_ja: "操作グロー枠を表示します。", tip_en: "Off wins over every mode: no glow and no banner. The app still shows its tray icon and operating popup separately.", tip_ja: "オフがすべてのモードに優先します。グローもバナーも出ません。トレイアイコンと操作ポップアップは別に表示されます。" },
+    SettingMeta { id: "overlay_enabled", tab: SettingsTab::Overlay, label_en: "Overlay glow", label_ja: "オーバーレイグロー", desc_en: "Show the operation glow frame.", desc_ja: "操作グロー枠を表示します。", tip_en: "Off wins over every mode: no glow and no banner. The app still shows its tray icon separately.", tip_ja: "オフがすべてのモードに優先します。グローもバナーも出ません。トレイアイコンは別に表示されます。" },
     SettingMeta { id: "overlay_mode", tab: SettingsTab::Overlay, label_en: "Glow mode", label_ja: "グローモード", desc_en: "When the glow frame may show.", desc_ja: "グロー枠が表示される条件。", tip_en: "Input-only shows the glow only while physical input is delivered. Always is the legacy any-operation glow. Off never shows it.", tip_ja: "input_onlyは物理入力中のみグローします。alwaysは従来の常時グローです。offは一切表示しません。" },
     SettingMeta { id: "input_hint_banner", tab: SettingsTab::Overlay, label_en: "Hint banner", label_ja: "ヒントバナー", desc_en: "Top-centre ESC and pause hint while glow is on.", desc_ja: "グロー中にESCと一時停止を示す上部中央バナー。", tip_en: "The banner appears inside screenshots only while input is active. The frame itself stays hidden during captures.", tip_ja: "バナーは入力中のみスクリーンショット内に現れます。枠自体はキャプチャ中は隠れたままです。" },
     SettingMeta { id: "preview_enabled", tab: SettingsTab::Overlay, label_en: "Activity display", label_ja: "アクティビティ表示", desc_en: "Show the live operation activity display (steps and effects).", desc_ja: "操作中の手順と効果をライブ表示するアクティビティ表示を表示します。", tip_en: "The display stays up for the whole operation, never steals focus, and hides during agent screenshots.", tip_ja: "表示は操作全体を通して残り、フォーカスを奪わず、エージェントのスクリーンショット中は隠れます。" },
@@ -1246,11 +1243,9 @@ struct SettingsApp {
     server_port: String,
     server_public_url: String,
     overlay_enabled: bool,
-    operating_popup_enabled: bool,
     preview_enabled: bool,
     overlay_mode: String,
     input_hint_banner: bool,
-    preview_timeout_s: u64,
     handoff_prompt: String,
     handoff_idle_threshold_s: u64,
     handoff_timeout_s: u64,
@@ -1588,11 +1583,9 @@ impl SettingsApp {
             server_port: cfg.server_port.map(|p| p.to_string()).unwrap_or_default(),
             server_public_url: cfg.server_public_url.clone().unwrap_or_default(),
             overlay_enabled: cfg.overlay_enabled,
-            operating_popup_enabled: cfg.operating_popup_enabled,
             preview_enabled: cfg.preview_enabled,
             overlay_mode: cfg.overlay_mode.clone(),
             input_hint_banner: cfg.input_hint_banner,
-            preview_timeout_s: cfg.preview_timeout_s,
             handoff_prompt: cfg.handoff_prompt.clone(),
             handoff_idle_threshold_s: cfg.handoff_idle_threshold_s,
             handoff_timeout_s: cfg.handoff_timeout_s,
@@ -1900,11 +1893,9 @@ impl SettingsApp {
         };
         cfg.setup_done = self.setup_done || !self.oauth_clients.is_empty();
         cfg.overlay_enabled = self.overlay_enabled;
-        cfg.operating_popup_enabled = self.operating_popup_enabled;
         cfg.preview_enabled = self.preview_enabled;
         cfg.overlay_mode = self.overlay_mode.clone();
         cfg.input_hint_banner = self.input_hint_banner;
-        cfg.preview_timeout_s = self.preview_timeout_s;
         cfg.handoff_prompt = self.handoff_prompt.clone();
         cfg.handoff_idle_threshold_s = self.handoff_idle_threshold_s;
         cfg.handoff_timeout_s = self.handoff_timeout_s;

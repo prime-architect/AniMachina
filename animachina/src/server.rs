@@ -2407,7 +2407,6 @@ const INPUT_TOOLS: [&str; 15] = [
                                 "server_port": cfg.server_port,
                                 "loopback_only": cfg.loopback_only,
                                 "overlay_enabled": cfg.overlay_enabled,
-                                "operating_popup_enabled": cfg.operating_popup_enabled,
                                 "preview_enabled": cfg.preview_enabled,
                                 "captures_ttl_seconds": cfg.captures_ttl_s,
                                 "captures_max_bytes": cfg.captures_max_bytes,
@@ -6573,13 +6572,12 @@ impl CuServer {
                 // evaluated settles to "not_required" silently.
                 self.shared.handoff_settle_unresolved();
                 {
-                    // Clear the preview frame, so the next operation
-                    // does not resurrect the previous one's last
-                    // action before its own first action lands.
+                    // Clear the activity feed, so the next operation
+                    // does not resurrect the previous one's steps
+                    // before its own first action lands.
                     let mut pv = self.shared.preview.lock().unwrap();
                     pv.seq = 0;
-                    pv.rgba.clear();
-                    pv.pending = None;
+                    pv.lines.clear();
                     pv.dismissed = false;
                 }
                 if was_cancelled {
@@ -6626,7 +6624,7 @@ impl CuServer {
                         "owner_session": op.owner,
                         "end_reason": op.end_reason.map(|r| r.as_str()),
                         "preview_visible": pv.visible,
-                        "preview_label": pv.label,
+                        "preview_label": pv.lines.back().cloned().unwrap_or_default(),
                         "preview_enabled": cfg.preview_enabled,
                         "seconds_since_last_call": op.last_call.map(|t| (t.elapsed().as_secs_f64() * 10.0).round() / 10.0),
                         "profile": cfg.profile.as_str(),

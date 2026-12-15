@@ -567,11 +567,17 @@ pub fn spawn_events_watcher(shared: Arc<Shared>) {
                 }
             }
             region_prev.retain(|r, _| regions.contains(r));
-            if !events.is_empty() && !subs_snapshot.is_empty() {
+            if !events.is_empty() {
+                // Always land events in the bounded log (catch-up
+                // for late subscribers and the activity display
+                // feed), even with no subscribers right now.
+                for (topic, params, _region) in &events {
+                    shared.event_log.append(topic, params.clone());
+                }
+                if !subs_snapshot.is_empty() {
                 match shared.tokio_handle() {
                     Some(_) => {
                         for (topic, params, region) in &events {
-                            shared.event_log.append(topic, params.clone());
                             for (sid, set) in &subs_snapshot {
                                 if !set.topics.contains(topic) {
                                     continue;
@@ -589,6 +595,7 @@ pub fn spawn_events_watcher(shared: Arc<Shared>) {
                             tracing::warn!("events: no tokio handle; notifications suppressed");
                         }
                     }
+                }
                 }
             }
             prev_fg = Some(fg);

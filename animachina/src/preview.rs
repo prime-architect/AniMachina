@@ -1,21 +1,22 @@
-//! Action preview window (v1.2.0, modelled on Cua Driver's
-//! experimental PiP preview): a small always-on-top window at the
-//! top-right of the primary display that shows what the agent just
-//! did — the post-action capture of the target window (or of the
-//! screen for coordinate actions) plus a one-line label.
-//!
-//! The window never steals focus: it is WS_EX_NOACTIVATE, is shown
-//! with SW_SHOWNOACTIVATE, and answers WM_MOUSEACTIVATE with
-//! MA_NOACTIVATE. It is NOT click-through, because it carries two
-//! buttons the user can click without activating it:
+//! Live operation activity display (repurposed preview window,
+//! D12): a small always-on-top window at the top-right of the
+//! primary display showing the current operation's label and
+//! elapsed time plus a scrolling feed of plain-language steps
+//! and effects. It stays up for the whole operation (no timeout)
+//! and never steals focus: WS_EX_NOACTIVATE, SW_SHOWNOACTIVATE,
+//! WM_MOUSEACTIVATE answered with MA_NOACTIVATE. It is NOT
+//! click-through, because it carries two buttons:
 //!   [Bring to front]  raise the window the last action targeted
-//!   [Close]           dismiss the preview until the next action
+//!   [Close]           dismiss the display until the next step
 //!
 //! Like the operation overlay, the window hides itself while the
 //! screenshot tool captures (the op.suspend counter), so agent
-//! screenshots never contain it. Frames are pushed from the
-//! server's dispatch after each successful action tool call; text
-//! input is labelled by character count only, never by content
+//! screenshots never contain it. The feed is fed from the
+//! existing streams only: tool steps/effects arrive via
+//! queue_after_action at the server dispatch (same hook the old
+//! preview used), and desktop process/window events arrive from
+//! the events watcher log (events.rs) — no parallel pipeline.
+//! Typed text is described by length only, never by content
 //! (same rule as the audit log).
 
 use std::sync::{Arc, OnceLock};
@@ -46,39 +47,41 @@ use crate::win;
 
 pub const WIN_W: i32 = 460;
 const PAD: i32 = 10;
-const IMG_W: i32 = WIN_W - PAD * 2; // 440, matches capture::PREVIEW_W
+const IMG_W: i32 = WIN_W - PAD * 2;
 const BAR_H: i32 = 46;
 const HDR_H: i32 = 30;
 const MARGIN: i32 = 16;
+const FEED_MAX: usize = 6; // visible feed rows
+const FEED_CAP: usize = 48; // retained feed lines per operation
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 static DOWN_BTN: std::sync::Mutex<i32> = std::sync::Mutex::new(0); // 0 none, 1 front, 2 close
 
 pub fn spawn(shared: Arc<Shared>) {
     let _ = SHARED.set(shared.clone());
-    let worker_shared = shared.clone();
-    std::thread::spawn(move || capture_worker(worker_shared));
     std::thread::spawn(move || run(shared));
 }
 
-/// Called by the server after a successful action tool call. Cheap
-/// and non-blocking: it only records what happened (label + target
-/// window). The capture worker performs the settle wait and the
-/// actual capture off the response path, coalescing bursts of
-/// actions into a single capture of the latest one.
+/// Called by the server after a successful tool call. Appends
+/// the plain-language step (and any effect line) to the activity
+/// feed; the preview thread renders it. Cheap and non-blocking.
 pub fn queue_after_action(shared: &Arc<Shared>, name: &str, args: Option<&Map<String, Value>>) {
     if !shared.config.read().unwrap().preview_enabled {
         return;
     }
-    let label = action_label(name, args);
+    let lines = activity_lines(name, args);
     let target = target_hwnd(name, args);
     {
         let mut pv = shared.preview.lock().unwrap();
-        pv.pending = Some(crate::state::PendingPreview {
-            label,
-            target_hwnd: target,
-            at: std::time::Instant::now(),
-        });
+        for l in lines {
+            pv.lines.push_back(l);
+            while pv.lines.len() > FEED_CAP {
+                pv.lines.pop_front();
+            }
+        }
+        pv.target_hwnd = target;
+        pv.seq += 1;
+        pv.dismissed = false;
     }
     shared.preview_cv.notify_all();
 }
@@ -111,65 +114,6 @@ impl Drop for SuspendGuard {
     }
 }
 
-/// Capture worker: waits for queued actions, lets the UI settle
-/// for 120 ms after the latest one, then captures. For screen
-/// frames (coordinate actions) the preview hides itself first, so
-/// it never appears inside its own frame; PrintWindow captures of
-/// a target window are unaffected either way.
-fn capture_worker(shared: Arc<Shared>) {
-    loop {
-        let pending = {
-            let mut pv = shared.preview.lock().unwrap();
-            loop {
-                if pv.pending.is_some() {
-                    let elapsed = pv.pending.as_ref().unwrap().at.elapsed();
-                    if elapsed >= Duration::from_millis(120) {
-                        break pv.pending.take().unwrap();
-                    }
-                    let (guard, _) = shared
-                        .preview_cv
-                        .wait_timeout(pv, Duration::from_millis(120) - elapsed)
-                        .unwrap();
-                    pv = guard;
-                } else {
-                    pv = shared.preview_cv.wait(pv).unwrap();
-                }
-            }
-        };
-        let screen_frame = pending.target_hwnd == 0;
-        if screen_frame {
-            {
-                let mut pv = shared.preview.lock().unwrap();
-                pv.suspend += 1;
-            }
-            std::thread::sleep(Duration::from_millis(70));
-        }
-        let frame = capture::grab_preview_rgba(pending.target_hwnd);
-        if screen_frame {
-            let mut pv = shared.preview.lock().unwrap();
-            pv.suspend = pv.suspend.saturating_sub(1);
-        }
-        if let Some((rgba, w, h)) = frame {
-            // The operation may have ended while this capture was
-            // in flight; never resurrect its frame afterwards.
-            if !shared.op.lock().unwrap().active {
-                continue;
-            }
-            let mut pv = shared.preview.lock().unwrap();
-            pv.rgba = rgba;
-            pv.w = w;
-            pv.h = h;
-            pv.label = pending.label;
-            pv.target_hwnd = pending.target_hwnd;
-            pv.seq += 1;
-            pv.dismissed = false;
-            // New frame: the timeout clock starts when this frame
-            // is presented, not at the previous frame's show time.
-            pv.shown_at = None;
-        }
-    }
-}
-
 fn arg_str(args: Option<&Map<String, Value>>, key: &str) -> String {
     args.and_then(|a| a.get(key))
         .and_then(|v| v.as_str())
@@ -185,39 +129,149 @@ fn arg_i64(args: Option<&Map<String, Value>>, key: &str, dflt: i64) -> i64 {
 
 /// One-line, content-safe description of an action. Typed text is
 /// described by length only — never by its content.
-fn action_label(name: &str, args: Option<&Map<String, Value>>) -> String {
+fn step_line(name: &str, args: Option<&Map<String, Value>>) -> String {
     match name {
-        "click" => format!(
-            "click ({}, {}) x{}",
-            arg_i64(args, "x", 0),
-            arg_i64(args, "y", 0),
-            arg_i64(args, "clicks", 1)
-        ),
+        "click" => {
+            let n = arg_i64(args, "clicks", 1);
+            if n > 1 {
+                format!("Clicked ({}, {}) x{n}", arg_i64(args, "x", 0), arg_i64(args, "y", 0))
+            } else {
+                format!("Clicked ({}, {})", arg_i64(args, "x", 0), arg_i64(args, "y", 0))
+            }
+        }
         "mouse_move" => format!(
-            "mouse_move ({}, {})",
+            "Moved pointer to ({}, {})",
             arg_i64(args, "x", 0),
             arg_i64(args, "y", 0)
         ),
         "drag" => format!(
-            "drag ({}, {}) -> ({}, {})",
+            "Dragged ({}, {}) → ({}, {})",
             arg_i64(args, "x1", 0),
             arg_i64(args, "y1", 0),
             arg_i64(args, "x2", 0),
             arg_i64(args, "y2", 0)
         ),
-        "scroll" => format!("scroll {}", arg_i64(args, "amount", 0)),
-        "key_press" => format!("key_press {}", arg_str(args, "keys")),
+        "scroll" => format!("Scrolled {}", arg_i64(args, "amount", 0)),
+        "key_press" => format!("Pressed {}", arg_str(args, "keys")),
         "type_text" => format!(
-            "type_text ({} chars)",
+            "Typed {} characters",
             arg_str(args, "text").chars().count()
         ),
-        "focus_window" => format!("focus_window '{}'", arg_str(args, "title")),
-        "invoke_element" => format!("invoke_element ({})", arg_str(args, "pattern")),
+        "focus_window" => format!("Focused '{}'", arg_str(args, "title")),
+        "invoke_element" => format!("Activated element ({})", arg_str(args, "pattern")),
         "set_element_value" => format!(
-            "set_element_value ({} chars)",
+            "Set element value ({} chars)",
             arg_str(args, "value").chars().count()
         ),
-        other => other.to_string(),
+        "operation_begin" => "Began operation".to_string(),
+        "operation_end" => "Ended operation".to_string(),
+        "screenshot" => "Took a screenshot".to_string(),
+        other => humanize_tool(other),
+    }
+}
+
+fn humanize_tool(name: &str) -> String {
+    let words = name.replace('_', " ");
+    let mut out = String::with_capacity(words.len());
+    for (i, c) in words.chars().enumerate() {
+        if i == 0 {
+            out.extend(c.to_uppercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+/// Effect lines for tools whose effect matters (files created/
+/// deleted, shell commands). Read-only tools get none.
+fn effect_lines(name: &str, args: Option<&Map<String, Value>>) -> Vec<String> {
+    let path = |key: &str| truncate_chars(&arg_str(args, key), 90);
+    match name {
+        "write_file" => {
+            if arg_i64(args, "offset", 0) == 0 && !arg_str(args, "path").is_empty() {
+                vec![format!("Wrote {}", path("path"))]
+            } else {
+                Vec::new()
+            }
+        }
+        "delete_file" => {
+            if arg_str(args, "path").is_empty() {
+                Vec::new()
+            } else {
+                vec![format!("Deleted {}", path("path"))]
+            }
+        }
+        "restore_quarantined" => {
+            if arg_str(args, "dest").is_empty() {
+                Vec::new()
+            } else {
+                vec![format!("Restored {}", path("dest"))]
+            }
+        }
+        "exec" => {
+            let cmd = arg_str(args, "command");
+            if cmd.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![format!("Shell: {}", truncate_chars(cmd.trim(), 90))]
+            }
+        }
+        "shell_open" => {
+            let n = arg_str(args, "name");
+            if n.is_empty() {
+                vec!["Opened shell session".to_string()]
+            } else {
+                vec![format!("Opened shell session '{n}'")]
+            }
+        }
+        "shell_send" => vec![format!(
+            "Shell input ({} chars)",
+            arg_str(args, "input").chars().count()
+        )],
+        "shell_close" => vec!["Closed shell session".to_string()],
+        _ => Vec::new(),
+    }
+}
+
+/// Full feed contribution of one tool call: step line plus any
+/// effect lines.
+fn activity_lines(name: &str, args: Option<&Map<String, Value>>) -> Vec<String> {
+    let mut out = vec![step_line(name, args)];
+    out.extend(effect_lines(name, args));
+    out
+}
+
+/// Desktop-effect feed lines from the events watcher log
+/// (process starts and window opens during the operation).
+fn event_line(rec: &crate::events::EventRecord) -> Option<String> {
+    match rec.topic.as_str() {
+        "process_started" => {
+            let n = rec
+                .params
+                .pointer("/process/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            (!n.is_empty()).then(|| format!("Started {n}"))
+        }
+        "window_opened" => {
+            let t = rec
+                .params
+                .pointer("/window/title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            (!t.trim().is_empty()).then(|| format!("Opened '{}'", truncate_chars(t.trim(), 60)))
+        }
+        _ => None,
     }
 }
 
@@ -418,20 +472,22 @@ fn blit(buf: &mut [u8], win_w: i32, win_h: i32, img: &[u8], iw: u32, ih: u32, x0
 // ---------- rendering ----------
 
 struct Frame {
-    rgba: Vec<u8>,
-    w: u32,
-    h: u32,
-    label: String,
+    op_label: String,
+    elapsed_s: u64,
+    lines: Vec<String>,
+    ja: bool,
 }
 
 /// Render the whole preview window bitmap; also reports the button
 /// rectangles (window coordinates) for hit-testing.
-fn render(frame: &Frame, ja: bool, shimmer: bool) -> (Vec<u8>, i32, i32, (i32, i32, i32, i32), (i32, i32, i32, i32)) {
+fn render(frame: &Frame) -> (Vec<u8>, i32, i32, (i32, i32, i32, i32), (i32, i32, i32, i32)) {
+    let ja = frame.ja;
     let front_txt = if ja { "前面に表示" } else { "Bring to front" };
     let close_txt = if ja { "閉じる" } else { "Close" };
 
-    let img_h = frame.h as i32;
-    let img_y = PAD + HDR_H + 4;
+    let feed_h = FEED_MAX as i32 * 27;
+    let img_y = PAD + HDR_H + 26 + 6;
+    let img_h = feed_h;
     let win_h = img_y + img_h + 10 + BAR_H + PAD;
     let mut buf = vec![0u8; (WIN_W * win_h * 4) as usize];
 
@@ -454,7 +510,7 @@ fn render(frame: &Frame, ja: bool, shimmer: bool) -> (Vec<u8>, i32, i32, (i32, i
     }
 
     // header: status dot + Preview (overhaul Part D.3)
-    let hdr_txt = if ja { "\u{30d7}\u{30ec}\u{30d3}\u{30e5}\u{30fc}" } else { "Preview" };
+    let hdr_txt = if ja { "アクティビティ表示" } else { "Activity" };
     let dot_cx = PAD + 6;
     let dot_cy = PAD + HDR_H / 2;
     for y in (dot_cy - 6)..(dot_cy + 6) {
@@ -472,46 +528,53 @@ fn render(frame: &Frame, ja: bool, shimmer: bool) -> (Vec<u8>, i32, i32, (i32, i
     if let Some((timg, tw, th)) = render_line(hdr_txt, 17, 600, (148, 163, 184)) {
         blit(&mut buf, WIN_W, win_h, &timg, tw, th, dot_cx + 12, PAD + (HDR_H - th as i32) / 2);
     }
+    // elapsed time, right-aligned in the header row
+    let elapsed_txt = format!("{}:{:02}", frame.elapsed_s / 60, frame.elapsed_s % 60);
+    if let Some((timg, tw, th)) = render_line(&elapsed_txt, 17, 600, (148, 163, 184)) {
+        blit(&mut buf, WIN_W, win_h, &timg, tw, th, WIN_W - PAD - tw as i32, PAD + (HDR_H - th as i32) / 2);
+    }
+    // operation label under the header
+    let op_y = PAD + HDR_H + 2;
+    let mut op_core = frame.op_label.clone();
+    let mut op_text = op_core.clone();
+    while !op_text.is_empty() && measure_text(&op_text, 18, 600) > IMG_W - 4 {
+        op_core.pop();
+        op_text = if op_core.is_empty() {
+            String::new()
+        } else {
+            format!("{op_core}…")
+        };
+    }
+    if let Some((timg, tw, th)) = render_line(&op_text, 18, 600, (226, 232, 240)) {
+        blit(&mut buf, WIN_W, win_h, &timg, tw, th, PAD + 2, op_y + (24 - th as i32) / 2);
+    }
 
-    // captured frame, centred in the image area
-    let img_x = PAD + (IMG_W - frame.w as i32) / 2;
-    for ty in 0..frame.h as i32 {
-        for tx in 0..frame.w as i32 {
-            let si = ((ty * frame.w as i32 + tx) * 4) as usize;
-            if si + 3 >= frame.rgba.len() {
-                continue;
-            }
-            let (dx, dy) = (img_x + tx, img_y + ty);
-            let di = ((dy * WIN_W + dx) * 4) as usize;
-            buf[di] = frame.rgba[si];
-            buf[di + 1] = frame.rgba[si + 1];
-            buf[di + 2] = frame.rgba[si + 2];
-            buf[di + 3] = 255;
+    // activity feed: earlier lines muted, current step prominent
+    let n = frame.lines.len();
+    for (i, line) in frame.lines.iter().enumerate() {
+        let last = i + 1 == n;
+        let (px, weight, rgb) = if last {
+            (19, 600, (240, 244, 248))
+        } else {
+            (16, 500, (148, 163, 184))
+        };
+        let mut core = line.clone();
+        let mut text = core.clone();
+        while !text.is_empty() && measure_text(&text, px, weight) > IMG_W - 4 {
+            core.pop();
+            text = if core.is_empty() {
+                String::new()
+            } else {
+                format!("{core}…")
+            };
+        }
+        if let Some((timg, tw, th)) = render_line(&text, px, weight, rgb) {
+            let ly = img_y + (i as i32) * 27 + (27 - th as i32) / 2;
+            blit(&mut buf, WIN_W, win_h, &timg, tw, th, PAD + 2, ly);
         }
     }
 
-    // bottom bar: buttons on the right, label ellipsised to fit
-    // progress shimmer between the image and the bottom bar
-    // while an action is in flight (overhaul Part D.3)
-    if shimmer {
-        let phase = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| (d.as_millis() % 1200) as i32)
-            .unwrap_or(0) as f32)
-            / 1200.0;
-        let seg_w = 110.0f32;
-        let seg_cx = PAD as f32 + phase * (IMG_W as f32 + seg_w) - seg_w / 2.0;
-        let sy = img_y + img_h + 3;
-        for x in PAD..(PAD + IMG_W) {
-            let fall = 1.0 - ((x as f32 - seg_cx).abs() / seg_w).min(1.0);
-            if fall > 0.0 {
-                for yy in sy..(sy + 3) {
-                    let i = ((yy * WIN_W + x) * 4) as usize;
-                    over(&mut buf[i..i + 4], 96, 165, 250, (150.0 * fall) as u8);
-                }
-            }
-        }
-    }
+    // bottom bar: buttons on the right
     let bar_y = img_y + img_h + 10;
     let btn_h = 30;
     let btn_y = bar_y + (BAR_H - btn_h) / 2;
@@ -550,31 +613,6 @@ fn render(frame: &Frame, ja: bool, shimmer: bool) -> (Vec<u8>, i32, i32, (i32, i
                 by + (bh - th as i32) / 2,
             );
         }
-    }
-
-    // label: shrink by ellipsis until it fits left of the buttons
-    let avail = front_rect.0 - PAD - 10;
-    let mut core = frame.label.clone();
-    let mut label = core.clone();
-    while !label.is_empty() && measure_text(&label, 19, 500) > avail {
-        core.pop();
-        label = if core.is_empty() {
-            String::new()
-        } else {
-            format!("{core}…")
-        };
-    }
-    if let Some((timg, tw, th)) = render_line(&label, 19, 500, (226, 232, 240)) {
-        blit(
-            &mut buf,
-            WIN_W,
-            win_h,
-            &timg,
-            tw,
-            th,
-            PAD + 2,
-            bar_y + (BAR_H - th as i32) / 2,
-        );
     }
 
     (buf, WIN_W, win_h, front_rect, close_rect)
@@ -694,17 +732,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 
-/// Preview auto-dismiss: true when a shown frame has been up at
-/// least timeout_s seconds (0 disables the timeout).
-fn preview_timed_out(
-    shown_at: Option<std::time::Instant>,
-    timeout_s: u64,
-    now: std::time::Instant,
-) -> bool {
-    timeout_s > 0
-        && shown_at.map_or(false, |t| now.duration_since(t).as_secs() >= timeout_s)
-}
-
 fn run(shared: Arc<Shared>) {
     let (sw, _sh) = capture::screen_size();
     if sw <= 0 {
@@ -753,7 +780,10 @@ fn run(shared: Arc<Shared>) {
     }
     let win_x = sw - WIN_W - MARGIN;
 
-    let mut rendered_seq: u64 = 0;
+    let mut rendered_key: (u64, u64) = (0, 0);
+    let mut prev_active = false;
+    let mut op_started: Option<std::time::Instant> = None;
+    let mut ev_cursor: u64 = 0;
     loop {
         unsafe {
             let mut msg = MSG::default();
@@ -766,56 +796,80 @@ fn run(shared: Arc<Shared>) {
         // taking another: the overlay thread historically took
         // op -> config while this thread took config -> op, which
         // (with the config watcher's write) could deadlock.
-        let (want, frame, seq, ja, shimmer) = {
-            let (preview_on, ja, timeout_s) = {
+        let (want, frame, seq) = {
+            let (preview_on, ja) = {
                 let cfg = shared.config.read().unwrap();
-                (
-                    cfg.preview_enabled,
-                    crate::config::os_is_japanese(),
-                    cfg.preview_timeout_s,
-                )
+                (cfg.preview_enabled, crate::config::os_is_japanese())
             };
-            let (active, cancelled, op_suspend) = {
+            let (active, op_label, cancelled, op_suspend) = {
                 let op = shared.op.lock().unwrap();
-                (op.active, op.cancelled, op.suspend)
+                (op.active, op.label.clone(), op.cancelled, op.suspend)
             };
-            let mut pv = shared.preview.lock().unwrap();
-            let timed_out = preview_timed_out(
-                pv.shown_at,
-                timeout_s,
-                std::time::Instant::now(),
-            );
-            let shimmer = pv.pending.is_some()
-                || pv.shown_at.map_or(false, |t| t.elapsed() < Duration::from_millis(900));
-            if timed_out && !pv.dismissed {
-                pv.dismissed = true;
+            // Operation edges: start the elapsed clock and clear
+            // the feed; backlog events predate this operation.
+            if active && !prev_active {
+                op_started = Some(std::time::Instant::now());
+                ev_cursor = shared.event_log.since(0, 0).1;
+                let mut pv = shared.preview.lock().unwrap();
+                pv.lines.clear();
+                pv.seq += 1;
             }
+            if !active && prev_active {
+                op_started = None;
+                let mut pv = shared.preview.lock().unwrap();
+                pv.lines.clear();
+                pv.seq += 1;
+            }
+            prev_active = active;
+            if active && preview_on {
+                let (recs, latest, _trunc) = shared.event_log.since(ev_cursor, 32);
+                ev_cursor = latest;
+                let new_lines: Vec<String> =
+                    recs.iter().filter_map(event_line).collect();
+                if !new_lines.is_empty() {
+                    let mut pv = shared.preview.lock().unwrap();
+                    for l in new_lines {
+                        pv.lines.push_back(l);
+                        while pv.lines.len() > FEED_CAP {
+                            pv.lines.pop_front();
+                        }
+                    }
+                    pv.seq += 1;
+                    pv.dismissed = false;
+                }
+            }
+            let elapsed_s = op_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            let pv = shared.preview.lock().unwrap();
             let want = preview_on
                 && active
                 && !cancelled
                 && op_suspend == 0
                 && pv.suspend == 0
-                && pv.seq > 0
                 && !pv.dismissed
-                && !timed_out;
-            let frame = if want && (pv.seq != rendered_seq || shimmer) {
+                && (!pv.lines.is_empty() || op_started.is_some());
+            let frame = if want && (pv.seq, elapsed_s) != rendered_key {
+                let skip = pv.lines.len().saturating_sub(FEED_MAX);
                 Some(Frame {
-                    rgba: pv.rgba.clone(),
-                    w: pv.w,
-                    h: pv.h,
-                    label: pv.label.clone(),
+                    op_label: if op_label.trim().is_empty() {
+                        "—".to_string()
+                    } else {
+                        op_label.clone()
+                    },
+                    elapsed_s,
+                    lines: pv.lines.iter().skip(skip).cloned().collect(),
+                    ja,
                 })
             } else {
                 None
             };
-            (want, frame, pv.seq, ja, shimmer)
+            (want, frame, pv.seq)
         };
         let visible = shared.preview.lock().unwrap().visible;
         if !want {
             // Unconditional SW_HIDE: tracked visibility can desync
             // from the OS window (UpdateLayeredWindow presents
             // implicitly), and a hide gated on the tracked flag
-            // then never fires, leaving the preview stuck on
+            // then never fires, leaving the display stuck on
             // screen with dead buttons. SW_HIDE on an already
             // hidden window is a no-op, so always reconcile.
             unsafe {
@@ -825,24 +879,23 @@ fn run(shared: Arc<Shared>) {
                 let mut pv = shared.preview.lock().unwrap();
                 pv.visible = false;
             }
+            rendered_key = (0, 0);
         } else if let Some(frame) = frame {
-            let (buf, w, h, front, close) = render(&frame, ja, shimmer);
+            let elapsed_s = frame.elapsed_s;
+            let (buf, w, h, front, close) = render(&frame);
             {
                 let mut pv = shared.preview.lock().unwrap();
                 pv.btn_front = front;
                 pv.btn_close = close;
             }
-            let is_new_frame = seq != rendered_seq;
-            let win_y = MARGIN;
-            if present(hwnd, &buf, w, h, win_x, win_y) {
+            if present(hwnd, &buf, w, h, win_x, MARGIN) {
                 unsafe {
-                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), win_x, win_y, w, h, SWP_NOACTIVATE);
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), win_x, MARGIN, w, h, SWP_NOACTIVATE);
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 }
                 let mut pv = shared.preview.lock().unwrap();
                 pv.visible = true;
-                if is_new_frame { pv.shown_at = Some(std::time::Instant::now()); }
-                rendered_seq = seq;
+                rendered_key = (seq, elapsed_s);
             } else {
                 // Never leave an implicitly presented window
                 // unaccounted: force hidden so tracked state and
@@ -854,9 +907,8 @@ fn run(shared: Arc<Shared>) {
             }
         } else if !visible {
             // Frame unchanged but the window was hidden (e.g. a new
-            // operation after dismissal): re-present the last render
-            // by forcing a re-render next tick.
-            rendered_seq = 0;
+            // operation after dismissal): force a re-render.
+            rendered_key = (0, 0);
         }
         std::thread::sleep(Duration::from_millis(40));
     }
@@ -868,19 +920,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_timeout_math() {
-        let now = std::time::Instant::now();
-        assert!(!preview_timed_out(None, 30, now));
-        assert!(!preview_timed_out(Some(now), 30, now));
-        assert!(preview_timed_out(
-            Some(now - Duration::from_secs(31)),
-            30,
-            now
-        ));
-        assert!(!preview_timed_out(
-            Some(now - Duration::from_secs(3600)),
-            0,
-            now
-        ));
+    fn activity_lines_format_steps_and_effects() {
+        let args = |v: serde_json::Value| {
+            v.as_object().cloned()
+        };
+        assert_eq!(
+            activity_lines("click", args(serde_json::json!({"x": 10, "y": 20})).as_ref()),
+            vec!["Clicked (10, 20)"]
+        );
+        assert_eq!(
+            activity_lines("type_text", args(serde_json::json!({"text": "secret words"})).as_ref()),
+            vec!["Typed 12 characters"]
+        );
+        assert_eq!(
+            activity_lines(
+                "write_file",
+                args(serde_json::json!({"path": "C:\\tmp\\a.txt", "offset": 0})).as_ref()
+            ),
+            vec!["Write file", "Wrote C:\\tmp\\a.txt"]
+        );
+        assert_eq!(
+            activity_lines(
+                "write_file",
+                args(serde_json::json!({"path": "C:\\tmp\\a.txt", "offset": 5})).as_ref()
+            ),
+            vec!["Write file"]
+        );
+        assert_eq!(
+            activity_lines("exec", args(serde_json::json!({"command": "echo hi"})).as_ref()),
+            vec!["Exec", "Shell: echo hi"]
+        );
+        assert_eq!(
+            activity_lines("delete_file", args(serde_json::json!({"path": "C:\\tmp\\b.txt"})).as_ref()),
+            vec!["Delete file", "Deleted C:\\tmp\\b.txt"]
+        );
+    }
+
+    #[test]
+    fn event_lines_cover_process_and_window() {
+        let rec = crate::events::EventRecord {
+            seq: 1,
+            topic: "process_started".to_string(),
+            params: serde_json::json!({"process": {"pid": 5, "name": "notepad.exe"}}),
+        };
+        assert_eq!(event_line(&rec).as_deref(), Some("Started notepad.exe"));
+        let rec2 = crate::events::EventRecord {
+            seq: 2,
+            topic: "foreground_changed".to_string(),
+            params: serde_json::json!({}),
+        };
+        assert!(event_line(&rec2).is_none());
     }
 }

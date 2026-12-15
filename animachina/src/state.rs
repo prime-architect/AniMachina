@@ -175,53 +175,36 @@ impl Default for OpState {
     }
 }
 
-/// A queued preview capture (see preview.rs). queue_after_action
-/// stores the latest action here; the capture worker takes it
-/// after a short settle delay, coalescing bursts of actions into
-/// one capture of the most recent one.
-pub struct PendingPreview {
-    pub label: String,
-    pub target_hwnd: isize,
-    pub at: std::time::Instant,
-}
-
-/// Latest action-preview frame (see preview.rs). The server pushes
-/// a frame after each successful action; the preview thread renders
-/// it into the small top-right window.
+/// Live operation activity feed (see preview.rs). The server
+/// appends one plain-language line per successful tool call
+/// (steps and file/process/shell effects); desktop events from
+/// the events watcher are appended by the preview thread. The
+/// preview thread renders the feed into the top-right window
+/// for the whole operation.
 pub struct PreviewState {
-    pub rgba: Vec<u8>, // straight-alpha RGBA, w x h
-    pub w: u32,
-    pub h: u32,
-    pub label: String,
+    pub lines: std::collections::VecDeque<String>,
     pub target_hwnd: isize, // window the last action acted on
     pub seq: u64,           // bumped on every push
     pub dismissed: bool,    // user clicked Close; hide until next push
-    pub pending: Option<PendingPreview>,
-    pub suspend: u32, // >0: keep hidden (coordinate action in flight / worker screen capture)
+    pub suspend: u32, // >0: keep hidden (coordinate action in flight / capture)
     pub hwnd: isize,
     pub visible: bool,
     pub btn_front: (i32, i32, i32, i32), // x, y, w, h, window coords
     pub btn_close: (i32, i32, i32, i32),
-    pub shown_at: Option<std::time::Instant>, // last present time (timeout)
 }
 
 impl Default for PreviewState {
     fn default() -> Self {
         Self {
-            rgba: Vec::new(),
-            w: 0,
-            h: 0,
-            label: String::new(),
+            lines: std::collections::VecDeque::new(),
             target_hwnd: 0,
             seq: 0,
             dismissed: false,
-            pending: None,
             suspend: 0,
             hwnd: 0,
             visible: false,
             btn_front: (0, 0, 0, 0),
             btn_close: (0, 0, 0, 0),
-            shown_at: None,
         }
     }
 }
@@ -1326,8 +1309,7 @@ impl Shared {
         {
             let mut pv = self.preview.lock().unwrap();
             pv.seq = 0;
-            pv.rgba.clear();
-            pv.pending = None;
+            pv.lines.clear();
             pv.dismissed = false;
             pv.visible = false;
         }
@@ -1530,7 +1512,7 @@ mod op_tests {
             let mut pv = s.preview.lock().unwrap();
             pv.seq = 3;
             pv.visible = true;
-            pv.rgba = vec![1, 2, 3];
+            pv.lines.push_back("leftover step".to_string());
         }
         assert!(s.control_acquire("s1", "c@1", Duration::from_secs(30)).is_ok());
         assert!(s.end_operation_if_owner("s1", OpEndReason::Explicit));
@@ -1540,7 +1522,7 @@ mod op_tests {
         drop(op);
         let pv = s.preview.lock().unwrap();
         assert_eq!(pv.seq, 0);
-        assert!(!pv.visible && pv.rgba.is_empty());
+        assert!(!pv.visible && pv.lines.is_empty());
         assert!(s.control_holder(Duration::from_secs(30)).is_none());
     }
 

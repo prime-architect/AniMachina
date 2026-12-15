@@ -185,7 +185,6 @@ pub struct Config {
     pub server_public_url: Option<String>,
     /// [overlay] presentation settings.
     pub overlay_enabled: bool,
-    pub operating_popup_enabled: bool,
     /// [overlay] when the glow may show (Prompt 12):
     /// "input_only" (default: only while physical input is
     /// delivered), "always" (legacy: any operation), or "off"
@@ -211,11 +210,9 @@ pub struct Config {
     /// timeout) during which further prompts are suppressed.
     /// Default 300.
     pub handoff_cooldown_s: u64,
-    /// [preview] action preview window (top-right, no focus steal).
+    /// [preview] live operation activity display (top-right,
+    /// no focus steal); operation-scoped, no timeout (D12).
     pub preview_enabled: bool,
-    /// [preview] auto-dismiss seconds after a frame is shown;
-    /// 0 = never time out. Default 30.
-    pub preview_timeout_s: u64,
     /// [files] jail roots for read_file/write_file/list_dir, in
     /// addition to the default root (the user profile).
     pub file_roots: Vec<PathBuf>,
@@ -358,7 +355,7 @@ impl Default for Config {
             // retained but default OFF; the app lives in the tray
             // unless the user opens it.
             overlay_enabled: false,
-            operating_popup_enabled: true,
+
             overlay_mode: "input_only".to_string(),
             input_hint_banner: true,
             handoff_prompt: "auto".to_string(),
@@ -366,7 +363,7 @@ impl Default for Config {
             handoff_timeout_s: 30,
             handoff_cooldown_s: 300,
             preview_enabled: false,
-            preview_timeout_s: 30,
+
             file_roots: Vec::new(),
             gui_gate: GuiGate::Auto,
             gate_idle_seconds: 60,
@@ -520,7 +517,6 @@ struct RawFiles {
 #[derive(Deserialize, Default)]
 struct RawPreview {
     enabled: Option<bool>,
-    timeout_seconds: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -536,7 +532,6 @@ struct RawServer {
 #[derive(Deserialize, Default)]
 struct RawOverlay {
     enabled: Option<bool>,
-    operating_popup: Option<bool>,
     mode: Option<String>,
     input_hint_banner: Option<bool>,
     handoff_prompt: Option<String>,
@@ -849,9 +844,6 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
         if let Some(b) = ov.enabled {
             cfg.overlay_enabled = b;
         }
-        if let Some(b) = ov.operating_popup {
-            cfg.operating_popup_enabled = b;
-        }
         if let Some(m) = ov.mode {
             match m.trim().to_lowercase().as_str() {
                 "input_only" | "always" | "off" => {
@@ -900,9 +892,6 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
     if let Some(pv) = raw.preview {
         if let Some(b) = pv.enabled {
             cfg.preview_enabled = b;
-        }
-        if let Some(n) = pv.timeout_seconds {
-            cfg.preview_timeout_s = n;
         }
     }
     if let Some(f) = raw.files {
@@ -1258,7 +1247,6 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     }
     out.push_str("\n[overlay]\n");
     out.push_str(&format!("enabled = {}\n", cfg.overlay_enabled));
-    out.push_str(&format!("operating_popup = {}\n", cfg.operating_popup_enabled));
     out.push_str(&format!("mode = \"{}\"\n", esc(&cfg.overlay_mode)));
     out.push_str(&format!("input_hint_banner = {}\n", cfg.input_hint_banner));
     out.push_str(&format!("handoff_prompt = \"{}\"\n", esc(&cfg.handoff_prompt)));
@@ -1267,7 +1255,6 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     out.push_str(&format!("handoff_cooldown_s = {}\n", cfg.handoff_cooldown_s));
     out.push_str("\n[preview]\n");
     out.push_str(&format!("enabled = {}\n", cfg.preview_enabled));
-    out.push_str(&format!("timeout_seconds = {}\n", cfg.preview_timeout_s));
     out.push_str("\n[operator]\n");
     out.push_str(&format!("hotkey = \"{}\"\n", esc(&cfg.operator_hotkey)));
     out.push_str(&format!("suspend_scope = \"{}\"\n", cfg.suspend_scope.as_str()));

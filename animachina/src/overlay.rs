@@ -170,9 +170,9 @@ unsafe extern "system" fn wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-/// Window proc for the operating popup: its static text
-/// children draw white on the popup's dark background.
-unsafe extern "system" fn popup_wndproc(
+/// Window proc for the hint banner: its static text
+/// children draw white on the banner's dark background.
+unsafe extern "system" fn banner_wndproc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -474,41 +474,10 @@ fn run(shared: Arc<Shared>) {
     let mut bitmaps: Vec<((OverlayMode, i32, i32), Vec<u8>)> = Vec::new();
     let mut esc_was_down = false;
     let mut f9_was_down = false;
-    // Operating popup: a small no-activate toolwindow shown
-    // while an operation runs, naming the controlling
-    // session. Static children carry the text.
-    let popup = unsafe {
-        let wc2 = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(popup_wndproc),
-            hInstance: hinst,
-            lpszClassName: windows::core::w!("AniMachinaOperatingPopup"),
-            hbrBackground: CreateSolidBrush(COLORREF(0x30241F)),
-            ..Default::default()
-        };
-        let _ = RegisterClassExW(&wc2);
-        let exstyle_pop =
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
-        CreateWindowExW(
-            exstyle_pop,
-            windows::core::w!("AniMachinaOperatingPopup"),
-            windows::core::w!("animachina operating"),
-            WS_POPUP,
-            0,
-            0,
-            340,
-            64,
-            None,
-            None,
-            Some(hinst),
-            None,
-        )
-        .ok()
-    };
     let banner = unsafe {
         let wc3 = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(popup_wndproc),
+            lpfnWndProc: Some(banner_wndproc),
             hInstance: hinst,
             lpszClassName: windows::core::w!("AniMachinaHintBanner"),
             hbrBackground: CreateSolidBrush(COLORREF(0x30241F)),
@@ -535,8 +504,6 @@ fn run(shared: Arc<Shared>) {
     };
     let mut banner_visible = false;
     let mut banner_cache: Option<(String, (u8, u8, u8), i32, i32, i32)> = None;
-    let mut popup_visible = false;
-    let mut popup_cache: Option<(String, String, (u8, u8, u8), i32, i32, i32, i32)> = None;
     loop {
         unsafe {
             let mut msg = MSG::default();
@@ -575,7 +542,6 @@ fn run(shared: Arc<Shared>) {
         f9_was_down = f9_down || f9_hit;
         esc_was_down = esc_down || esc_hit;
 
-        let popup_on = read_cfg(&shared).operating_popup_enabled;
         // Prompt 12 glow policy: overlay_enabled=false wins in
         // every mode; overlay_mode=off never shows; "always" is
         // the legacy any-operation glow; "input_only" (default)
@@ -738,67 +704,6 @@ fn run(shared: Arc<Shared>) {
                 .or_else(|| wins.first())
                 .map(|w| w.hwnd.0 as isize)
                 .unwrap_or(0);
-        }
-        // Operating popup sync: shown while an operation
-        // runs (any mode), naming the controlling session.
-        // Rendered as a dark-glass pill (overhaul Part D.2);
-        // re-renders only when its content or the primary
-        // geometry changes.
-        if let Some(ph) = popup {
-            let show = want.is_some() && popup_on;
-            if show {
-                let mode = want.unwrap();
-                let (label, detail) = {
-                    let op = lock_op(&shared);
-                    let label = if op.label.trim().is_empty() {
-                        match mode {
-                            OverlayMode::Active => "Operating".to_string(),
-                            OverlayMode::Waiting => "Waiting for F9".to_string(),
-                            OverlayMode::Cancelled => "Cancelled".to_string(),
-                        }
-                    } else {
-                        op.label.clone()
-                    };
-                    let detail = match mode {
-                        OverlayMode::Active => "ESC to cancel".to_string(),
-                        OverlayMode::Waiting => "F9 to arm".to_string(),
-                        OverlayMode::Cancelled => "Cancelled".to_string(),
-                    };
-                    (label, detail)
-                };
-                if let Some(m) = mons.iter().find(|m| m.primary).or_else(|| mons.first()) {
-                    let dot = frame_color(mode);
-                    let key = (label.clone(), detail.clone(), dot, m.left, m.top, m.width, m.height);
-                    if popup_cache.as_ref() != Some(&key) {
-                        let (buf, bw, bh) = render_pill(
-                            &[
-                                PillLine { text: label, px: 20, weight: 600, rgb: (255, 255, 255) },
-                                PillLine { text: detail, px: 17, weight: 400, rgb: (148, 163, 184) },
-                            ],
-                            Some(dot),
-                            420,
-                            14.0,
-                        );
-                        let x = m.right() - bw - 8;
-                        let y = m.top + 8;
-                        if present(ph, &buf, bw, bh, x, y) {
-                            popup_cache = Some(key);
-                        }
-                    }
-                    if !popup_visible {
-                        unsafe {
-                            let _ = ShowWindow(ph, SW_SHOWNOACTIVATE);
-                        }
-                        popup_visible = true;
-                    }
-                }
-            } else if popup_visible {
-                unsafe {
-                    let _ = ShowWindow(ph, SW_HIDE);
-                }
-                popup_visible = false;
-                popup_cache = None;
-            }
         }
         // Hint banner sync (Prompt 12): one click-through
         // dark-glass pill at the top-centre of the primary
