@@ -125,6 +125,13 @@ struct Txt {
     tab_cloud: &'static str,
     tab_privacy: &'static str,
     tab_advanced: &'static str,
+    advanced_conn_heading: &'static str,
+    advanced_conn_note: &'static str,
+    timing_heading: &'static str,
+    model_slots_heading: &'static str,
+    limits_cache_heading: &'static str,
+    storage_limits_heading: &'static str,
+    protected_paths_heading: &'static str,
     handoff_prompt_label: &'static str,
     handoff_idle_label: &'static str,
     handoff_timeout_label: &'static str,
@@ -166,7 +173,7 @@ const JA: Txt = Txt {
     token_clear: "クリア",
     token_note: "サーバーにはベアートークンが必要です（下のループバック専用モードを有効な場合を除く）。クライアントは Authorization: Bearer <token> を送ります。",
     token_client: "クライアント側: client.py --token <設定したトークン>（トークン自体はここには表示しません）",
-    tokens_heading: "スコープ付きトークン",
+    tokens_heading: "接続済みクライアント",
     tokens_note: "各トークンに上限プロファイルを付けられます（上のサーバープロファイルが全トークンの上限です）。保存されるのはハッシュのみで、値は発行時に一度だけ表示されます。再起動なしで反映されます。",
     token_name_label: "名前:",
     token_issue: "トークンを発行",
@@ -175,8 +182,8 @@ const JA: Txt = Txt {
     token_shown_once: "今すぐコピーしてください。一度だけ表示されます:",
     token_copy: "コピー",
     token_use_allow: "guided: 上の許可リストをこのトークンに保存",
-    esc_heading: "エスカレーション（クラウドモデル・任意）",
-    esc_enable: "クラウドのエスカレーションを有効化（既定はオフ）",
+    esc_heading: "クラウドモデル支援（任意）",
+    esc_enable: "クラウドモデル支援を有効化（既定はオフ）",
     esc_provider_label: "プロバイダー基本URL:",
     esc_key_label: "API キー:",
     esc_key_note: "Windows Credential Manager に保存され、設定ファイルには保存されません。空欄なら保存済みのキーを維持します。",
@@ -221,18 +228,25 @@ const JA: Txt = Txt {
     overlay_heading: "オーバーレイ",
     overlay_enable: "操作中オーバーレイ（発光フレームのみ）を表示する",
     operating_popup: "タスク実行中に動作ポップアップを表示",
-    preview_enable: "アクションのプレビュー窓を表示する（右上・フォーカスを奪わない）",
+    preview_enable: "操作アクティビティ表示を表示する（手順と効果・右上）",
     handoff_prompt_label: "ユーザーが操作中のときのハンドオフ確認:",
     handoff_idle_label: "ハンドオフのアイドル判定 (秒):",
     handoff_timeout_label: "ハンドオフのタイムアウト (秒):",
     handoff_cooldown_label: "ハンドオフのクールダウン (秒):",
-    tab_general: "一般",
+    tab_general: "セットアップと接続",
     tab_profiles: "プロファイルとアクセス",
     tab_control: "制御とプレゼンス",
     tab_overlay: "オーバーレイとフィードバック",
     tab_cloud: "クラウドモデル",
     tab_privacy: "プライバシーと監査",
     tab_advanced: "詳細設定",
+    advanced_conn_heading: "高度な接続オプション",
+    advanced_conn_note: "このPCのみ／端末から到達可能の切り替えと手動アドレス上書き。PC上のクライアント自身が接続する場合やネットワークが特殊な場合以外は変更不要です。",
+    timing_heading: "タイミング",
+    model_slots_heading: "モデルスロット",
+    limits_cache_heading: "制限とキャッシュ",
+    storage_limits_heading: "ストレージ上限",
+    protected_paths_heading: "保護パス",
     input_hint_banner: "Hint banner while animachina uses mouse & keyboard",
     save: "保存",
     close: "閉じる",
@@ -270,7 +284,7 @@ const EN: Txt = Txt {
     token_clear: "Clear",
     token_note: "A bearer token is required to serve, unless loopback-only mode is enabled below. Clients send: Authorization: Bearer <token>.",
     token_client: "Client: client.py --token <your token>. Generate makes a new token (not saved yet); use Copy to put it in your client, then Save. The token itself is not shown here.",
-    tokens_heading: "Scoped client tokens",
+    tokens_heading: "Connected clients",
     tokens_note: "Extra tokens, each capped at its own profile (the server profile above still caps every token). Only a hash is stored; the value is shown once when issued. Changes apply without a restart.",
     token_name_label: "Name:",
     token_issue: "Issue Token",
@@ -279,8 +293,8 @@ const EN: Txt = Txt {
     token_shown_once: "Copy it now - shown once only:",
     token_copy: "Copy",
     token_use_allow: "Guided: snapshot the allowlist above into this token",
-    esc_heading: "Escalation (cloud models, optional)",
-    esc_enable: "Enable cloud escalation (default off)",
+    esc_heading: "Cloud model assist (optional)",
+    esc_enable: "Enable cloud model assist (default off)",
     esc_provider_label: "Provider base URL:",
     esc_key_label: "API key:",
     esc_key_note: "Stored in Windows Credential Manager, never in the config file. Leave blank to keep the stored key.",
@@ -326,18 +340,25 @@ const EN: Txt = Txt {
     overlay_enable: "Show the operation overlay (glow frame)",
     operating_popup: "Operating popup while a task runs",
     input_hint_banner: "Hint banner while animachina uses mouse & keyboard",
-    tab_general: "General",
+    tab_general: "Setup & Connection",
     tab_profiles: "Profiles & Access",
     tab_control: "Control & Presence",
     tab_overlay: "Overlay & Feedback",
     tab_cloud: "Cloud Models",
     tab_privacy: "Privacy & Audit",
     tab_advanced: "Advanced",
+    advanced_conn_heading: "Advanced connection options",
+    advanced_conn_note: "This PC only vs. reachable from your devices, and manual address overrides. Leave alone unless a client on this PC itself must connect, or your network is unusual.",
+    timing_heading: "Timing",
+    model_slots_heading: "Model slots",
+    limits_cache_heading: "Limits & cache",
+    storage_limits_heading: "Storage limits",
+    protected_paths_heading: "Protected paths",
     handoff_prompt_label: "Handoff prompt when user is active:",
     handoff_idle_label: "Handoff idle threshold (s):",
     handoff_timeout_label: "Handoff timeout (s):",
     handoff_cooldown_label: "Handoff cooldown (s):",
-    preview_enable: "Show the action preview window (top-right, never steals focus)",
+    preview_enable: "Show the live operation activity display (steps and effects, top-right)",
     save: "Save",
     close: "Close",
     saved_ok: "Saved. The resident picks it up within a few seconds.",
@@ -521,6 +542,32 @@ fn subheader(ui: &mut egui::Ui, text: &str) -> egui::Response {
     r
 }
 
+/// Collapsed-by-default group in the mockup voice: a muted
+/// subheader-style title with a disclosure arrow, optional
+/// one-line explainer, and the grouped rows beneath.
+fn collapsible_section<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    note: Option<&str>,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+    let header = egui::RichText::new(title)
+        .size(13.0)
+        .strong()
+        .color(egui::Color32::from_rgb(148, 168, 188));
+    let out = egui::CollapsingHeader::new(header)
+        .default_open(false)
+        .show(ui, |ui| {
+            if let Some(note) = note {
+                ui.label(egui::RichText::new(note).size(13.5).weak());
+                ui.add_space(4.0);
+            }
+            add(ui)
+        });
+    ui.add_space(4.0);
+    out.body_returned
+}
+
 /// A boolean setting rendered as toggle + label on one line
 /// (for option lists that used to be plain checkboxes).
 fn check_toggle_row(ui: &mut egui::Ui, value: &mut bool, label: &str, tip_id: &str) {
@@ -603,9 +650,9 @@ fn slider_block_row(ui: &mut egui::Ui, id: &str, value: &mut u64, min: u64, max:
 fn section_subtitle(tab: SettingsTab) -> &'static str {
     match (tab, is_ja()) {
         (SettingsTab::General, false) => {
-            "Server identity, binding, and the token clients connect with."
+            "Set up how clients reach this PC, connect, and stay connected."
         }
-        (SettingsTab::General, true) => "サーバーの識別、バインド、接続トークン。",
+        (SettingsTab::General, true) => "クライアントの到達方法と接続方法を設定します。",
         (SettingsTab::Profiles, false) => {
             "Choose what animachina may do, and which apps it may touch."
         }
@@ -617,10 +664,10 @@ fn section_subtitle(tab: SettingsTab) -> &'static str {
         }
         (SettingsTab::Control, true) => "操作中の制御の要求と維持の方法を管理します。",
         (SettingsTab::Overlay, false) => {
-            "The glow, banner, and preview that show animachina at work."
+            "The glow, banner, and activity display that show AniMachina at work."
         }
         (SettingsTab::Overlay, true) => {
-            "animachina の動作を示すグロー、バナー、プレビュー。"
+            "AniMachina の動作を示すグロー、バナー、アクティビティ表示。"
         }
         (SettingsTab::Cloud, false) => {
             "Optional cloud models that help with hard screen elements."
@@ -789,10 +836,10 @@ const SETTING_META: &[SettingMeta] = &[
     SettingMeta { id: "server_host", tab: SettingsTab::General, label_en: "Server host", label_ja: "サーバーホスト", desc_en: "Explicit bind address override.", desc_ja: "バインド先アドレスの明示的な上書き。", tip_en: "Leave empty to derive the bind from Tailscale or the primary address. A wrong value prevents the server from listening.", tip_ja: "空欄ではTailscaleまたはプライマリアドレスから導出します。誤った値だとサーバーが待ち受けできません。" },
     SettingMeta { id: "server_port", tab: SettingsTab::General, label_en: "Server port", label_ja: "サーバーポート", desc_en: "TCP port for MCP clients.", desc_ja: "MCPクライアント用のTCPポート。", tip_en: "Port 18081 is the default. Clients configured for another port will stop connecting after a change here.", tip_ja: "既定は18081です。変更すると別ポート向けのクライアントは接続できなくなります。" },
     SettingMeta { id: "server_public_url", tab: SettingsTab::General, label_en: "Public URL", label_ja: "公開URL", desc_en: "Public base URL for OAuth issuer discovery.", desc_ja: "OAuth発行者検出用の公開ベースURL。", tip_en: "Used in the OAuth authorization server metadata. Use the tailnet name clients actually reach, usually without a trailing slash.", tip_ja: "OAuth認可サーバーメタデータに使われます。クライアントが到達するテールネット名を通常は末尾スラッシュなしで指定します。" },
-    SettingMeta { id: "refs_allow_re_resolve", tab: SettingsTab::General, label_en: "Re-resolve allowlisted refs", label_ja: "許可リスト参照の再解決", desc_en: "Allow allowlisted element refs to re-resolve after layout changes.", desc_ja: "許可済み要素参照の再解決をレイアウト変更後に許可します。", tip_en: "Off keeps the original snapshot when a window moves. On can follow moved windows but may target the wrong element after big layout changes.", tip_ja: "オフでは元のスナップショットを保持します。オンでは移動したウィンドウを追跡できますが、大きな配置変更後に誤った要素を対象にする場合があります。" },
+    SettingMeta { id: "refs_allow_re_resolve", tab: SettingsTab::Advanced, label_en: "Re-resolve allowlisted refs", label_ja: "許可リスト参照の再解決", desc_en: "Allow allowlisted element refs to re-resolve after layout changes.", desc_ja: "許可済み要素参照の再解決をレイアウト変更後に許可します。", tip_en: "Off keeps the original snapshot when a window moves. On can follow moved windows but may target the wrong element after big layout changes.", tip_ja: "オフでは元のスナップショットを保持します。オンでは移動したウィンドウを追跡できますが、大きな配置変更後に誤った要素を対象にする場合があります。" },
     SettingMeta { id: "profile", tab: SettingsTab::Profiles, label_en: "Permission profile", label_ja: "権限プロファイル", desc_en: "How much the agent may do without asking.", desc_ja: "エージェントが確認なしに実行できる範囲。", tip_en: "Observe is read-only. Guided allows GUI work in the foreground with presence checks. Full allows everything including background input. Changes apply on save.", tip_ja: "observeは読み取り専用です。guidedはフォアグラウンドでのGUI作業とプレゼンス検査を許可します。fullはバックグラウンド入力を含むすべてを許可します。保存で適用されます。" },
     SettingMeta { id: "allow_processes", tab: SettingsTab::Profiles, label_en: "Allowed processes", label_ja: "許可プロセス", desc_en: "Processes the agent may act on under guided.", desc_ja: "guidedでエージェントが操作できるプロセス。", tip_en: "Only listed processes accept input under guided. Keep this list small; broad entries such as explorer.exe weaken the protection.", tip_ja: "guidedでは一覧のプロセスのみ入力を受け付けます。一覧は小さく保ってください。explorer.exeのような広い項目は保護を弱めます。" },
-    SettingMeta { id: "scoped_tokens", tab: SettingsTab::Profiles, label_en: "Scoped tokens", label_ja: "スコープ付きトークン", desc_en: "Short-lived per-profile client tokens.", desc_ja: "プロファイル別の短期クライアントトークン。", tip_en: "Scoped tokens expire and only carry their profile. Revoke any token a client no longer needs.", tip_ja: "スコープ付きトークンは期限付きでそのプロファイルだけを持ちます。不要なクライアントのトークンは取り消してください。" },
+    SettingMeta { id: "scoped_tokens", tab: SettingsTab::Profiles, label_en: "Connected clients", label_ja: "接続済みクライアント", desc_en: "Short-lived per-profile tokens for connected clients.", desc_ja: "接続済みクライアント向けのプロファイル別短期トークン。", tip_en: "Connected-client tokens expire and only carry their profile. Revoke any token a client no longer needs.", tip_ja: "接続済みクライアントのトークンは期限付きでそのプロファイルだけを持ちます。不要なクライアントのトークンは取り消してください。" },
     SettingMeta { id: "browser_enabled", tab: SettingsTab::Profiles, label_en: "Browser control", label_ja: "ブラウザ制御", desc_en: "Enable CDP browser automation.", desc_ja: "CDPブラウザ自動化を有効化します。", tip_en: "Off disables the browser_* tools entirely. On requires a matching policy below for each browser profile dir.", tip_ja: "オフではbrowser_*ツールを完全に無効化します。オンでは各プロファイルディレクトリに対応するポリシーが必要です。" },
     SettingMeta { id: "browser_port", tab: SettingsTab::Profiles, label_en: "Browser CDP port", label_ja: "ブラウザCDPポート", desc_en: "DevTools port browsers listen on.", desc_ja: "ブラウザが待受するDevToolsポート。", tip_en: "9222 is the usual Chrome remote debugging port. It must match the port the browser was launched with.", tip_ja: "9222が通常のChromeリモートデバッグ用ポートです。ブラウザの起動時ポートと一致させる必要があります。" },
     SettingMeta { id: "browser_policies", tab: SettingsTab::Profiles, label_en: "Browser policies", label_ja: "ブラウザポリシー", desc_en: "Per-browser permission modes.", desc_ja: "ブラウザごとの権限モード。", tip_en: "Blocked profiles refuse all browser tools. Read-only allows inspection only. Interactive allows full control of that browser profile.", tip_ja: "blockedプロファイルはすべてのブラウザツールを拒否します。read-onlyは検査のみです。interactiveはそのプロファイルの完全制御を許可します。" },
@@ -813,18 +860,16 @@ const SETTING_META: &[SettingMeta] = &[
     SettingMeta { id: "handoff_timeout", tab: SettingsTab::Control, label_en: "Handoff timeout", label_ja: "ハンドオフのタイムアウト", desc_en: "Seconds to wait for an answer before proceeding.", desc_ja: "回答を待ってから進むまでの秒数。", tip_en: "No answer means consent, so a remote instruction never deadlocks. Cancel is the only refusal. Default 30 seconds.", tip_ja: "無回答は同意とみなされ、リモート指示がデッドロックすることはありません。拒否はキャンセルのみです。既定は30秒です。" },
     SettingMeta { id: "handoff_cooldown", tab: SettingsTab::Control, label_en: "Handoff cooldown", label_ja: "ハンドオフのクールダウン", desc_en: "Seconds to suppress repeat prompts after approval.", desc_ja: "承認後に再確認を抑止する秒数。", tip_en: "An approval, explicit or by timeout, suppresses prompts for this window. A decline never starts the cooldown. Default 300 seconds.", tip_ja: "承認（明示またはタイムアウト）でこの時間の再確認を抑止します。拒否ではクールダウンは始まりません。既定は300秒です。" },
     SettingMeta { id: "overlay_enabled", tab: SettingsTab::Overlay, label_en: "Overlay glow", label_ja: "オーバーレイグロー", desc_en: "Show the operation glow frame.", desc_ja: "操作グロー枠を表示します。", tip_en: "Off wins over every mode: no glow and no banner. The app still shows its tray icon and operating popup separately.", tip_ja: "オフがすべてのモードに優先します。グローもバナーも出ません。トレイアイコンと操作ポップアップは別に表示されます。" },
-    SettingMeta { id: "operating_popup", tab: SettingsTab::Overlay, label_en: "Operating popup", label_ja: "操作ポップアップ", desc_en: "Small popup naming the controlling session.", desc_ja: "制御セッション名を表示する小ポップアップ。", tip_en: "Shows while an operation runs, independent of glow mode. Turn it off if the popup distracts from the glow and banner.", tip_ja: "操作中に表示され、グロー模式には依存しません。ポップアップが邪魔な場合はオフにしてください。" },
     SettingMeta { id: "overlay_mode", tab: SettingsTab::Overlay, label_en: "Glow mode", label_ja: "グローモード", desc_en: "When the glow frame may show.", desc_ja: "グロー枠が表示される条件。", tip_en: "Input-only shows the glow only while physical input is delivered. Always is the legacy any-operation glow. Off never shows it.", tip_ja: "input_onlyは物理入力中のみグローします。alwaysは従来の常時グローです。offは一切表示しません。" },
     SettingMeta { id: "input_hint_banner", tab: SettingsTab::Overlay, label_en: "Hint banner", label_ja: "ヒントバナー", desc_en: "Top-centre ESC and pause hint while glow is on.", desc_ja: "グロー中にESCと一時停止を示す上部中央バナー。", tip_en: "The banner appears inside screenshots only while input is active. The frame itself stays hidden during captures.", tip_ja: "バナーは入力中のみスクリーンショット内に現れます。枠自体はキャプチャ中は隠れたままです。" },
-    SettingMeta { id: "preview_enabled", tab: SettingsTab::Overlay, label_en: "Action preview", label_ja: "アクションのプレビュー", desc_en: "Show the post-action preview card.", desc_ja: "アクション後のプレビューカードを表示します。", tip_en: "The preview never steals focus and hides during agent screenshots. It dismisses itself after the timeout below.", tip_ja: "プレビューがフォーカスを奪うことはなく、エージェントのスクリーンショット中は隠れます。下記のタイムアウトで自動的に消えます。" },
-    SettingMeta { id: "preview_timeout", tab: SettingsTab::Overlay, label_en: "Preview timeout", label_ja: "プレビュータイムアウト", desc_en: "Seconds before a shown preview hides itself.", desc_ja: "表示されたプレビューが消えるまでの秒数。", tip_en: "Zero disables the timeout and the card stays until dismissed or the operation ends. Default 30 seconds.", tip_ja: "0でタイムアウトを無効化し、閉じるか操作終了までカードが残ります。既定は30秒です。" },
-    SettingMeta { id: "esc_enabled", tab: SettingsTab::Cloud, label_en: "Escalation", label_ja: "エスカレーション", desc_en: "Route hard elements to a cloud model.", desc_ja: "難易度の高い要素をクラウドモデルへ振り分けます。", tip_en: "Off keeps every action local. On sends only model calls to the configured provider endpoints; element text stays on this machine unless the cloud model receives screenshots.", tip_ja: "オフではすべての操作がローカルで完結します。オンではモデル呼び出しのみ設定先プロバイダへ送られ、要素テキストはスクリーンショットを渡さない限りこのPCに留まります。" },
+    SettingMeta { id: "preview_enabled", tab: SettingsTab::Overlay, label_en: "Activity display", label_ja: "アクティビティ表示", desc_en: "Show the live operation activity display (steps and effects).", desc_ja: "操作中の手順と効果をライブ表示するアクティビティ表示を表示します。", tip_en: "The display stays up for the whole operation, never steals focus, and hides during agent screenshots.", tip_ja: "表示は操作全体を通して残り、フォーカスを奪わず、エージェントのスクリーンショット中は隠れます。" },
+    SettingMeta { id: "esc_enabled", tab: SettingsTab::Cloud, label_en: "Cloud model assist", label_ja: "クラウドモデル支援", desc_en: "Route hard elements to a cloud model.", desc_ja: "難易度の高い要素をクラウドモデルへ振り分けます。", tip_en: "Off keeps every action local. On sends only model calls to the configured provider endpoints; element text stays on this machine unless the cloud model receives screenshots.", tip_ja: "オフではすべての操作がローカルで完結します。オンではモデル呼び出しのみ設定先プロバイダへ送られ、要素テキストはスクリーンショットを渡さない限りこのPCに留まります。" },
     SettingMeta { id: "esc_provider", tab: SettingsTab::Cloud, label_en: "Cloud provider", label_ja: "クラウドプロバイダ", desc_en: "Which cloud API the slots call.", desc_ja: "スロットが呼び出すクラウドAPI。", tip_en: "Provider presets fill endpoints and model lists. Custom keeps your own endpoint per slot. Changing provider does not move credentials between providers.", tip_ja: "プロバイダプリセットでエンドポイントとモデル一覧が埋まります。customではスロットごとに独自エンドポイントを使います。プロバイダ変更で資格情報が移動することはありません。" },
     SettingMeta { id: "esc_key", tab: SettingsTab::Cloud, label_en: "API key", label_ja: "APIキー", desc_en: "Provider API key for all slots.", desc_ja: "全スロット共通のプロバイダAPIキー。", tip_en: "The key is saved in the config file like the auth token. Leave it empty to keep using the environment variable the provider preset names.", tip_ja: "キーは認証トークン同様に設定ファイルへ保存されます。空欄ではプリセットが示す環境変数を使い続けます。" },
     SettingMeta { id: "esc_models", tab: SettingsTab::Cloud, label_en: "Slot models", label_ja: "スロットモデル", desc_en: "Model per capability slot.", desc_ja: "能力スロットごとのモデル。", tip_en: "Each slot is a different job: vision grounding, screenshot decisions, text decisions, and embeddings. A model that fails capability tests is flagged in its row.", tip_ja: "スロットごとに役割が違います。視覚グラウンディング、スクリーンショット判断、テキスト判断、埋め込みです。能力テストに失敗したモデルは行に表示されます。" },
     SettingMeta { id: "esc_fallbacks", tab: SettingsTab::Cloud, label_en: "Fallback models", label_ja: "フォールバックモデル", desc_en: "Ordered backup models per slot.", desc_ja: "スロットごとの予備モデル（順序付き）。", tip_en: "Fallbacks are tried in order when the primary model fails. The custom flag marks rows that must not use the provider endpoint.", tip_ja: "プライマリが失敗すると予備を順に試します。customフラグはプロバイダエンドポイントを使ってはいけない行を示します。" },
     SettingMeta { id: "esc_custom", tab: SettingsTab::Cloud, label_en: "Custom endpoint row", label_ja: "カスタムエンドポイント行", desc_en: "Use this row's own endpoint instead of the provider's.", desc_ja: "この行独自のエンドポイントを使います。", tip_en: "Per-row custom endpoints support local proxies and alternate providers. Without it, the row uses the slot endpoint from the provider preset.", tip_ja: "行ごとのカスタムエンドポイントでローカルプロキシや別プロバイダに対応します。オフではプロバイダプリセットのスロットエンドポイントを使います。" },
-    SettingMeta { id: "esc_triggers", tab: SettingsTab::Cloud, label_en: "Escalation triggers", label_ja: "エスカレーション契機", desc_en: "When the cloud model is consulted.", desc_ja: "クラウドモデルを呼ぶ条件。", tip_en: "Manual-only never escalates automatically. Find-miss escalates when local search finds nothing. Low-confidence escalates when local confidence is weak.", tip_ja: "manual_onlyでは自動エスカレーションしません。find_missはローカル検索が見つからないときに、low_confidenceはローカルの確信度が弱いときにエスカレーションします。" },
+    SettingMeta { id: "esc_triggers", tab: SettingsTab::Cloud, label_en: "Cloud assist triggers", label_ja: "クラウドモデル支援の契機", desc_en: "When the cloud model is consulted.", desc_ja: "クラウドモデルを呼ぶ条件。", tip_en: "Manual-only never escalates automatically. Find-miss escalates when local search finds nothing. Low-confidence escalates when local confidence is weak.", tip_ja: "manual_onlyでは自動エスカレーションしません。find_missはローカル検索が見つからないときに、low_confidenceはローカルの確信度が弱いときにエスカレーションします。" },
     SettingMeta { id: "esc_region_only", tab: SettingsTab::Cloud, label_en: "Region-only crops", label_ja: "領域のみクロップ", desc_en: "Send only the relevant screen region.", desc_ja: "関連画面領域のみを送信します。", tip_en: "Region-only crops keep screenshots small and limit what leaves the machine. Off sends the full frame to the vision slot.", tip_ja: "領域のみクロップはスクリーンショットを小さく保ち、外部送信範囲を限定します。オフではvisionスロットへ全フレームを送ります。" },
     SettingMeta { id: "esc_assist_trimming", tab: SettingsTab::Cloud, label_en: "Assist trimming", label_ja: "トリミング補助", desc_en: "Route output trimming through the vision model.", desc_ja: "出力トリミングをvisionモデル経由にします。", tip_en: "Trimming drops oversized tool output before it reaches the agent context. Routing it through the vision model costs an extra call per trim.", tip_ja: "トリミングは大きすぎるツール出力をエージェントのコンテキスト前に落とします。vision経由にするとトリミングごとに余分な呼び出しがかかります。" },
     SettingMeta { id: "esc_trim_threshold", tab: SettingsTab::Cloud, label_en: "Trim threshold", label_ja: "トリミングしきい値", desc_en: "Characters of output before trimming starts.", desc_ja: "トリミングが始まる出力文字数。", tip_en: "Output under this many characters passes through untouched. 12000 is the default. Lower values trim more aggressively and save context.", tip_ja: "この文字数未満の出力はそのまま通ります。既定は12000です。低いほど強くトリミングされコンテキストを節約します。" },
@@ -984,11 +1029,9 @@ const INVENTORY_IDS: &[&str] = &[
     "handoff_timeout",
     "handoff_cooldown",
     "overlay_enabled",
-    "operating_popup",
     "overlay_mode",
     "input_hint_banner",
     "preview_enabled",
-    "preview_timeout",
     "esc_enabled",
     "esc_provider",
     "esc_key",
@@ -2272,7 +2315,7 @@ impl eframe::App for SettingsApp {
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 9.0, egui::Color32::from_rgb(59, 130, 246));
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "W", egui::FontId::new(19.0, egui::FontFamily::Proportional), egui::Color32::WHITE);
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "A", egui::FontId::new(19.0, egui::FontFamily::Proportional), egui::Color32::WHITE);
                 ui.label(egui::RichText::new("AniMachina").size(17.0).color(egui::Color32::from_rgb(159, 176, 193)));
             });
             ui.add_space(16.0);
@@ -2328,7 +2371,7 @@ impl eframe::App for SettingsApp {
                 }
 
                 ui.add_space(10.0);
-                if tab == SettingsTab::Profiles {
+                if tab == SettingsTab::Profiles && self.profile == Profile::Guided {
                 bare_section(ui, |ui| {
                     ui.set_width(ui.available_width());
                 subheader(ui, t.allow_heading);
@@ -2401,6 +2444,7 @@ impl eframe::App for SettingsApp {
                 subheader(ui, t.tab_profiles);
                 toggle_row(ui, "protected_tier1_hard_deny", &mut self.protected_tier1_hard_deny);
                 toggle_row(ui, "protected_quarantine", &mut self.protected_quarantine);
+                subheader(ui, t.protected_paths_heading);
                 stepper_row(ui, "protected_mass_count", &mut self.protected_mass_count, 0, 10000000, "items", 100);
                 stepper_row(ui, "protected_mass_bytes", &mut self.protected_mass_bytes, 0, 1099511627776, "bytes", 1048576);
                 });
@@ -2431,7 +2475,6 @@ impl eframe::App for SettingsApp {
                         });
                     with_tip(inner.response, "gui_gate")
                 });
-                stepper_row(ui, "gate_idle_seconds", &mut self.gate_idle_seconds, 0, 3600, "seconds", 10);
                 setting_row(ui, "operator_hotkey", |ui| with_tip(ui.add(egui::TextEdit::singleline(&mut self.operator_hotkey).desired_width(200.0)), "operator_hotkey"));
                 setting_row(ui, "suspend_scope", |ui| {
                     let inner = egui::ComboBox::from_id_salt("suspend-scope")
@@ -2443,8 +2486,6 @@ impl eframe::App for SettingsApp {
                         });
                     with_tip(inner.response, "suspend_scope")
                 });
-                stepper_row(ui, "failsafe_silence", &mut self.failsafe_silence_s, 0, 3600, "seconds", 1);
-                slider_block_row(ui, "control_idle", &mut self.control_idle_s, 1, 300, "s");
                 setting_row(ui, "handoff_prompt", |ui| {
                     let inner = egui::ComboBox::from_id_salt("handoff-prompt")
                         .selected_text(self.handoff_prompt.clone())
@@ -2455,9 +2496,14 @@ impl eframe::App for SettingsApp {
                         });
                     with_tip(inner.response, "handoff_prompt")
                 });
-                stepper_row(ui, "handoff_idle_threshold", &mut self.handoff_idle_threshold_s, 0, 3600, "seconds", 10);
-                stepper_row(ui, "handoff_timeout", &mut self.handoff_timeout_s, 1, 600, "seconds", 1);
-                stepper_row(ui, "handoff_cooldown", &mut self.handoff_cooldown_s, 0, 86400, "seconds", 30);
+                collapsible_section(ui, t.timing_heading, None, |ui| {
+                    stepper_row(ui, "gate_idle_seconds", &mut self.gate_idle_seconds, 0, 3600, "seconds", 10);
+                    stepper_row(ui, "handoff_idle_threshold", &mut self.handoff_idle_threshold_s, 0, 3600, "seconds", 10);
+                    stepper_row(ui, "handoff_timeout", &mut self.handoff_timeout_s, 1, 600, "seconds", 1);
+                    stepper_row(ui, "handoff_cooldown", &mut self.handoff_cooldown_s, 0, 86400, "seconds", 30);
+                    stepper_row(ui, "failsafe_silence", &mut self.failsafe_silence_s, 0, 3600, "seconds", 1);
+                    slider_block_row(ui, "control_idle", &mut self.control_idle_s, 1, 300, "s");
+                });
                 });
                 }
 
@@ -2485,10 +2531,12 @@ impl eframe::App for SettingsApp {
                     config::audit_path().display()
                 ));
                 toggle_row(ui, "audit_frames", &mut self.audit_frames);
-                setting_row(ui, "audit_frame_max", |ui| with_tip(ui.add(egui::DragValue::new(&mut self.audit_frame_max).range(0..=1000)), "audit_frame_max"));
-                stepper_row(ui, "audit_max_bytes", &mut self.audit_max_bytes, 0, 1099511627776, "bytes", 1048576);
-                stepper_row(ui, "captures_ttl", &mut self.captures_ttl_s, 0, 86400, "seconds", 60);
-                stepper_row(ui, "captures_max_bytes", &mut self.captures_max_bytes, 0, 1099511627776, "bytes", 16777216);
+                collapsible_section(ui, t.storage_limits_heading, None, |ui| {
+                    setting_row(ui, "audit_frame_max", |ui| with_tip(ui.add(egui::DragValue::new(&mut self.audit_frame_max).range(0..=1000)), "audit_frame_max"));
+                    stepper_row(ui, "audit_max_bytes", &mut self.audit_max_bytes, 0, 1099511627776, "bytes", 1048576);
+                    stepper_row(ui, "captures_ttl", &mut self.captures_ttl_s, 0, 86400, "seconds", 60);
+                    stepper_row(ui, "captures_max_bytes", &mut self.captures_max_bytes, 0, 1099511627776, "bytes", 16777216);
+                });
                 });
                 }
 
@@ -2498,6 +2546,9 @@ impl eframe::App for SettingsApp {
                     ui.set_width(ui.available_width());
                 if tab == SettingsTab::General {
                 subheader(ui, t.server_heading);
+                let status_line = self.status.clone();
+                ui.label(egui::RichText::new(status_line).size(15.0).strong());
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(t.token_label);
                     with_tip(ui.add(egui::TextEdit::singleline(&mut self.token).password(true).desired_width(260.0)), "auth_token");
@@ -2520,21 +2571,23 @@ impl eframe::App for SettingsApp {
                     // tells the user everything they need.
                     ui.label(t.token_client);
                 }
-                toggle_row(ui, "loopback_only", &mut self.loopback_only);
-                toggle_row(ui, "serve_loopback", &mut self.serve_loopback);
-                ui.horizontal(|ui| {
-                    ui.label(t.server_host_label);
-                    with_tip(ui.add(egui::TextEdit::singleline(&mut self.server_host).desired_width(160.0)), "server_host");
+                collapsible_section(ui, t.advanced_conn_heading, Some(t.advanced_conn_note), |ui| {
+                    toggle_row(ui, "loopback_only", &mut self.loopback_only);
+                    toggle_row(ui, "serve_loopback", &mut self.serve_loopback);
+                    ui.horizontal(|ui| {
+                        ui.label(t.server_host_label);
+                        with_tip(ui.add(egui::TextEdit::singleline(&mut self.server_host).desired_width(160.0)), "server_host");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(t.server_port_label);
+                        with_tip(ui.add(egui::TextEdit::singleline(&mut self.server_port).desired_width(80.0)), "server_port");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(t.server_public_url_label);
+                        with_tip(ui.add(egui::TextEdit::singleline(&mut self.server_public_url).desired_width(260.0)), "server_public_url");
+                    });
+                    ui.label(t.server_bind_note);
                 });
-                ui.horizontal(|ui| {
-                    ui.label(t.server_port_label);
-                    with_tip(ui.add(egui::TextEdit::singleline(&mut self.server_port).desired_width(80.0)), "server_port");
-                });
-                ui.horizontal(|ui| {
-                    ui.label(t.server_public_url_label);
-                    with_tip(ui.add(egui::TextEdit::singleline(&mut self.server_public_url).desired_width(260.0)), "server_public_url");
-                });
-                ui.label(t.server_bind_note);
 
                 }
                 ui.add_space(10.0);
@@ -2545,7 +2598,6 @@ impl eframe::App for SettingsApp {
                 if self.scoped_tokens.is_empty() {
                     ui.label(t.token_none);
                 }
-                toggle_row(ui, "refs_allow_re_resolve", &mut self.refs_allow_re_resolve);
                 let mut revoke_at: Option<usize> = None;
                 for (i, rec) in self.scoped_tokens.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -2618,6 +2670,7 @@ impl eframe::App for SettingsApp {
                     ui.set_width(ui.available_width());
                 subheader(ui, t.esc_heading);
                 toggle_row(ui, "esc_enabled", &mut self.esc_enabled);
+                if self.esc_enabled {
                 ui.horizontal(|ui| {
                     ui.label(t.esc_provider_label);
                     with_tip(ui.text_edit_singleline(&mut self.esc_provider), "esc_provider");
@@ -2657,12 +2710,15 @@ impl eframe::App for SettingsApp {
                 check_toggle_row(ui, &mut self.esc_trig_lowconf, t.esc_trig_lowconf, "esc_triggers");
                 check_toggle_row(ui, &mut self.esc_trig_manual, t.esc_trig_manual, "esc_triggers");
                 check_toggle_row(ui, &mut self.esc_region_only, t.esc_region_only, "esc_region_only");
-                toggle_row(ui, "esc_assist_trimming", &mut self.esc_trim_via);
-                stepper_row(ui, "esc_trim_threshold", &mut self.esc_trim_threshold_chars, 0, 1000000, "chars", 1000);
-                stepper_row(ui, "esc_cache_ttl", &mut self.esc_cache_ttl_s, 0, 86400, "seconds", 60);
-                setting_row(ui, "esc_cache_entries", |ui| with_tip(ui.add(egui::DragValue::new(&mut self.esc_cache_max_entries).range(0..=100000)), "esc_cache_entries"));
-                stepper_row(ui, "esc_calls_minute", &mut self.esc_max_calls_per_minute, 0, 100000, "/min", 10);
-                stepper_row(ui, "esc_calls_operation", &mut self.esc_max_calls_per_operation, 0, 100000, "/op", 10);
+                collapsible_section(ui, t.limits_cache_heading, None, |ui| {
+                    toggle_row(ui, "esc_assist_trimming", &mut self.esc_trim_via);
+                    stepper_row(ui, "esc_trim_threshold", &mut self.esc_trim_threshold_chars, 0, 1000000, "chars", 1000);
+                    stepper_row(ui, "esc_cache_ttl", &mut self.esc_cache_ttl_s, 0, 86400, "seconds", 60);
+                    setting_row(ui, "esc_cache_entries", |ui| with_tip(ui.add(egui::DragValue::new(&mut self.esc_cache_max_entries).range(0..=100000)), "esc_cache_entries"));
+                    stepper_row(ui, "esc_calls_minute", &mut self.esc_max_calls_per_minute, 0, 100000, "/min", 10);
+                    stepper_row(ui, "esc_calls_operation", &mut self.esc_max_calls_per_operation, 0, 100000, "/op", 10);
+                });
+                }
                 });
                 }
                 let slot_labels = [
@@ -2671,7 +2727,8 @@ impl eframe::App for SettingsApp {
                     t.slot_decision_image_label,
                     t.slot_embedding_label,
                 ];
-                if tab == SettingsTab::Cloud {
+                if tab == SettingsTab::Cloud && self.esc_enabled {
+                collapsible_section(ui, t.model_slots_heading, None, |ui| {
                 for slot in 0..4 {
                     bare_section(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -3058,6 +3115,7 @@ impl eframe::App for SettingsApp {
                     }
                     });
                 }
+                });
                 }
 
                 ui.add_space(10.0);
@@ -3066,6 +3124,7 @@ impl eframe::App for SettingsApp {
                     ui.set_width(ui.available_width());
                 subheader(ui, t.browser_heading);
                 toggle_row(ui, "browser_enabled", &mut self.browser_enabled);
+                if self.browser_enabled {
                 ui.horizontal(|ui| {
                     ui.label(t.browser_port_label);
                     with_tip(ui.add(
@@ -3096,6 +3155,7 @@ impl eframe::App for SettingsApp {
                         }
                     });
                 }
+                }
                 ui.label(t.browser_note);
                 });
                 }
@@ -3106,9 +3166,7 @@ impl eframe::App for SettingsApp {
                     ui.set_width(ui.available_width());
                 subheader(ui, t.overlay_heading);
                 toggle_row(ui, "overlay_enabled", &mut self.overlay_enabled);
-                toggle_row(ui, "operating_popup", &mut self.operating_popup_enabled);
                 toggle_row(ui, "preview_enabled", &mut self.preview_enabled);
-            stepper_row(ui, "preview_timeout", &mut self.preview_timeout_s, 0, 600, "seconds", 1);
             toggle_row(ui, "input_hint_banner", &mut self.input_hint_banner);
             setting_row(ui, "overlay_mode", |ui| {
                 let inner = egui::ComboBox::from_id_salt("overlay-mode")
@@ -3151,6 +3209,7 @@ impl eframe::App for SettingsApp {
                 });
                 stepper_row(ui, "transfer_chunk", &mut self.transfer_chunk_bytes, 0, 67108864, "bytes", 1048576);
                 stepper_row(ui, "transfer_resume", &mut self.transfer_resume_window_s, 0, 86400, "seconds", 60);
+                toggle_row(ui, "refs_allow_re_resolve", &mut self.refs_allow_re_resolve);
                 });
                 }
             });
