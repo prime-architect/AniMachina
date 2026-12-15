@@ -601,6 +601,11 @@ fn setting_row<R>(ui: &mut egui::Ui, id: &str, control: impl FnOnce(&mut egui::U
     let m = meta_of(id);
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
+            // Cap the label column so long labels/descriptions
+            // wrap instead of pushing the control past the
+            // right edge of the group frame at narrow widths.
+            let label_w = (ui.available_width() * 0.48).clamp(120.0, 560.0);
+            ui.set_max_width(label_w);
             ui.label(egui::RichText::new(meta_label(m)).strong());
             ui.label(egui::RichText::new(meta_desc(m)).weak());
         });
@@ -1957,6 +1962,7 @@ impl eframe::App for SettingsApp {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 if tab == SettingsTab::Profiles {
                 ui.group(|ui| {
+                    ui.set_width(ui.available_width());
                 ui.heading(t.profile_heading);
                 for (p, desc) in [
                     (Profile::Observe, t.profile_observe),
@@ -1971,6 +1977,7 @@ impl eframe::App for SettingsApp {
                 ui.add_space(10.0);
                 if tab == SettingsTab::Profiles {
                 ui.group(|ui| {
+                    ui.set_width(ui.available_width());
                 ui.heading(t.allow_heading);
                 ui.label(t.allow_desc);
                 let mut toggle: Vec<(String, bool)> = Vec::new();
@@ -2013,7 +2020,7 @@ impl eframe::App for SettingsApp {
                 }
                 ui.horizontal(|ui| {
                     ui.label(t.manual_add);
-                    ui.text_edit_singleline(&mut self.manual_add);
+                    ui.add(egui::TextEdit::singleline(&mut self.manual_add).desired_width(180.0));
                     if ui.button(t.add).clicked() {
                         let name = self.manual_add.trim().to_lowercase();
                         if !name.is_empty() {
@@ -2037,6 +2044,7 @@ impl eframe::App for SettingsApp {
                 ui.add_space(10.0);
                 if tab == SettingsTab::Profiles {
                 ui.group(|ui| {
+                    ui.set_width(ui.available_width());
                 ui.heading(t.tab_profiles);
                 toggle_row(ui, "protected_tier1_hard_deny", &mut self.protected_tier1_hard_deny);
                 toggle_row(ui, "protected_quarantine", &mut self.protected_quarantine);
@@ -2048,6 +2056,7 @@ impl eframe::App for SettingsApp {
                 ui.add_space(10.0);
                 if tab == SettingsTab::Control {
                 ui.group(|ui| {
+                    ui.set_width(ui.available_width());
                 ui.heading(t.safety_heading);
                 toggle_row(ui, "block_win_keys", &mut self.block_win_keys);
                 toggle_row(ui, "require_local_arm", &mut self.require_local_arm);
@@ -2057,6 +2066,7 @@ impl eframe::App for SettingsApp {
                 ui.add_space(10.0);
                 if tab == SettingsTab::Control {
                 ui.group(|ui| {
+                    ui.set_width(ui.available_width());
                 ui.heading(t.tab_control);
                 setting_row(ui, "gui_gate", |ui| {
                     let inner = egui::ComboBox::from_id_salt("gui-gate")
@@ -2101,21 +2111,22 @@ impl eframe::App for SettingsApp {
                 ui.add_space(10.0);
                 if tab == SettingsTab::Privacy {
                 ui.group(|ui| {
+                    ui.set_width(ui.available_width());
                 ui.heading(t.audit_heading);
-                ui.horizontal(|ui| {
-                    toggle_row(ui, "audit_enabled", &mut self.audit_enabled);
-                    if ui.button(t.audit_open).clicked() {
-                        let path = config::audit_path();
-                        if let Some(parent) = path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
+                    setting_row(ui, "audit_enabled", |ui| {
+                        if ui.button(t.audit_open).clicked() {
+                            let path = config::audit_path();
+                            if let Some(parent) = path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            if !path.exists() {
+                                let _ = std::fs::write(&path, "");
+                            }
+                            let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
                         }
-                        if !path.exists() {
-                            let _ = std::fs::write(&path, "");
-                        }
-                        let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
-                    }
-                });
-                ui.label(format!(
+                        with_tip(ui.checkbox(&mut self.audit_enabled, ""), "audit_enabled")
+                    });
+                    ui.label(format!(
                     "{}{}",
                     t.audit_path_prefix,
                     config::audit_path().display()
@@ -2130,6 +2141,7 @@ impl eframe::App for SettingsApp {
 
                 ui.add_space(10.0);
                 ui.group(|ui| {
+                    ui.set_width(ui.available_width());
                 if tab == SettingsTab::General {
                 ui.heading(t.server_heading);
                 ui.horizontal(|ui| {
@@ -2248,6 +2260,7 @@ impl eframe::App for SettingsApp {
                 ui.add_space(10.0);
                 if tab == SettingsTab::Cloud {
                 ui.group(|ui| {
+                    ui.set_width(ui.available_width());
                 ui.heading(t.esc_heading);
                 toggle_row(ui, "esc_enabled", &mut self.esc_enabled);
                 ui.horizontal(|ui| {
@@ -2306,6 +2319,7 @@ impl eframe::App for SettingsApp {
                 if tab == SettingsTab::Cloud {
                 for slot in 0..4 {
                     ui.group(|ui| {
+                        ui.set_width(ui.available_width());
                     ui.label(egui::RichText::new(slot_labels[slot]).strong());
                     ui.horizontal(|ui| {
                         {
@@ -2694,6 +2708,7 @@ impl eframe::App for SettingsApp {
                 ui.add_space(10.0);
                 if tab == SettingsTab::Profiles {
                 ui.group(|ui| {
+                    ui.set_width(ui.available_width());
                 ui.heading(t.browser_heading);
                 toggle_row(ui, "browser_enabled", &mut self.browser_enabled);
                 ui.horizontal(|ui| {
@@ -2733,6 +2748,7 @@ impl eframe::App for SettingsApp {
                 ui.add_space(10.0);
                 if tab == SettingsTab::Overlay {
                 ui.group(|ui| {
+                    ui.set_width(ui.available_width());
                 ui.heading(t.overlay_heading);
                 toggle_row(ui, "overlay_enabled", &mut self.overlay_enabled);
                 toggle_row(ui, "operating_popup", &mut self.operating_popup_enabled);
@@ -2755,6 +2771,7 @@ impl eframe::App for SettingsApp {
                 ui.add_space(10.0);
                 if tab == SettingsTab::Advanced {
                 ui.group(|ui| {
+                    ui.set_width(ui.available_width());
                 ui.heading(t.tab_advanced);
                 setting_row(ui, "file_roots", |ui| with_tip(ui.add(egui::TextEdit::multiline(&mut self.file_roots_text).desired_width(420.0).desired_rows(3)), "file_roots"));
                 setting_row(ui, "default_input_method", |ui| {
