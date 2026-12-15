@@ -100,7 +100,7 @@ enabled = false
 # while physical mouse/keyboard input is delivered), "always"
 # (legacy: any operation), or "off" (never).
 # mode = "input_only"
-# Top-centre "ESC to cancel / hotkey to pause" hint banner shown
+# Top-centre two-line "ESC to cancel / hotkey to pause" hint banner shown
 # while the glow is on. Default true.
 # input_hint_banner = true
 # User-presence handoff prompt at operation_begin: when the PC

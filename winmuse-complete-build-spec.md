@@ -1810,6 +1810,48 @@ the typed `operation_status` glow fields. Code: `overlay.rs`
 popup), `state.rs` `InputActiveGuard`, `server.rs` dispatch
 classification and status fields, `config.rs`, `gui.rs`.
 
+### 15.13 Settings & overlay UI overhaul
+
+One design language across the settings window and every
+operator-facing surface; behaviour and tool surface unchanged
+(89 tools; no config key renamed; no default changed):
+
+- Settings (`gui.rs`): seven tabs (General, Profiles & Access,
+  Control & Presence, Overlay & Feedback, Cloud Models, Privacy
+  & Audit, Advanced) from one registry — `SECTIONS` plus
+  `SETTING_META` (60 settings; EN/JA label, description, tooltip;
+  registry tests enforce exact inventory cover and tooltip text).
+  Ctrl+Tab / Ctrl+Shift+Tab cycle tabs; every row is label +
+  muted description + right-aligned control with units on
+  numerics, the label column capped so descriptions wrap.
+  Group frames fill the available width, keeping a bounded
+  frame at any window size. Open/close without Save leaves
+  the config file byte-identical.
+- Part B rows bind pre-existing keys that had no UI: presence
+  gate idle window, handoff idle threshold/timeout/cooldown,
+  operation idle auto-off, escalation trim threshold, model
+  cache TTL/entries, per-minute and per-operation call budgets,
+  audit frame/log and capture retention bounds, protected
+  mass-operation count/bytes, transfer chunk size and resume
+  window, file roots, default input method, capture backend.
+  Deferred (still constants): job retention/TTL, recall index
+  cap, events internal cap, input-method profiles map, protected
+  tier path lists.
+- Surfaces: thin inset glow frame in the calm blue accent
+  (amber/red semantics kept); top-centre dark-glass hint pill
+  with status dot, two lines (cancel hint, then the pause
+  hotkey) so the pause hint never ellipsises; operating popup
+  in the same pill family; preview card at the top-right of
+  the primary screen with a Preview header and an in-flight
+  shimmer (it sat bottom-right briefly during the overhaul and
+  was moved back); handoff prompt restyled to the same palette
+  (blue Proceed, red Cancel, accent inner frame).
+- `winmuse settings` launch fix: the main thread no longer
+  initialises COM as MTA before the settings branch, so
+  winit's STA `OleInitialize` cannot fail with
+  `RPC_E_CHANGED_MODE` (WinRT init runs below the branch;
+  worker threads init their own apartments).
+
 ## Appendix A. Result and refusal codes
 
 Every refusal or degraded result carries one of these codes, so a

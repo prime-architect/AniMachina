@@ -80,7 +80,7 @@ automatically and the server starts in `observe`.
 Nothing can be *operated* until you pick a profile — `observe` is
 read-only by design. Either:
 
-- **Settings GUI** — pick a profile, tick the apps the agent may
+- **Settings GUI** — (tabbed; hover any control for a tooltip explaining it) — pick a profile, tick the apps the agent may
   control (for `guided`), and save. The resident process picks the
   new config up within seconds, no restart needed.
 - **Config file** — copy `winmuse/config.example.toml` to

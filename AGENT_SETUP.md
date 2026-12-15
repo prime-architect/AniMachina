@@ -148,7 +148,7 @@ just launch `winmuse\target\release\winmuse.exe`.
    user** as proof, then `operation_end`.
 4. Report in a few lines: the endpoint address, the profile you
    set, whether a token is in use, and how to change things later
-   (run `winmuse.exe settings`, or edit the config — it hot-reloads)
+   (run `winmuse.exe settings` — tabbed GUI; hover any control for its tooltip — or edit the config; it hot-reloads)
    and how to stop it (`scripts\stop-winmuse.ps1`, or
    `scripts\uninstall-task.ps1` to remove the logon task).
 
