@@ -116,7 +116,7 @@ enabled = false
 # handoff_cooldown_s = 300
 
 [preview]
-# The action preview window (top-right; shows what the agent just
+# The action preview window (bottom-right; shows what the agent just
 # did, with Bring to front / Close buttons; never steals focus).
 # Default OFF in the fork.
 enabled = false

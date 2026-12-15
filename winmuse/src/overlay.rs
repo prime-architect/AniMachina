@@ -19,18 +19,18 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
-    DeleteObject, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
-    BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HDC, HGDIOBJ, TRANSPARENT,
+    CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC,
+    DeleteObject, GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TextOutW, BITMAPINFO,
+    BITMAPINFOHEADER, BLENDFUNCTION, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, DIB_RGB_COLORS, DEFAULT_CHARSET, HFONT, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, DestroyWindow, IsWindowVisible, PeekMessageW, RegisterClassExW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
     HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WNDCLASSEXW, WM_CTLCOLORSTATIC, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    WNDCLASSEXW, WM_CTLCOLORSTATIC, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::state::{OverlayMode, Shared};
@@ -68,14 +68,17 @@ fn render_bitmap(mode: OverlayMode, w: i32, h: i32) -> Vec<u8> {
     for y in 0..h {
         for x in 0..w {
             let d = x.min(y).min(w - 1 - x).min(h - 1 - y) as f32;
-            let mut a = if d < 78.0 {
-                206.0 * (1.0 - d / 78.0).powf(1.7)
+            // Thin, even frame (overhaul Part D.1): a short inset
+            // gap, a solid band, then a brief soft falloff.
+            let mut a = if d < 2.0 {
+                0.0
+            } else if d < 9.0 {
+                232.0
+            } else if d < 22.0 {
+                232.0 * (1.0 - (d - 9.0) / 13.0).powf(1.6)
             } else {
                 0.0
             };
-            if (2.0..=4.0).contains(&d) {
-                a = a.max(190.0); // crisp inner edge line
-            }
             if a >= 1.0 {
                 let i = ((y * w + x) * 4) as usize;
                 buf[i] = fr;
@@ -209,6 +212,234 @@ fn format_hotkey_display(hk: &str) -> String {
         .join("+")
 }
 
+
+// ---------- pill rendering (overhaul Part D.2) ----------
+
+struct PillLine {
+    text: String,
+    px: i32,
+    weight: i32,
+    rgb: (u8, u8, u8),
+}
+
+fn make_font_pill(px: i32, weight: i32) -> HFONT {
+    let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+    unsafe {
+        CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            0,
+            windows::core::PCWSTR::from_raw(face.as_ptr()),
+        )
+    }
+}
+
+fn measure_text_pill(text: &str, px: i32, weight: i32) -> i32 {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let screen_dc = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let tmp = CreateCompatibleBitmap(screen_dc, 1, 1);
+        let old_bmp = SelectObject(mem_dc, HGDIOBJ(tmp.0));
+        let f = make_font_pill(px, weight);
+        let old_font = SelectObject(mem_dc, HGDIOBJ(f.0));
+        let mut sz = SIZE::default();
+        let _ = GetTextExtentPoint32W(mem_dc, &wide, &mut sz);
+        let _ = SelectObject(mem_dc, old_font);
+        let _ = DeleteObject(HGDIOBJ(f.0));
+        let _ = SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(HGDIOBJ(tmp.0));
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
+        sz.cx
+    }
+}
+
+fn render_text_px(text: &str, px: i32, weight: i32, rgb: (u8, u8, u8)) -> Option<(Vec<u8>, u32, u32)> {
+    if text.is_empty() {
+        return None;
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let bw = measure_text_pill(text, px, weight).max(1) as u32;
+    let bh = (px as f32 * 1.45) as u32;
+    unsafe {
+        let screen_dc = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bw as i32,
+                biHeight: -(bh as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(Some(screen_dc), &mut bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        std::ptr::write_bytes(bits as *mut u8, 0, (bw * bh * 4) as usize);
+        let old = SelectObject(mem_dc, HGDIOBJ(dib.0));
+        let _ = SetBkMode(mem_dc, TRANSPARENT);
+        let f = make_font_pill(px, weight);
+        let of = SelectObject(mem_dc, HGDIOBJ(f.0));
+        let _ = SetTextColor(mem_dc, COLORREF(0x00FF_FFFF));
+        let _ = TextOutW(mem_dc, 0, 0, &wide);
+        let _ = SelectObject(mem_dc, of);
+        let src = std::slice::from_raw_parts(bits as *const u8, (bw * bh * 4) as usize);
+        let mut out = vec![0u8; (bw * bh * 4) as usize];
+        for i in 0..(bw * bh) as usize {
+            let cov = src[i * 4 + 2];
+            if cov > 0 {
+                out[i * 4] = rgb.0;
+                out[i * 4 + 1] = rgb.1;
+                out[i * 4 + 2] = rgb.2;
+                out[i * 4 + 3] = cov;
+            }
+        }
+        let _ = SelectObject(mem_dc, old);
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteObject(HGDIOBJ(f.0));
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
+        Some((out, bw, bh))
+    }
+}
+
+fn over_px(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: u8) {
+    if sa == 0 {
+        return;
+    }
+    if sa == 255 {
+        dst[0] = sr;
+        dst[1] = sg;
+        dst[2] = sb;
+        dst[3] = 255;
+        return;
+    }
+    let s = sa as f32 / 255.0;
+    let da = dst[3] as f32 / 255.0;
+    let out_a = s + da * (1.0 - s);
+    if out_a <= 0.0 {
+        return;
+    }
+    let src = [sr, sg, sb];
+    for i in 0..3 {
+        let sc = src[i] as f32 / 255.0;
+        let dc = dst[i] as f32 / 255.0;
+        dst[i] = (((sc * s + dc * da * (1.0 - s)) / out_a) * 255.0).round() as u8;
+    }
+    dst[3] = (out_a * 255.0).round() as u8;
+}
+
+fn sd_round_box_px(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let dx = (px - cx).abs() - (hw - r);
+    let dy = (py - cy).abs() - (hh - r);
+    let ax = dx.max(0.0);
+    let ay = dy.max(0.0);
+    (ax * ax + ay * ay).sqrt() + dx.max(dy).min(0.0) - r
+}
+
+/// Render dark-glass pill lines with an optional status dot.
+/// Returns straight RGBA plus width and height.
+fn render_pill(lines: &[PillLine], dot: Option<(u8, u8, u8)>, max_w: i32, radius: f32) -> (Vec<u8>, i32, i32) {
+    let pad_x = 18i32;
+    let pad_y = 10i32;
+    let dot_w = if dot.is_some() { 22 } else { 0 };
+    let avail = (max_w - pad_x * 2 - dot_w).max(10);
+    let mut rendered: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+    for line in lines {
+        let mut core = line.text.clone();
+        let mut fitted = core.clone();
+        while !fitted.is_empty() && measure_text_pill(&fitted, line.px, line.weight) > avail {
+            core.pop();
+            fitted = if core.is_empty() {
+                String::new()
+            } else {
+                format!("{core}\u{2026}")
+            };
+        }
+        match render_text_px(&fitted, line.px, line.weight, line.rgb) {
+            Some(r) => rendered.push(r),
+            None => rendered.push((Vec::new(), 0, 0)),
+        }
+    }
+    let content_w = rendered.iter().map(|r| r.1 as i32).max().unwrap_or(0);
+    let gap = if rendered.len() > 1 { 2 } else { 0 };
+    let content_h: i32 = rendered.iter().map(|r| r.2 as i32).sum::<i32>()
+        + gap * (rendered.len().saturating_sub(1) as i32);
+    let w = content_w + pad_x * 2 + dot_w;
+    let h = content_h + pad_y * 2;
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let cx = w as f32 / 2.0;
+    let cy = h as f32 / 2.0;
+    let r = radius.min(h as f32 / 2.0);
+    for y in 0..h {
+        for x in 0..w {
+            let d = sd_round_box_px(x as f32 + 0.5, y as f32 + 0.5, cx, cy, cx, cy, r);
+            if d < 1.5 {
+                let i = ((y * w + x) * 4) as usize;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                over_px(&mut buf[i..i + 4], 24, 28, 38, (238.0 * cov) as u8);
+                let ring = 1.0 - (d.abs() / 1.2).min(1.0);
+                if ring > 0.0 {
+                    over_px(&mut buf[i..i + 4], 96, 165, 250, (120.0 * ring) as u8);
+                }
+            }
+        }
+    }
+    if let Some((dr, dg, db)) = dot {
+        let dcx = pad_x as f32 + 5.0;
+        let dcy = h as f32 / 2.0;
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f32 + 0.5 - dcx;
+                let dy = y as f32 + 0.5 - dcy;
+                let d = (dx * dx + dy * dy).sqrt() - 5.0;
+                if d < 1.0 {
+                    let i = ((y * w + x) * 4) as usize;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    over_px(&mut buf[i..i + 4], dr, dg, db, (255.0 * cov) as u8);
+                }
+            }
+        }
+    }
+    let mut yy = pad_y;
+    for (img, iw, ih) in &rendered {
+        for ty in 0..*ih as i32 {
+            for tx in 0..*iw as i32 {
+                let si = ((ty * *iw as i32 + tx) * 4) as usize;
+                if si + 3 >= img.len() {
+                    continue;
+                }
+                let a = img[si + 3];
+                if a == 0 {
+                    continue;
+                }
+                let (dx, dy) = (pad_x + dot_w + tx, yy + ty);
+                if dx < 0 || dy < 0 || dx >= w || dy >= h {
+                    continue;
+                }
+                let di = ((dy * w + dx) * 4) as usize;
+                over_px(&mut buf[di..di + 4], img[si], img[si + 1], img[si + 2], a);
+            }
+        }
+        yy += *ih as i32 + gap;
+    }
+    (buf, w, h)
+}
+
 fn run(shared: Arc<Shared>) {
     let hinst = unsafe {
         match GetModuleHandleW(None) {
@@ -246,19 +477,19 @@ fn run(shared: Arc<Shared>) {
     // Operating popup: a small no-activate toolwindow shown
     // while an operation runs, naming the controlling
     // session. Static children carry the text.
-    let (popup, popup_title, popup_detail) = unsafe {
+    let popup = unsafe {
         let wc2 = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(popup_wndproc),
             hInstance: hinst,
             lpszClassName: windows::core::w!("WinmuseOperatingPopup"),
-            hbrBackground: CreateSolidBrush(COLORREF(0x202020)),
+            hbrBackground: CreateSolidBrush(COLORREF(0x30241F)),
             ..Default::default()
         };
         let _ = RegisterClassExW(&wc2);
         let exstyle_pop =
-            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
-        let ph = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+        CreateWindowExW(
             exstyle_pop,
             windows::core::w!("WinmuseOperatingPopup"),
             windows::core::w!("winmuse operating"),
@@ -271,55 +502,22 @@ fn run(shared: Arc<Shared>) {
             None,
             Some(hinst),
             None,
-        );
-        match ph {
-            Ok(ph) => {
-                let th = CreateWindowExW(
-                    windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
-                    windows::core::w!("Static"),
-                    windows::core::w!(""),
-                    WS_CHILD | WS_VISIBLE,
-                    8,
-                    6,
-                    324,
-                    22,
-                    Some(ph),
-                    None,
-                    Some(hinst),
-                    None,
-                );
-                let dh = CreateWindowExW(
-                    windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
-                    windows::core::w!("Static"),
-                    windows::core::w!(""),
-                    WS_CHILD | WS_VISIBLE,
-                    8,
-                    32,
-                    324,
-                    22,
-                    Some(ph),
-                    None,
-                    Some(hinst),
-                    None,
-                );
-                (Some(ph), th.ok(), dh.ok())
-            }
-            Err(_) => (None, None, None),
-        }
+        )
+        .ok()
     };
-    let (banner, banner_text) = unsafe {
+    let banner = unsafe {
         let wc3 = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(popup_wndproc),
             hInstance: hinst,
             lpszClassName: windows::core::w!("WinmuseHintBanner"),
-            hbrBackground: CreateSolidBrush(COLORREF(0x202020)),
+            hbrBackground: CreateSolidBrush(COLORREF(0x30241F)),
             ..Default::default()
         };
         let _ = RegisterClassExW(&wc3);
         let exstyle_ban =
-            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
-        let bh = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+        CreateWindowExW(
             exstyle_ban,
             windows::core::w!("WinmuseHintBanner"),
             windows::core::w!("winmuse hint"),
@@ -327,41 +525,18 @@ fn run(shared: Arc<Shared>) {
             0,
             0,
             680,
-            38,
+            46,
             None,
             None,
             Some(hinst),
             None,
-        );
-        match bh {
-            Ok(bh) => {
-                let bt = CreateWindowExW(
-                    windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
-                    windows::core::w!("Static"),
-                    windows::core::w!(""),
-                    WS_CHILD
-                        | WS_VISIBLE
-                        | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0x1),
-                    8,
-                    8,
-                    664,
-                    22,
-                    Some(bh),
-                    None,
-                    Some(hinst),
-                    None,
-                );
-                (Some(bh), bt.ok())
-            }
-            Err(_) => (None, None),
-        }
+        )
+        .ok()
     };
     let mut banner_visible = false;
-    let mut banner_text_cache = String::new();
-    let mut banner_pos_cache: (i32, i32, i32) = (i32::MIN, i32::MIN, 0);
+    let mut banner_cache: Option<(String, (u8, u8, u8), i32, i32, i32)> = None;
     let mut popup_visible = false;
-    let mut popup_label_cache = String::new();
-    let mut popup_detail_cache = String::new();
+    let mut popup_cache: Option<(String, String, (u8, u8, u8), i32, i32, i32, i32)> = None;
     loop {
         unsafe {
             let mut msg = MSG::default();
@@ -566,13 +741,17 @@ fn run(shared: Arc<Shared>) {
         }
         // Operating popup sync: shown while an operation
         // runs (any mode), naming the controlling session.
-        if let (Some(ph), Some(th), Some(dh)) = (popup, popup_title, popup_detail) {
+        // Rendered as a dark-glass pill (overhaul Part D.2);
+        // re-renders only when its content or the primary
+        // geometry changes.
+        if let Some(ph) = popup {
             let show = want.is_some() && popup_on;
             if show {
+                let mode = want.unwrap();
                 let (label, detail) = {
                     let op = lock_op(&shared);
                     let label = if op.label.trim().is_empty() {
-                        match want.unwrap() {
+                        match mode {
                             OverlayMode::Active => "Operating".to_string(),
                             OverlayMode::Waiting => "Waiting for F9".to_string(),
                             OverlayMode::Cancelled => "Cancelled".to_string(),
@@ -580,62 +759,56 @@ fn run(shared: Arc<Shared>) {
                     } else {
                         op.label.clone()
                     };
-                    let detail = match want.unwrap() {
+                    let detail = match mode {
                         OverlayMode::Active => "ESC to cancel".to_string(),
                         OverlayMode::Waiting => "F9 to arm".to_string(),
                         OverlayMode::Cancelled => "Cancelled".to_string(),
                     };
                     (label, detail)
                 };
-                if label != popup_label_cache {
-                    let wide: Vec<u16> =
-                        label.encode_utf16().chain(std::iter::once(0)).collect();
-                    unsafe {
-                        let _ = SetWindowTextW(th, windows::core::PCWSTR(wide.as_ptr()));
-                    }
-                    popup_label_cache = label;
-                }
-                if detail != popup_detail_cache {
-                    let wide: Vec<u16> =
-                        detail.encode_utf16().chain(std::iter::once(0)).collect();
-                    unsafe {
-                        let _ = SetWindowTextW(dh, windows::core::PCWSTR(wide.as_ptr()));
-                    }
-                    popup_detail_cache = detail;
-                }
-                if !popup_visible {
-                    let primary = mons.iter().find(|m| m.primary).or_else(|| mons.first());
-                    if let Some(m) = primary {
-                        let x = m.right() - 348;
+                if let Some(m) = mons.iter().find(|m| m.primary).or_else(|| mons.first()) {
+                    let dot = frame_color(mode);
+                    let key = (label.clone(), detail.clone(), dot, m.left, m.top, m.width, m.height);
+                    if popup_cache.as_ref() != Some(&key) {
+                        let (buf, bw, bh) = render_pill(
+                            &[
+                                PillLine { text: label, px: 20, weight: 600, rgb: (255, 255, 255) },
+                                PillLine { text: detail, px: 17, weight: 400, rgb: (148, 163, 184) },
+                            ],
+                            Some(dot),
+                            420,
+                            14.0,
+                        );
+                        let x = m.right() - bw - 8;
                         let y = m.top + 8;
-                        unsafe {
-                            let _ = SetWindowPos(
-                                ph,
-                                Some(HWND_TOPMOST),
-                                x,
-                                y,
-                                340,
-                                64,
-                                SWP_NOACTIVATE,
-                            );
-                            let _ = ShowWindow(ph, SW_SHOWNOACTIVATE);
+                        if present(ph, &buf, bw, bh, x, y) {
+                            popup_cache = Some(key);
                         }
                     }
-                    popup_visible = true;
+                    if !popup_visible {
+                        unsafe {
+                            let _ = ShowWindow(ph, SW_SHOWNOACTIVATE);
+                        }
+                        popup_visible = true;
+                    }
                 }
             } else if popup_visible {
                 unsafe {
                     let _ = ShowWindow(ph, SW_HIDE);
                 }
                 popup_visible = false;
+                popup_cache = None;
             }
         }
-        // Hint banner sync (Prompt 12): one click-through banner
-        // at the top-centre of the primary screen, shown exactly
-        // while the glow intent holds (and the toggle is on).
-        // Re-centres whenever the primary geometry changes.
+        // Hint banner sync (Prompt 12): one click-through
+        // dark-glass pill at the top-centre of the primary
+        // screen, shown exactly while the glow intent holds
+        // (and the toggle is on). The text is unchanged;
+        // overhaul Part D.2 only restyles its rendering.
+        // Re-renders whenever the text, dot colour, or the
+        // primary geometry changes.
         let want_banner = glow_intent && banner_on;
-        if let (Some(bh), Some(bt)) = (banner, banner_text) {
+        if let Some(bh) = banner {
             if want_banner {
                 let hk = read_cfg(&shared).operator_hotkey.clone();
                 let hk_disp = format_hotkey_display(&hk);
@@ -646,31 +819,21 @@ fn run(shared: Arc<Shared>) {
                         "winmuse is using your mouse & keyboard \u{2014} Press ESC to cancel \u{2022} {hk_disp} to pause"
                     )
                 };
-                if text != banner_text_cache {
-                    let wide: Vec<u16> =
-                        text.encode_utf16().chain(std::iter::once(0)).collect();
-                    unsafe {
-                        let _ = SetWindowTextW(bt, windows::core::PCWSTR(wide.as_ptr()));
-                    }
-                    banner_text_cache = text;
-                }
                 if let Some(m) = mons.iter().find(|m| m.primary).or_else(|| mons.first()) {
-                    let bw = (m.width - 16).min(680).max(200);
-                    let x = m.left + (m.width - bw) / 2;
-                    let y = m.top + 8;
-                    if (x, y, bw) != banner_pos_cache {
-                        unsafe {
-                            let _ = SetWindowPos(
-                                bh,
-                                Some(HWND_TOPMOST),
-                                x,
-                                y,
-                                bw,
-                                38,
-                                SWP_NOACTIVATE,
-                            );
+                    let dot = frame_color(want.unwrap_or(OverlayMode::Active));
+                    let key = (text.clone(), dot, m.left, m.top, m.width);
+                    if banner_cache.as_ref() != Some(&key) {
+                        let (buf, bw, bh_px) = render_pill(
+                            &[PillLine { text: text.clone(), px: 19, weight: 500, rgb: (255, 255, 255) }],
+                            Some(dot),
+                            ((m.width - 32).min(920)).max(240),
+                            20.0,
+                        );
+                        let x = m.left + (m.width - bw) / 2;
+                        let y = m.top + 8;
+                        if present(bh, &buf, bw, bh_px, x, y) {
+                            banner_cache = Some(key);
                         }
-                        banner_pos_cache = (x, y, bw);
                     }
                 }
                 if !banner_visible {
@@ -684,6 +847,7 @@ fn run(shared: Arc<Shared>) {
                     let _ = ShowWindow(bh, SW_HIDE);
                 }
                 banner_visible = false;
+                banner_cache = None;
             }
         }
         {
@@ -707,12 +871,10 @@ mod tests {
             let i = (y * 400 + x) * 4;
             [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
         };
-        assert!(px(0, 0)[3] > 0, "corner must be lit");
+        assert!(px(5, 150)[3] > 200, "frame band must be lit");
         assert_eq!(px(200, 150), [0, 0, 0, 0], "centre must stay clear");
         let cancelled = render_bitmap(OverlayMode::Cancelled, 64, 48);
-        assert!(
-            cancelled[0] > cancelled[1] && cancelled[0] > cancelled[2],
-            "cancelled frame must tint red"
+            let ci = (10 * 64 + 5) * 4;            assert!(                cancelled[ci] > cancelled[ci + 1] && cancelled[ci] > cancelled[ci + 2],            "cancelled frame must tint red"
         );
     }
 

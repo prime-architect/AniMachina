@@ -301,13 +301,13 @@ At an explicit `operation_begin` under `guided` or `full`, winmuse first checks 
 ### Action preview window
 
 While an operation runs, a small preview window sits at the
-top-right of the screen (modelled on Cua Driver's experimental PiP
+bottom-right of the primary screen (modelled on Cua Driver's experimental PiP
 preview). After each action it shows what the agent just did: for
 UI Automation actions, a capture of the target window itself — taken
 with `PrintWindow`, so it works even while the window is behind
 others — and for coordinate actions, a capture of the screen, each
 with a one-line label (`set_element_value (25 chars)`, `click (…)`).
-Typed text is labelled by length only, never by content.
+Typed text is labelled by length only, never by content. The card carries a **Preview** header and a brief progress shimmer under the thumbnail while the latest action is settling.
 
 The window never steals focus (`WS_EX_NOACTIVATE`). It carries two
 buttons the person at the PC can click: **Bring to front** raises
@@ -357,7 +357,7 @@ Options:
 - Foreground truth (A2): every capture and snapshot names the real foreground window. Every input result reports whether the intended target actually held the foreground, and flags a mismatch.
 - Operator override (A3): the tray icon shows idle, acting, and suspended states plus the last action. The default hotkey `ctrl+alt+f8` suspends input instantly (configurable); read-only tools keep working unless `suspend_scope = "all_actions"`. The `health` tool reports the current `suspended` state.
 - User-activity gate (A5): with `gui_gate = "auto"`, GUI input refuses while the person at the PC was active within `gui_gate_idle_seconds` (default 60), unless the caller passes `confirm_takeover = true`. Modes: `auto`, `on`, `always_confirm`, `off`. Separately, an explicit `operation_begin` asks an active operator through the handoff prompt instead of refusing silently; see the operation section above.
-- On-screen indicator (A6): a glow frame appears on every driven display and the operating popup shows during operations for the duration of an input sequence, naming the controlling session. It never takes focus. By default (`[overlay] mode = "input_only"`) the glow — and the top-centre “Press ESC to cancel • <hotkey> to pause” hint banner under it — shows only while physical input is delivered; `mode = "always"` is the legacy any-operation glow, `mode = "off"` hides both (`enabled = false` wins over every mode). JSON results also arrive as MCP `structuredContent` beside the unchanged text block, and tool definitions declare `outputSchema` (`screenshot`/`shell_list` excepted). The handoff prompt is the one exception that takes focus, briefly, so the person at the PC can answer it.
+- On-screen indicator (A6): a thin blue glow frame (inset slightly from the screen edges) appears on every driven display and the operating popup shows during operations for the duration of an input sequence, naming the controlling session. It never takes focus. By default (`[overlay] mode = "input_only"`) the glow — and the top-centre “Press ESC to cancel • <hotkey> to pause” hint banner under it — shows only while physical input is delivered; `mode = "always"` is the legacy any-operation glow, `mode = "off"` hides both (`enabled = false` wins over every mode). JSON results also arrive as MCP `structuredContent` beside the unchanged text block, and tool definitions declare `outputSchema` (`screenshot`/`shell_list` excepted). The handoff prompt is the one exception that takes focus, briefly, so the person at the PC can answer it.
 - Visual audit (A4): actions log small before/after JPEG frames with a retention cap; `audit_export` renders the log as one HTML replay.
 
 ## Robustness additions
@@ -422,7 +422,7 @@ repo checkout: `.\winmuse\target\release\winmuse.exe settings`). It edits the
 profile, the allowlist (a checklist of *currently running apps* — no
 typing executable names), the safety toggles, the audit log, the
 optional bearer token (with a generator), cloud escalation, and the overlay (operating popup,
-glow mode `input_only`/`always`/`off`, and the input hint banner toggle). The GUI and the resident process are
+glow mode `input_only`/`always`/`off`, and the input hint banner toggle). The window is tabbed — General, Profiles & Access, Control & Presence, Overlay & Feedback, Cloud Models, Privacy & Audit, and Advanced — with one registered row per setting (label, one-line description, and a right-aligned control that shows its unit where numeric), a tooltip on every control explaining the consequence of changing it, and Ctrl+Tab / Ctrl+Shift+Tab to move between tabs. Granular values that previously lived only in the config file or code are first-class rows bound to the same keys: presence-gate and handoff timers, the operation idle auto-off, escalation budgets and cache bounds, protected-path mass-operation limits, capture retention, transfer chunk/resume, file roots, and the default input method and capture backend. The GUI and the resident process are
 the same executable; they communicate through the config file
 (hot-reloaded) and a `status.json` heartbeat in
 `%LOCALAPPDATA%\winmuse\`.

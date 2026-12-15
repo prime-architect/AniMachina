@@ -1,6 +1,6 @@
 //! Action preview window (v1.2.0, modelled on Cua Driver's
 //! experimental PiP preview): a small always-on-top window at the
-//! top-right of the primary display that shows what the agent just
+//! bottom-right of the primary display that shows what the agent just
 //! did — the post-action capture of the target window (or of the
 //! screen for coordinate actions) plus a one-line label.
 //!
@@ -48,6 +48,7 @@ pub const WIN_W: i32 = 460;
 const PAD: i32 = 10;
 const IMG_W: i32 = WIN_W - PAD * 2; // 440, matches capture::PREVIEW_W
 const BAR_H: i32 = 46;
+const HDR_H: i32 = 30;
 const MARGIN: i32 = 16;
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
@@ -85,7 +86,7 @@ pub fn queue_after_action(shared: &Arc<Shared>, name: &str, args: Option<&Map<St
 /// RAII guard that keeps the preview window hidden while held.
 /// Used around coordinate actions (click / drag / scroll): the
 /// preview is not click-through (it carries buttons), so without
-/// this it would absorb the agent's own input in the top-right
+/// this it would absorb the agent's own input in the bottom-right
 /// corner and trip the guided profile's point check (the window at
 /// that point would be winmuse.exe itself).
 pub struct SuspendGuard(Arc<Shared>);
@@ -425,12 +426,13 @@ struct Frame {
 
 /// Render the whole preview window bitmap; also reports the button
 /// rectangles (window coordinates) for hit-testing.
-fn render(frame: &Frame, ja: bool) -> (Vec<u8>, i32, i32, (i32, i32, i32, i32), (i32, i32, i32, i32)) {
+fn render(frame: &Frame, ja: bool, shimmer: bool) -> (Vec<u8>, i32, i32, (i32, i32, i32, i32), (i32, i32, i32, i32)) {
     let front_txt = if ja { "前面に表示" } else { "Bring to front" };
     let close_txt = if ja { "閉じる" } else { "Close" };
 
     let img_h = frame.h as i32;
-    let win_h = PAD + img_h + 8 + BAR_H + PAD;
+    let img_y = PAD + HDR_H + 4;
+    let win_h = img_y + img_h + 10 + BAR_H + PAD;
     let mut buf = vec![0u8; (WIN_W * win_h * 4) as usize];
 
     // panel: rounded rect, dark fill + accent ring
@@ -442,13 +444,33 @@ fn render(frame: &Frame, ja: bool) -> (Vec<u8>, i32, i32, (i32, i32, i32, i32), 
             if d < 1.0 {
                 let i = ((y * WIN_W + x) * 4) as usize;
                 let cov = (0.5 - d).clamp(0.0, 1.0);
-                over(&mut buf[i..i + 4], 8, 14, 32, (244.0 * cov) as u8);
+                over(&mut buf[i..i + 4], 24, 28, 38, (242.0 * cov) as u8);
                 let ring = 1.0 - (d.abs() / 1.5).min(1.0);
                 if ring > 0.0 {
                     over(&mut buf[i..i + 4], 96, 165, 250, (255.0 * ring) as u8);
                 }
             }
         }
+    }
+
+    // header: status dot + Preview (overhaul Part D.3)
+    let hdr_txt = if ja { "\u{30d7}\u{30ec}\u{30d3}\u{30e5}\u{30fc}" } else { "Preview" };
+    let dot_cx = PAD + 6;
+    let dot_cy = PAD + HDR_H / 2;
+    for y in (dot_cy - 6)..(dot_cy + 6) {
+        for x in (dot_cx - 6)..(dot_cx + 6) {
+            let dx = x as f32 - dot_cx as f32;
+            let dy = y as f32 - dot_cy as f32;
+            let d = (dx * dx + dy * dy).sqrt() - 4.0;
+            if d < 1.0 {
+                let i = ((y * WIN_W + x) * 4) as usize;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                over(&mut buf[i..i + 4], 59, 130, 246, (255.0 * cov) as u8);
+            }
+        }
+    }
+    if let Some((timg, tw, th)) = render_line(hdr_txt, 17, 600, (148, 163, 184)) {
+        blit(&mut buf, WIN_W, win_h, &timg, tw, th, dot_cx + 12, PAD + (HDR_H - th as i32) / 2);
     }
 
     // captured frame, centred in the image area
@@ -459,7 +481,7 @@ fn render(frame: &Frame, ja: bool) -> (Vec<u8>, i32, i32, (i32, i32, i32, i32), 
             if si + 3 >= frame.rgba.len() {
                 continue;
             }
-            let (dx, dy) = (img_x + tx, PAD + ty);
+            let (dx, dy) = (img_x + tx, img_y + ty);
             let di = ((dy * WIN_W + dx) * 4) as usize;
             buf[di] = frame.rgba[si];
             buf[di + 1] = frame.rgba[si + 1];
@@ -469,7 +491,28 @@ fn render(frame: &Frame, ja: bool) -> (Vec<u8>, i32, i32, (i32, i32, i32, i32), 
     }
 
     // bottom bar: buttons on the right, label ellipsised to fit
-    let bar_y = PAD + img_h + 8;
+    // progress shimmer between the image and the bottom bar
+    // while an action is in flight (overhaul Part D.3)
+    if shimmer {
+        let phase = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_millis() % 1200) as i32)
+            .unwrap_or(0) as f32)
+            / 1200.0;
+        let seg_w = 110.0f32;
+        let seg_cx = PAD as f32 + phase * (IMG_W as f32 + seg_w) - seg_w / 2.0;
+        let sy = img_y + img_h + 3;
+        for x in PAD..(PAD + IMG_W) {
+            let fall = 1.0 - ((x as f32 - seg_cx).abs() / seg_w).min(1.0);
+            if fall > 0.0 {
+                for yy in sy..(sy + 3) {
+                    let i = ((yy * WIN_W + x) * 4) as usize;
+                    over(&mut buf[i..i + 4], 96, 165, 250, (150.0 * fall) as u8);
+                }
+            }
+        }
+    }
+    let bar_y = img_y + img_h + 10;
     let btn_h = 30;
     let btn_y = bar_y + (BAR_H - btn_h) / 2;
     let front_w = measure_text(front_txt, 18, 600) + 24;
@@ -487,7 +530,7 @@ fn render(frame: &Frame, ja: bool) -> (Vec<u8>, i32, i32, (i32, i32, i32, i32), 
                 if d < 1.0 {
                     let i = ((y * WIN_W + x) * 4) as usize;
                     let cov = (0.5 - d).clamp(0.0, 1.0);
-                    over(&mut buf[i..i + 4], 30, 45, 80, (255.0 * cov) as u8);
+                    over(&mut buf[i..i + 4], 38, 44, 60, (255.0 * cov) as u8);
                     let ring = 1.0 - (d.abs() / 1.2).min(1.0);
                     if ring > 0.0 {
                         over(&mut buf[i..i + 4], 96, 165, 250, (230.0 * ring) as u8);
@@ -663,7 +706,7 @@ fn preview_timed_out(
 }
 
 fn run(shared: Arc<Shared>) {
-    let (sw, _sh) = capture::screen_size();
+    let (sw, sh) = capture::screen_size();
     if sw <= 0 {
         return;
     }
@@ -709,7 +752,6 @@ fn run(shared: Arc<Shared>) {
         pv.hwnd = hwnd.0 as isize;
     }
     let win_x = sw - WIN_W - MARGIN;
-    let win_y = MARGIN;
 
     let mut rendered_seq: u64 = 0;
     loop {
@@ -724,7 +766,7 @@ fn run(shared: Arc<Shared>) {
         // taking another: the overlay thread historically took
         // op -> config while this thread took config -> op, which
         // (with the config watcher's write) could deadlock.
-        let (want, frame, seq, ja) = {
+        let (want, frame, seq, ja, shimmer) = {
             let (preview_on, ja, timeout_s) = {
                 let cfg = shared.config.read().unwrap();
                 (
@@ -743,6 +785,8 @@ fn run(shared: Arc<Shared>) {
                 timeout_s,
                 std::time::Instant::now(),
             );
+            let shimmer = pv.pending.is_some()
+                || pv.shown_at.map_or(false, |t| t.elapsed() < Duration::from_millis(900));
             if timed_out && !pv.dismissed {
                 pv.dismissed = true;
             }
@@ -754,7 +798,7 @@ fn run(shared: Arc<Shared>) {
                 && pv.seq > 0
                 && !pv.dismissed
                 && !timed_out;
-            let frame = if want && pv.seq != rendered_seq {
+            let frame = if want && (pv.seq != rendered_seq || shimmer) {
                 Some(Frame {
                     rgba: pv.rgba.clone(),
                     w: pv.w,
@@ -764,7 +808,7 @@ fn run(shared: Arc<Shared>) {
             } else {
                 None
             };
-            (want, frame, pv.seq, ja)
+            (want, frame, pv.seq, ja, shimmer)
         };
         let visible = shared.preview.lock().unwrap().visible;
         if !want {
@@ -782,12 +826,14 @@ fn run(shared: Arc<Shared>) {
                 pv.visible = false;
             }
         } else if let Some(frame) = frame {
-            let (buf, w, h, front, close) = render(&frame, ja);
+            let (buf, w, h, front, close) = render(&frame, ja, shimmer);
             {
                 let mut pv = shared.preview.lock().unwrap();
                 pv.btn_front = front;
                 pv.btn_close = close;
             }
+            let is_new_frame = seq != rendered_seq;
+            let win_y = sh - h - MARGIN;
             if present(hwnd, &buf, w, h, win_x, win_y) {
                 unsafe {
                     let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), win_x, win_y, w, h, SWP_NOACTIVATE);
@@ -795,7 +841,7 @@ fn run(shared: Arc<Shared>) {
                 }
                 let mut pv = shared.preview.lock().unwrap();
                 pv.visible = true;
-                pv.shown_at = Some(std::time::Instant::now());
+                if is_new_frame { pv.shown_at = Some(std::time::Instant::now()); }
                 rendered_seq = seq;
             } else {
                 // Never leave an implicitly presented window

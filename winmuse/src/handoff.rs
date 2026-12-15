@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect, RoundRect,
     GetTextExtentPoint32W, InvalidateRect, SelectObject, SetBkMode, SetTextColor,
     TextOutW, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, HFONT, HGDIOBJ,
-    OUT_DEFAULT_PRECIS, TRANSPARENT,
+    OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
@@ -388,9 +388,19 @@ unsafe fn paint(hwnd: HWND, st: &PromptState) {
     let dc = BeginPaint(hwnd, &mut ps);
     let mut client = RECT::default();
     let _ = GetClientRect(hwnd, &mut client);
-    let bg = CreateSolidBrush(COLORREF(0x00302018));
+    let bg = CreateSolidBrush(COLORREF(0x0030241F));
     let _ = FillRect(dc, &client, bg);
     let _ = DeleteObject(HGDIOBJ(bg.0));
+    // accent inner frame (overhaul Part D.2 pill family)
+    let inner = RECT {
+        left: 6,
+        top: 6,
+        right: client.right - 6,
+        bottom: client.bottom - 6,
+    };
+    let fb = CreateSolidBrush(COLORREF(0x00FAA560));
+    let _ = FrameRect(dc, &inner, fb);
+    let _ = DeleteObject(HGDIOBJ(fb.0));
     let _ = SetBkMode(dc, TRANSPARENT);
     let heading = make_font(22, 700);
     let body = make_font(16, 400);
@@ -400,7 +410,7 @@ unsafe fn paint(hwnd: HWND, st: &PromptState) {
     draw_centered(dc, "winmuse is about to take control", CLIENT_W / 2, 24);
     let _ = SelectObject(dc, old);
     let old = SelectObject(dc, HGDIOBJ(body.0));
-    let _ = SetTextColor(dc, COLORREF(0x00CDB9AA));
+    let _ = SetTextColor(dc, COLORREF(0x00CCC0B8));
     draw_centered(
         dc,
         "Hand control of this machine over to the waiting agent?",
@@ -432,9 +442,9 @@ unsafe fn paint(hwnd: HWND, st: &PromptState) {
     );
     let _ = SelectObject(dc, old);
     let (proceed, cancel) = button_rects();
-    for (rect, rgb, label) in [
-        (proceed, 0x003C7822u32, "Proceed (Enter)"),
-        (cancel, 0x002C2C6Eu32, "Cancel (Esc)"),
+    for (rect, rgb, brgb, label) in [
+        (proceed, 0x00F6823Bu32, 0x00FAA560u32, "Proceed (Enter)"),
+        (cancel, 0x003C3C96u32, 0x0096968Cu32, "Cancel (Esc)"),
     ] {
         let r = RECT {
             left: rect.0,
@@ -443,11 +453,14 @@ unsafe fn paint(hwnd: HWND, st: &PromptState) {
             bottom: rect.1 + rect.3,
         };
         let brush = CreateSolidBrush(COLORREF(rgb));
-        let _ = FillRect(dc, &r, brush);
+        let pen = CreatePen(PS_SOLID, 1, COLORREF(brgb));
+        let old_b = SelectObject(dc, HGDIOBJ(brush.0));
+        let old_p = SelectObject(dc, HGDIOBJ(pen.0));
+        let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, 24, 24);
+        let _ = SelectObject(dc, old_b);
+        let _ = SelectObject(dc, old_p);
         let _ = DeleteObject(HGDIOBJ(brush.0));
-        let border = CreateSolidBrush(COLORREF(0x00AA8C78));
-        let _ = FrameRect(dc, &r, border);
-        let _ = DeleteObject(HGDIOBJ(border.0));
+        let _ = DeleteObject(HGDIOBJ(pen.0));
         let old = SelectObject(dc, HGDIOBJ(btn.0));
         let _ = SetTextColor(dc, COLORREF(0x00FFFFFF));
         draw_centered(dc, label, rect.0 + rect.2 / 2, rect.1 + 10);

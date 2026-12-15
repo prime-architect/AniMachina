@@ -276,7 +276,6 @@ async fn supervise(shared: Arc<state::Shared>) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    crate::escalation::ensure_winrt_main_thread();
 
     // Per-monitor DPI awareness first, so capture pixels and input
     // coordinates share one physical space at any display scaling.
@@ -297,6 +296,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return gui::run();
     }
+    // The settings window (above) must not inherit the
+    // MTA here: winit's OleInitialize (STA) would then
+    // fail with RPC_E_CHANGED_MODE. HTTP threads init
+    // their own apartment on demand.
+    crate::escalation::ensure_winrt_main_thread();
+
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "winmuse=info,rmcp=warn".into());
     let log_file = std::fs::OpenOptions::new()

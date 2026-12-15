@@ -118,6 +118,13 @@ struct Txt {
     overlay_enable: &'static str,
     operating_popup: &'static str,
     input_hint_banner: &'static str,
+    tab_general: &'static str,
+    tab_profiles: &'static str,
+    tab_control: &'static str,
+    tab_overlay: &'static str,
+    tab_cloud: &'static str,
+    tab_privacy: &'static str,
+    tab_advanced: &'static str,
     handoff_prompt_label: &'static str,
     handoff_idle_label: &'static str,
     handoff_timeout_label: &'static str,
@@ -219,6 +226,13 @@ const JA: Txt = Txt {
     handoff_idle_label: "ハンドオフのアイドル判定 (秒):",
     handoff_timeout_label: "ハンドオフのタイムアウト (秒):",
     handoff_cooldown_label: "ハンドオフのクールダウン (秒):",
+    tab_general: "一般",
+    tab_profiles: "プロファイルとアクセス",
+    tab_control: "制御とプレゼンス",
+    tab_overlay: "オーバーレイとフィードバック",
+    tab_cloud: "クラウドモデル",
+    tab_privacy: "プライバシーと監査",
+    tab_advanced: "詳細設定",
     input_hint_banner: "Hint banner while winmuse uses mouse & keyboard",
     save: "保存",
     close: "閉じる",
@@ -312,6 +326,13 @@ const EN: Txt = Txt {
     overlay_enable: "Show the operation overlay (glow frame)",
     operating_popup: "Operating popup while a task runs",
     input_hint_banner: "Hint banner while winmuse uses mouse & keyboard",
+    tab_general: "General",
+    tab_profiles: "Profiles & Access",
+    tab_control: "Control & Presence",
+    tab_overlay: "Overlay & Feedback",
+    tab_cloud: "Cloud Models",
+    tab_privacy: "Privacy & Audit",
+    tab_advanced: "Advanced",
     handoff_prompt_label: "Handoff prompt when user is active:",
     handoff_idle_label: "Handoff idle threshold (s):",
     handoff_timeout_label: "Handoff timeout (s):",
@@ -431,6 +452,252 @@ fn load_policy_rows(cfg: &crate::config::Config) -> Vec<PolicyRow> {
     rows
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SettingsTab {
+    General,
+    Profiles,
+    Control,
+    Overlay,
+    Cloud,
+    Privacy,
+    Advanced,
+}
+
+impl SettingsTab {
+    fn title(self, t: &Txt) -> &'static str {
+        match self {
+            SettingsTab::General => t.tab_general,
+            SettingsTab::Profiles => t.tab_profiles,
+            SettingsTab::Control => t.tab_control,
+            SettingsTab::Overlay => t.tab_overlay,
+            SettingsTab::Cloud => t.tab_cloud,
+            SettingsTab::Privacy => t.tab_privacy,
+            SettingsTab::Advanced => t.tab_advanced,
+        }
+    }
+}
+
+struct SectionDef {
+    tab: SettingsTab,
+    icon: &'static str,
+}
+
+/// Settings sections registry: the one place tab order and
+/// icons are defined. Rendering dispatch lives in update().
+const SECTIONS: &[SectionDef] = &[
+    SectionDef { tab: SettingsTab::General, icon: "⚙" },
+    SectionDef { tab: SettingsTab::Profiles, icon: "☺" },
+    SectionDef { tab: SettingsTab::Control, icon: "◎" },
+    SectionDef { tab: SettingsTab::Overlay, icon: "☰" },
+    SectionDef { tab: SettingsTab::Cloud, icon: "☁" },
+    SectionDef { tab: SettingsTab::Privacy, icon: "⚑" },
+    SectionDef { tab: SettingsTab::Advanced, icon: "⚒" },
+];
+
+struct SettingMeta {
+    id: &'static str,
+    tab: SettingsTab,
+    label_en: &'static str,
+    label_ja: &'static str,
+    desc_en: &'static str,
+    desc_ja: &'static str,
+    tip_en: &'static str,
+    tip_ja: &'static str,
+}
+
+/// Every inventoried setting with its label, description,
+/// and tooltip. A setting without an entry here cannot be
+/// registered; the registry test fails if any id lacks text.
+const SETTING_META: &[SettingMeta] = &[
+    SettingMeta { id: "auth_token", tab: SettingsTab::General, label_en: "Auth token", label_ja: "認証トークン", desc_en: "Bearer token required by clients.", desc_ja: "クライアントが必要とするBearerトークン。", tip_en: "Empty means anyone on the network can connect. Set a long random token before exposing the server beyond loopback.", tip_ja: "空にするとネットワーク上の誰でも接続できます。ループバック以外に公開する前に長くランダムなトークンを設定してください。" },
+    SettingMeta { id: "loopback_only", tab: SettingsTab::General, label_en: "Loopback only", label_ja: "ループバックのみ", desc_en: "Bind only 127.0.0.1 and ::1.", desc_ja: "127.0.0.1と::1のみにバインドします。", tip_en: "Loopback listeners stay on this machine. Tailscale clients cannot connect while this is on.", tip_ja: "ループバックリスナーはこのPC上に留まります。有効時はTailscaleクライアントから接続できません。" },
+    SettingMeta { id: "serve_loopback", tab: SettingsTab::General, label_en: "Also serve loopback", label_ja: "ループバックも提供", desc_en: "Serve loopback in addition to the tailnet bind.", desc_ja: "テールネットに加えてループバックでも提供します。", tip_en: "Keeps local tools working while loopback_only is for loopback-only setups. Improvements apply on save and restart.", tip_ja: "loopback_only利用時を除き、ローカルツールを動作させ続けます。保存と再起動で適用されます。" },
+    SettingMeta { id: "server_host", tab: SettingsTab::General, label_en: "Server host", label_ja: "サーバーホスト", desc_en: "Explicit bind address override.", desc_ja: "バインド先アドレスの明示的な上書き。", tip_en: "Leave empty to derive the bind from Tailscale or the primary address. A wrong value prevents the server from listening.", tip_ja: "空欄ではTailscaleまたはプライマリアドレスから導出します。誤った値だとサーバーが待ち受けできません。" },
+    SettingMeta { id: "server_port", tab: SettingsTab::General, label_en: "Server port", label_ja: "サーバーポート", desc_en: "TCP port for MCP clients.", desc_ja: "MCPクライアント用のTCPポート。", tip_en: "Port 18081 is the default. Clients configured for another port will stop connecting after a change here.", tip_ja: "既定は18081です。変更すると別ポート向けのクライアントは接続できなくなります。" },
+    SettingMeta { id: "server_public_url", tab: SettingsTab::General, label_en: "Public URL", label_ja: "公開URL", desc_en: "Public base URL for OAuth issuer discovery.", desc_ja: "OAuth発行者検出用の公開ベースURL。", tip_en: "Used in the OAuth authorization server metadata. Use the tailnet name clients actually reach, usually without a trailing slash.", tip_ja: "OAuth認可サーバーメタデータに使われます。クライアントが到達するテールネット名を通常は末尾スラッシュなしで指定します。" },
+    SettingMeta { id: "refs_allow_re_resolve", tab: SettingsTab::General, label_en: "Re-resolve allowlisted refs", label_ja: "許可リスト参照の再解決", desc_en: "Allow allowlisted element refs to re-resolve after layout changes.", desc_ja: "許可済み要素参照の再解決をレイアウト変更後に許可します。", tip_en: "Off keeps the original snapshot when a window moves. On can follow moved windows but may target the wrong element after big layout changes.", tip_ja: "オフでは元のスナップショットを保持します。オンでは移動したウィンドウを追跡できますが、大きな配置変更後に誤った要素を対象にする場合があります。" },
+    SettingMeta { id: "profile", tab: SettingsTab::Profiles, label_en: "Permission profile", label_ja: "権限プロファイル", desc_en: "How much the agent may do without asking.", desc_ja: "エージェントが確認なしに実行できる範囲。", tip_en: "Observe is read-only. Guided allows GUI work in the foreground with presence checks. Full allows everything including background input. Changes apply on save.", tip_ja: "observeは読み取り専用です。guidedはフォアグラウンドでのGUI作業とプレゼンス検査を許可します。fullはバックグラウンド入力を含むすべてを許可します。保存で適用されます。" },
+    SettingMeta { id: "allow_processes", tab: SettingsTab::Profiles, label_en: "Allowed processes", label_ja: "許可プロセス", desc_en: "Processes the agent may act on under guided.", desc_ja: "guidedでエージェントが操作できるプロセス。", tip_en: "Only listed processes accept input under guided. Keep this list small; broad entries such as explorer.exe weaken the protection.", tip_ja: "guidedでは一覧のプロセスのみ入力を受け付けます。一覧は小さく保ってください。explorer.exeのような広い項目は保護を弱めます。" },
+    SettingMeta { id: "scoped_tokens", tab: SettingsTab::Profiles, label_en: "Scoped tokens", label_ja: "スコープ付きトークン", desc_en: "Short-lived per-profile client tokens.", desc_ja: "プロファイル別の短期クライアントトークン。", tip_en: "Scoped tokens expire and only carry their profile. Revoke any token a client no longer needs.", tip_ja: "スコープ付きトークンは期限付きでそのプロファイルだけを持ちます。不要なクライアントのトークンは取り消してください。" },
+    SettingMeta { id: "browser_enabled", tab: SettingsTab::Profiles, label_en: "Browser control", label_ja: "ブラウザ制御", desc_en: "Enable CDP browser automation.", desc_ja: "CDPブラウザ自動化を有効化します。", tip_en: "Off disables the browser_* tools entirely. On requires a matching policy below for each browser profile dir.", tip_ja: "オフではbrowser_*ツールを完全に無効化します。オンでは各プロファイルディレクトリに対応するポリシーが必要です。" },
+    SettingMeta { id: "browser_port", tab: SettingsTab::Profiles, label_en: "Browser CDP port", label_ja: "ブラウザCDPポート", desc_en: "DevTools port browsers listen on.", desc_ja: "ブラウザが待受するDevToolsポート。", tip_en: "9222 is the usual Chrome remote debugging port. It must match the port the browser was launched with.", tip_ja: "9222が通常のChromeリモートデバッグ用ポートです。ブラウザの起動時ポートと一致させる必要があります。" },
+    SettingMeta { id: "browser_policies", tab: SettingsTab::Profiles, label_en: "Browser policies", label_ja: "ブラウザポリシー", desc_en: "Per-browser permission modes.", desc_ja: "ブラウザごとの権限モード。", tip_en: "Blocked profiles refuse all browser tools. Read-only allows inspection only. Interactive allows full control of that browser profile.", tip_ja: "blockedプロファイルはすべてのブラウザツールを拒否します。read-onlyは検査のみです。interactiveはそのプロファイルの完全制御を許可します。" },
+    SettingMeta { id: "protected_tier1_hard_deny", tab: SettingsTab::Profiles, label_en: "Tier 1 hard deny", label_ja: "Tier 1完全拒否", desc_en: "Hard-deny tier 1 protected paths.", desc_ja: "Tier 1保護パスを完全に拒否します。", tip_en: "Tier 1 paths stay unreachable even for file tools. Keep this on unless a trusted workflow needs those paths.", tip_ja: "Tier 1パスはファイルツールからも到達不能のままです。信頼できるワークフローで必要な場合を除きオンに保ってください。" },
+    SettingMeta { id: "protected_quarantine", tab: SettingsTab::Profiles, label_en: "Protected quarantine", label_ja: "保護隔離", desc_en: "Quarantine writes into protected areas instead of refusing outright.", desc_ja: "保護領域への書き込みを拒否せず隔離します。", tip_en: "Quarantined writes land in a holding area for review instead of the real path. Off refuses protected writes directly.", tip_ja: "隔離された書き込みは実際のパスではなく保留領域に入ります。オフでは保護対象への書き込みを直接拒否します。" },
+    SettingMeta { id: "protected_mass_count", tab: SettingsTab::Profiles, label_en: "Mass-operation count limit", label_ja: "一括操作の件数上限", desc_en: "Refuse file operations touching more items than this.", desc_ja: "この件数を超えるファイルを触る操作を拒否します。", tip_en: "A bulk-delete guard. 1000 is the default. Lower it for a stricter workstation, raise it for bulk maintenance jobs.", tip_ja: "一括削除ガードです。既定は1000です。厳しい運用では下げ、一括メンテナンスでは上げてください。" },
+    SettingMeta { id: "protected_mass_bytes", tab: SettingsTab::Profiles, label_en: "Mass-operation byte limit", label_ja: "一括操作のバイト上限", desc_en: "Refuse file operations moving more bytes than this.", desc_ja: "このバイト数を超えるファイルを移動する操作を拒否します。", tip_en: "Pairs with the count limit for bulk moves. 1 GiB is the default. Exceeding either limit refuses the whole operation.", tip_ja: "一括移動向けに件数上限と対になります。既定は1GiBです。どちらか一方を超えると操作全体を拒否します。" },
+    SettingMeta { id: "gui_gate", tab: SettingsTab::Control, label_en: "User-activity gate", label_ja: "ユーザー活動ゲート", desc_en: "How GUI input reacts to a present user.", desc_ja: "プレゼンスのあるユーザーにGUI入力がどう反応するか。", tip_en: "Auto refuses when the user was active within the idle window unless the agent retries with confirm_takeover. Always-confirm always requires that retry. Off disables the gate.", tip_ja: "autoはアイドル時間内に活動があればconfirm_takeoverでの再試行まで拒否します。always_confirmは常時その再試行を求めます。offはゲートを無効化します。" },
+    SettingMeta { id: "gate_idle_seconds", tab: SettingsTab::Control, label_en: "Gate idle window", label_ja: "ゲートのアイドル時間", desc_en: "Seconds of user activity that count as present.", desc_ja: "プレゼンスとみなすユーザー活動の秒数。", tip_en: "Lower values gate only on very recent typing or movement. 60 seconds is the default. Locked sessions always refuse under auto regardless of this value.", tip_ja: "値を下げると直近の入力のみゲートします。既定は60秒です。ロック中のセッションはautoではこの値にかかわらず常に拒否します。" },
+    SettingMeta { id: "operator_hotkey", tab: SettingsTab::Control, label_en: "Operator hotkey", label_ja: "オペレーターホットキー", desc_en: "Keyboard-combo that pauses agent control.", desc_ja: "エージェント制御を一時停止するキー組み合わせ。", tip_en: "The pause hotkey works while the agent drives input. Use a chord you will not type by accident, such as ctrl+alt+f8.", tip_ja: "一時停止ホットキーはエージェント入力中にも有効です。誤って打たない組み合わせ（例: ctrl+alt+f8）を選んでください。" },
+    SettingMeta { id: "suspend_scope", tab: SettingsTab::Control, label_en: "Suspend scope", label_ja: "サスペンド範囲", desc_en: "What the pause hotkey suspends.", desc_ja: "一時停止ホットキーが停止する対象。", tip_en: "Input scope suspends only physical input delivery. All-actions also suspends exec and shell tools until resumed.", tip_ja: "inputは物理入力の配信のみを停止します。all_actionsは再開までexecとshellツールも停止します。" },
+    SettingMeta { id: "failsafe_silence", tab: SettingsTab::Control, label_en: "Failsafe silence", label_ja: "フェイルセーフ無音時間", desc_en: "Release held inputs after this long without a call.", desc_ja: "この時間呼び出しがなければ保持中入力を解放します。", tip_en: "Protects against a stuck agent holding keys or mouse buttons. 10 seconds is the default. Zero disables the failsafe.", tip_ja: "保持されたキーやボタンを抱えたままのエージェントから保護します。既定は10秒です。0で無効化します。" },
+    SettingMeta { id: "control_idle", tab: SettingsTab::Control, label_en: "Operation idle auto-off", label_ja: "操作アイドル自動終了", desc_en: "End an operation after this long without calls.", desc_ja: "この時間呼び出しがなければ操作を終了します。", tip_en: "Idle operations release control and end by themselves. The mockup default is 20 seconds; the supervisor also ends operations when the owning session closes.", tip_ja: "アイドルな操作は制御を解放して自動終了します。既定は20秒です。所有セッションが閉じても監視処理が操作を終了します。" },
+    SettingMeta { id: "block_win_keys", tab: SettingsTab::Control, label_en: "Block Windows keys", label_ja: "Windowsキーのブロック", desc_en: "Block Win-key shortcuts during operations.", desc_ja: "操作中にWinキーショートカットをブロックします。", tip_en: "Prevent the Start menu or taskbar shortcuts from stealing an operation. The operator hotkey and ESC still work.", tip_ja: "操作中にスタートメニューやタスクバーショートカットが横取りするのを防ぎます。オペレーターホットキーとESCは引き続き有効です。" },
+    SettingMeta { id: "require_local_arm", tab: SettingsTab::Control, label_en: "Require local F9 arm", label_ja: "ローカルF9承認を必須化", desc_en: "Require the PC user to press F9 before input is accepted.", desc_ja: "入力を受け付ける前にPCユーザーにF9を押させます。", tip_en: "With this on, operation_begin waits for a local F9 press. ESC refuses. Keep it on for unattended machines where a person must visibly approve control.", tip_ja: "オンではoperation_beginがローカルのF9を待ちます。ESCは拒否です。PC前に人が承認する必要がある無人運用ではオンに保ってください。" },
+    SettingMeta { id: "handoff_prompt", tab: SettingsTab::Control, label_en: "Handoff prompt", label_ja: "ハンドオフ確認", desc_en: "Ask an active user before taking control.", desc_ja: "制御を取る前に操作中のユーザーへ確認します。", tip_en: "Auto prompts only when the user is active. Off restores the legacy begin with no prompt. Declining fails the begin and arms nothing.", tip_ja: "autoはユーザーが操作中のときだけ確認します。offは確認なしの従来動作に戻ります。拒否されると開始は失敗し制御は武装しません。" },
+    SettingMeta { id: "handoff_idle_threshold", tab: SettingsTab::Control, label_en: "Handoff idle threshold", label_ja: "ハンドオフのアイドル判定", desc_en: "Idle seconds below which the user counts as active.", desc_ja: "ユーザーを操作中とするアイドル秒数のしきい値。", tip_en: "Idle at or past this value skips the prompt and proceeds immediately. Locked and unknown-idle sessions also skip. Default 60 seconds.", tip_ja: "この値以上のアイドルでは確認を飛ばして即時開始します。ロック中と不明なアイドルも飛ばします。既定は60秒です。" },
+    SettingMeta { id: "handoff_timeout", tab: SettingsTab::Control, label_en: "Handoff timeout", label_ja: "ハンドオフのタイムアウト", desc_en: "Seconds to wait for an answer before proceeding.", desc_ja: "回答を待ってから進むまでの秒数。", tip_en: "No answer means consent, so a remote instruction never deadlocks. Cancel is the only refusal. Default 30 seconds.", tip_ja: "無回答は同意とみなされ、リモート指示がデッドロックすることはありません。拒否はキャンセルのみです。既定は30秒です。" },
+    SettingMeta { id: "handoff_cooldown", tab: SettingsTab::Control, label_en: "Handoff cooldown", label_ja: "ハンドオフのクールダウン", desc_en: "Seconds to suppress repeat prompts after approval.", desc_ja: "承認後に再確認を抑止する秒数。", tip_en: "An approval, explicit or by timeout, suppresses prompts for this window. A decline never starts the cooldown. Default 300 seconds.", tip_ja: "承認（明示またはタイムアウト）でこの時間の再確認を抑止します。拒否ではクールダウンは始まりません。既定は300秒です。" },
+    SettingMeta { id: "overlay_enabled", tab: SettingsTab::Overlay, label_en: "Overlay glow", label_ja: "オーバーレイグロー", desc_en: "Show the operation glow frame.", desc_ja: "操作グロー枠を表示します。", tip_en: "Off wins over every mode: no glow and no banner. The app still shows its tray icon and operating popup separately.", tip_ja: "オフがすべてのモードに優先します。グローもバナーも出ません。トレイアイコンと操作ポップアップは別に表示されます。" },
+    SettingMeta { id: "operating_popup", tab: SettingsTab::Overlay, label_en: "Operating popup", label_ja: "操作ポップアップ", desc_en: "Small popup naming the controlling session.", desc_ja: "制御セッション名を表示する小ポップアップ。", tip_en: "Shows while an operation runs, independent of glow mode. Turn it off if the popup distracts from the glow and banner.", tip_ja: "操作中に表示され、グロー模式には依存しません。ポップアップが邪魔な場合はオフにしてください。" },
+    SettingMeta { id: "overlay_mode", tab: SettingsTab::Overlay, label_en: "Glow mode", label_ja: "グローモード", desc_en: "When the glow frame may show.", desc_ja: "グロー枠が表示される条件。", tip_en: "Input-only shows the glow only while physical input is delivered. Always is the legacy any-operation glow. Off never shows it.", tip_ja: "input_onlyは物理入力中のみグローします。alwaysは従来の常時グローです。offは一切表示しません。" },
+    SettingMeta { id: "input_hint_banner", tab: SettingsTab::Overlay, label_en: "Hint banner", label_ja: "ヒントバナー", desc_en: "Top-centre ESC and pause hint while glow is on.", desc_ja: "グロー中にESCと一時停止を示す上部中央バナー。", tip_en: "The banner appears inside screenshots only while input is active. The frame itself stays hidden during captures.", tip_ja: "バナーは入力中のみスクリーンショット内に現れます。枠自体はキャプチャ中は隠れたままです。" },
+    SettingMeta { id: "preview_enabled", tab: SettingsTab::Overlay, label_en: "Action preview", label_ja: "アクションのプレビュー", desc_en: "Show the post-action preview card.", desc_ja: "アクション後のプレビューカードを表示します。", tip_en: "The preview never steals focus and hides during agent screenshots. It dismisses itself after the timeout below.", tip_ja: "プレビューがフォーカスを奪うことはなく、エージェントのスクリーンショット中は隠れます。下記のタイムアウトで自動的に消えます。" },
+    SettingMeta { id: "preview_timeout", tab: SettingsTab::Overlay, label_en: "Preview timeout", label_ja: "プレビュータイムアウト", desc_en: "Seconds before a shown preview hides itself.", desc_ja: "表示されたプレビューが消えるまでの秒数。", tip_en: "Zero disables the timeout and the card stays until dismissed or the operation ends. Default 30 seconds.", tip_ja: "0でタイムアウトを無効化し、閉じるか操作終了までカードが残ります。既定は30秒です。" },
+    SettingMeta { id: "esc_enabled", tab: SettingsTab::Cloud, label_en: "Escalation", label_ja: "エスカレーション", desc_en: "Route hard elements to a cloud model.", desc_ja: "難易度の高い要素をクラウドモデルへ振り分けます。", tip_en: "Off keeps every action local. On sends only model calls to the configured provider endpoints; element text stays on this machine unless the cloud model receives screenshots.", tip_ja: "オフではすべての操作がローカルで完結します。オンではモデル呼び出しのみ設定先プロバイダへ送られ、要素テキストはスクリーンショットを渡さない限りこのPCに留まります。" },
+    SettingMeta { id: "esc_provider", tab: SettingsTab::Cloud, label_en: "Cloud provider", label_ja: "クラウドプロバイダ", desc_en: "Which cloud API the slots call.", desc_ja: "スロットが呼び出すクラウドAPI。", tip_en: "Provider presets fill endpoints and model lists. Custom keeps your own endpoint per slot. Changing provider does not move credentials between providers.", tip_ja: "プロバイダプリセットでエンドポイントとモデル一覧が埋まります。customではスロットごとに独自エンドポイントを使います。プロバイダ変更で資格情報が移動することはありません。" },
+    SettingMeta { id: "esc_key", tab: SettingsTab::Cloud, label_en: "API key", label_ja: "APIキー", desc_en: "Provider API key for all slots.", desc_ja: "全スロット共通のプロバイダAPIキー。", tip_en: "The key is saved in the config file like the auth token. Leave it empty to keep using the environment variable the provider preset names.", tip_ja: "キーは認証トークン同様に設定ファイルへ保存されます。空欄ではプリセットが示す環境変数を使い続けます。" },
+    SettingMeta { id: "esc_models", tab: SettingsTab::Cloud, label_en: "Slot models", label_ja: "スロットモデル", desc_en: "Model per capability slot.", desc_ja: "能力スロットごとのモデル。", tip_en: "Each slot is a different job: vision grounding, screenshot decisions, text decisions, and embeddings. A model that fails capability tests is flagged in its row.", tip_ja: "スロットごとに役割が違います。視覚グラウンディング、スクリーンショット判断、テキスト判断、埋め込みです。能力テストに失敗したモデルは行に表示されます。" },
+    SettingMeta { id: "esc_fallbacks", tab: SettingsTab::Cloud, label_en: "Fallback models", label_ja: "フォールバックモデル", desc_en: "Ordered backup models per slot.", desc_ja: "スロットごとの予備モデル（順序付き）。", tip_en: "Fallbacks are tried in order when the primary model fails. The custom flag marks rows that must not use the provider endpoint.", tip_ja: "プライマリが失敗すると予備を順に試します。customフラグはプロバイダエンドポイントを使ってはいけない行を示します。" },
+    SettingMeta { id: "esc_custom", tab: SettingsTab::Cloud, label_en: "Custom endpoint row", label_ja: "カスタムエンドポイント行", desc_en: "Use this row's own endpoint instead of the provider's.", desc_ja: "この行独自のエンドポイントを使います。", tip_en: "Per-row custom endpoints support local proxies and alternate providers. Without it, the row uses the slot endpoint from the provider preset.", tip_ja: "行ごとのカスタムエンドポイントでローカルプロキシや別プロバイダに対応します。オフではプロバイダプリセットのスロットエンドポイントを使います。" },
+    SettingMeta { id: "esc_triggers", tab: SettingsTab::Cloud, label_en: "Escalation triggers", label_ja: "エスカレーション契機", desc_en: "When the cloud model is consulted.", desc_ja: "クラウドモデルを呼ぶ条件。", tip_en: "Manual-only never escalates automatically. Find-miss escalates when local search finds nothing. Low-confidence escalates when local confidence is weak.", tip_ja: "manual_onlyでは自動エスカレーションしません。find_missはローカル検索が見つからないときに、low_confidenceはローカルの確信度が弱いときにエスカレーションします。" },
+    SettingMeta { id: "esc_region_only", tab: SettingsTab::Cloud, label_en: "Region-only crops", label_ja: "領域のみクロップ", desc_en: "Send only the relevant screen region.", desc_ja: "関連画面領域のみを送信します。", tip_en: "Region-only crops keep screenshots small and limit what leaves the machine. Off sends the full frame to the vision slot.", tip_ja: "領域のみクロップはスクリーンショットを小さく保ち、外部送信範囲を限定します。オフではvisionスロットへ全フレームを送ります。" },
+    SettingMeta { id: "esc_assist_trimming", tab: SettingsTab::Cloud, label_en: "Assist trimming", label_ja: "トリミング補助", desc_en: "Route output trimming through the vision model.", desc_ja: "出力トリミングをvisionモデル経由にします。", tip_en: "Trimming drops oversized tool output before it reaches the agent context. Routing it through the vision model costs an extra call per trim.", tip_ja: "トリミングは大きすぎるツール出力をエージェントのコンテキスト前に落とします。vision経由にするとトリミングごとに余分な呼び出しがかかります。" },
+    SettingMeta { id: "esc_trim_threshold", tab: SettingsTab::Cloud, label_en: "Trim threshold", label_ja: "トリミングしきい値", desc_en: "Characters of output before trimming starts.", desc_ja: "トリミングが始まる出力文字数。", tip_en: "Output under this many characters passes through untouched. 12000 is the default. Lower values trim more aggressively and save context.", tip_ja: "この文字数未満の出力はそのまま通ります。既定は12000です。低いほど強くトリミングされコンテキストを節約します。" },
+    SettingMeta { id: "esc_cache_ttl", tab: SettingsTab::Cloud, label_en: "Model cache TTL", label_ja: "モデルキャッシュTTL", desc_en: "Seconds cached model answers stay fresh.", desc_ja: "キャッシュ済みモデル回答の有効秒数。", tip_en: "Repeated identical questions reuse cached answers within this window. Longer values save calls but can serve stale answers after screens change.", tip_ja: "同一の繰り返し質問はこの時間内にキャッシュ回答を使います。長いほど呼び出しは減りますが、画面変更後に古い回答を返すことがあります。" },
+    SettingMeta { id: "esc_cache_entries", tab: SettingsTab::Cloud, label_en: "Model cache entries", label_ja: "モデルキャッシュ件数", desc_en: "Maximum cached model answers kept.", desc_ja: "保持するキャッシュ回答の上限件数。", tip_en: "When the cache is full, the oldest entries are dropped. 128 is the default. Raising it costs memory, not correctness.", tip_ja: "キャッシュが満杯になると古い項目から破棄されます。既定は128です。上げるとメモリを使いますが正確さは変わりません。" },
+    SettingMeta { id: "esc_calls_minute", tab: SettingsTab::Cloud, label_en: "Calls per minute", label_ja: "1分あたりの呼び出し上限", desc_en: "Rate limit for cloud model calls.", desc_ja: "クラウドモデル呼び出しのレート制限。", tip_en: "Protects provider quota and bills. 60 per minute is the default. Excess calls queue behind the limit instead of failing the operation.", tip_ja: "プロバイダのクォータと課金を守ります。既定は1分あたり60回です。上限超の呼び出しは失敗せずキューで待たされます。" },
+    SettingMeta { id: "esc_calls_operation", tab: SettingsTab::Cloud, label_en: "Calls per operation", label_ja: "1操作あたりの呼び出し上限", desc_en: "Maximum cloud calls inside one operation.", desc_ja: "1操作内で許すクラウド呼び出しの上限。", tip_en: "Stops a runaway operation from spending without bound. 50 is the default. Hitting the cap makes later steps local-only.", tip_ja: "暴走した操作の際限ない消費を止めます。既定は50回です。上限に達すると後のステップはローカルのみになります。" },
+    SettingMeta { id: "audit_enabled", tab: SettingsTab::Privacy, label_en: "Audit log", label_ja: "監査ログ", desc_en: "Record every tool call and decision.", desc_ja: "すべてのツール呼び出しと判断を記録します。", tip_en: "The audit log is the reviewable history of what the agent did. Disabling it also disables frame capture. Export it redacted before sharing.", tip_ja: "監査ログはエージェントの行動のレビュー可能な履歴です。無効化するとフレーム記録も止まります。共有前にマスクして書き出してください。" },
+    SettingMeta { id: "audit_frames", tab: SettingsTab::Privacy, label_en: "Audit frames", label_ja: "監査フレーム", desc_en: "Attach screenshots to audit entries.", desc_ja: "監査項目にスクリーンショットを添付します。", tip_en: "Frames make entries self-explaining but grow the log fast. The frame count and size limits below bound the growth.", tip_ja: "フレームで項目の意味がすぐ分かりますがログは速く大きくなります。下記の件数とサイズ上限で成長を抑えます。" },
+    SettingMeta { id: "audit_frame_max", tab: SettingsTab::Privacy, label_en: "Frames per entry", label_ja: "項目あたりのフレーム数", desc_en: "Maximum frames attached to one audit entry.", desc_ja: "1監査項目に添付するフレームの上限。", tip_en: "Higher values capture more context around multi-step actions. 0 disables frames even when frame recording is on. Default is 3.", tip_ja: "値を上げると多段階アクションの前後をより多く記録します。0でフレーム記録がオンでも添付されません。既定は3です。" },
+    SettingMeta { id: "audit_max_bytes", tab: SettingsTab::Privacy, label_en: "Audit log size limit", label_ja: "監査ログサイズ上限", desc_en: "Oldest entries roll off past this size.", desc_ja: "このサイズを超えると古い項目が追い出されます。", tip_en: "Bounds disk growth on busy machines. 100 MiB is the default. Rolling drops the oldest entries first, never the newest.", tip_ja: "忙しいPCでのディスク肥大を抑えます。既定は100MiBです。追い出しは古い項目からで、最新項目は決して消えません。" },
+    SettingMeta { id: "captures_ttl", tab: SettingsTab::Privacy, label_en: "Capture lifetime", label_ja: "キャプチャの有効期間", desc_en: "Seconds agent screenshots stay addressable.", desc_ja: "エージェントのスクリーンショットが参照可能な秒数。", tip_en: "Expired capture refs refuse with STALE_CAPTURE instead of acting on an old frame. 900 seconds is the default.", tip_ja: "期限切れのキャプチャ参照は古いフレームへの操作をSTALE_CAPTUREで拒否します。既定は900秒です。" },
+    SettingMeta { id: "captures_max_bytes", tab: SettingsTab::Privacy, label_en: "Capture store size", label_ja: "キャプチャ保存量", desc_en: "Maximum bytes of retained captures.", desc_ja: "保持するキャプチャの最大バイト数。", tip_en: "When the store fills, the oldest captures are evicted first. 512 MiB is the default. Captures are the agent screenshots passed between calls.", tip_ja: "保存領域が満杯になると古いキャプチャから追い出されます。既定は512MiBです。キャプチャは呼び出し間で渡されるエージェントのスクリーンショットです。" },
+    SettingMeta { id: "file_roots", tab: SettingsTab::Advanced, label_en: "File roots", label_ja: "ファイルルート", desc_en: "Extra jail roots for file tools, one per line.", desc_ja: "ファイルツール用追加ルート（1行1件）。", tip_en: "Files outside the profile directory and these roots are refused. Environment variables such as %USERPROFILE% expand in each entry.", tip_ja: "プロファイルディレクトリとこれらのルート外のファイルは拒否されます。各項目では%USERPROFILE%などの環境変数が展開されます。" },
+    SettingMeta { id: "default_input_method", tab: SettingsTab::Advanced, label_en: "Default input method", label_ja: "既定の入力方式", desc_en: "Fallback input delivery method.", desc_ja: "既定の入力配信方式。", tip_en: "Used when a tool call does not name a method. Per-tool methods and per-window profiles can override this default.", tip_ja: "ツール呼び出しが方式を指定しないときに使われます。ツール別方式やウィンドウ別プロファイルがこの既定を上書きできます。" },
+    SettingMeta { id: "capture_backend", tab: SettingsTab::Advanced, label_en: "Capture backend", label_ja: "キャプチャバックエンド", desc_en: "Screen capture implementation.", desc_ja: "画面キャプチャの実装。", tip_en: "Auto picks the best backend for the display. DXGI is faster on most desktops. GDI is the compatibility fallback.", tip_ja: "autoは表示に最適な方式を選びます。dxgiは多くのデスクトップで高速です。gdiは互換用フォールバックです。" },
+    SettingMeta { id: "transfer_chunk", tab: SettingsTab::Advanced, label_en: "Transfer chunk size", label_ja: "転送チャンクサイズ", desc_en: "Bytes per file-transfer chunk.", desc_ja: "ファイル転送1チャンクのバイト数。", tip_en: "Larger chunks move files faster but retry more data after an interruption. 4 MiB is the default.", tip_ja: "チャンクを大きくすると転送は速くなりますが、中断時の再送データも増えます。既定は4MiBです。" },
+    SettingMeta { id: "transfer_resume", tab: SettingsTab::Advanced, label_en: "Transfer resume window", label_ja: "転送再開ウィンドウ", desc_en: "Seconds an interrupted transfer stays resumable.", desc_ja: "中断した転送を再開できる秒数。", tip_en: "Within this window a resumed download continues from the last good chunk. Afterwards it restarts from zero. Default 600 seconds.", tip_ja: "この時間内なら再開したダウンロードは最後の正常チャンクから続きます。過ぎると先頭からやり直します。既定は600秒です。" },
+];
+
+fn is_ja() -> bool {
+    crate::config::os_is_japanese()
+}
+
+fn meta_of(id: &str) -> &'static SettingMeta {
+    SETTING_META.iter().find(|m| m.id == id).expect("setting meta")
+}
+
+fn meta_label(m: &SettingMeta) -> &'static str {
+    if is_ja() && !m.label_ja.is_empty() { m.label_ja } else { m.label_en }
+}
+
+fn meta_desc(m: &SettingMeta) -> &'static str {
+    if is_ja() && !m.desc_ja.is_empty() { m.desc_ja } else { m.desc_en }
+}
+
+fn meta_tip(m: &SettingMeta) -> &'static str {
+    if is_ja() && !m.tip_ja.is_empty() { m.tip_ja } else { m.tip_en }
+}
+
+fn with_tip(resp: egui::Response, id: &str) -> egui::Response {
+    resp.on_hover_text(meta_tip(meta_of(id)))
+}
+
+/// Mockup row: label and description on the left, the
+/// control right-aligned. Callers tip their own widget.
+fn setting_row<R>(ui: &mut egui::Ui, id: &str, control: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let m = meta_of(id);
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(egui::RichText::new(meta_label(m)).strong());
+            ui.label(egui::RichText::new(meta_desc(m)).weak());
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| control(ui))
+    })
+    .inner.inner
+}
+
+fn toggle_row(ui: &mut egui::Ui, id: &str, value: &mut bool) {
+    setting_row(ui, id, |ui| with_tip(ui.checkbox(value, ""), id));
+}
+
+fn toggle_row_enabled(ui: &mut egui::Ui, id: &str, value: &mut bool, enabled: bool) {
+    setting_row(ui, id, |ui| {
+        with_tip(ui.add_enabled(enabled, egui::Checkbox::new(value, "")), id)
+    });
+}
+
+fn stepper_row(ui: &mut egui::Ui, id: &str, value: &mut u64, min: u64, max: u64, unit: &str, step: u64) {
+    setting_row(ui, id, |ui| {
+        if ui.button("−").clicked() {
+            *value = value.saturating_sub(step).max(min);
+        }
+        let r = with_tip(ui.add(egui::DragValue::new(value).range(min..=max)), id);
+        ui.label(unit.to_string());
+        if ui.button("+").clicked() {
+            *value = value.saturating_add(step).min(max);
+        }
+        r
+    });
+}
+
+/// Every id in SETTING_META, inventoried against the
+/// form fields. The registry test requires exact cover.
+const INVENTORY_IDS: &[&str] = &[
+    "auth_token",
+    "loopback_only",
+    "serve_loopback",
+    "server_host",
+    "server_port",
+    "server_public_url",
+    "refs_allow_re_resolve",
+    "profile",
+    "allow_processes",
+    "scoped_tokens",
+    "browser_enabled",
+    "browser_port",
+    "browser_policies",
+    "protected_tier1_hard_deny",
+    "protected_quarantine",
+    "protected_mass_count",
+    "protected_mass_bytes",
+    "gui_gate",
+    "gate_idle_seconds",
+    "operator_hotkey",
+    "suspend_scope",
+    "failsafe_silence",
+    "control_idle",
+    "block_win_keys",
+    "require_local_arm",
+    "handoff_prompt",
+    "handoff_idle_threshold",
+    "handoff_timeout",
+    "handoff_cooldown",
+    "overlay_enabled",
+    "operating_popup",
+    "overlay_mode",
+    "input_hint_banner",
+    "preview_enabled",
+    "preview_timeout",
+    "esc_enabled",
+    "esc_provider",
+    "esc_key",
+    "esc_models",
+    "esc_fallbacks",
+    "esc_custom",
+    "esc_triggers",
+    "esc_region_only",
+    "esc_assist_trimming",
+    "esc_trim_threshold",
+    "esc_cache_ttl",
+    "esc_cache_entries",
+    "esc_calls_minute",
+    "esc_calls_operation",
+    "audit_enabled",
+    "audit_frames",
+    "audit_frame_max",
+    "audit_max_bytes",
+    "captures_ttl",
+    "captures_max_bytes",
+    "file_roots",
+    "default_input_method",
+    "capture_backend",
+    "transfer_chunk",
+    "transfer_resume",
+];
+
 struct SettingsApp {
     loaded: Config,
     profile: Profile,
@@ -456,6 +723,33 @@ struct SettingsApp {
     handoff_idle_threshold_s: u64,
     handoff_timeout_s: u64,
     handoff_cooldown_s: u64,
+    settings_tab: SettingsTab,
+    refs_allow_re_resolve: bool,
+    protected_tier1_hard_deny: bool,
+    protected_quarantine: bool,
+    protected_mass_count: u64,
+    protected_mass_bytes: u64,
+    gui_gate: crate::config::GuiGate,
+    gate_idle_seconds: u64,
+    operator_hotkey: String,
+    suspend_scope: crate::config::SuspendScope,
+    failsafe_silence_s: u64,
+    control_idle_s: u64,
+    audit_frames: bool,
+    audit_frame_max: usize,
+    audit_max_bytes: u64,
+    captures_ttl_s: u64,
+    captures_max_bytes: u64,
+    esc_trim_threshold_chars: u64,
+    esc_cache_ttl_s: u64,
+    esc_cache_max_entries: usize,
+    esc_max_calls_per_minute: u64,
+    esc_max_calls_per_operation: u64,
+    file_roots_text: String,
+    default_input_method: String,
+    capture_backend: String,
+    transfer_chunk_bytes: u64,
+    transfer_resume_window_s: u64,
     status: String,
     status_checked: std::time::Instant,
     saved_note: String,
@@ -758,6 +1052,33 @@ impl SettingsApp {
             handoff_idle_threshold_s: cfg.handoff_idle_threshold_s,
             handoff_timeout_s: cfg.handoff_timeout_s,
             handoff_cooldown_s: cfg.handoff_cooldown_s,
+            settings_tab: SettingsTab::General,
+            refs_allow_re_resolve: cfg.refs_allow_re_resolve,
+            protected_tier1_hard_deny: cfg.protected_tier1_hard_deny,
+            protected_quarantine: cfg.protected_quarantine,
+            protected_mass_count: cfg.protected_mass_count,
+            protected_mass_bytes: cfg.protected_mass_bytes,
+            gui_gate: cfg.gui_gate,
+            gate_idle_seconds: cfg.gate_idle_seconds,
+            operator_hotkey: cfg.operator_hotkey.clone(),
+            suspend_scope: cfg.suspend_scope,
+            failsafe_silence_s: cfg.failsafe_silence_s,
+            control_idle_s: cfg.control_idle_s,
+            audit_frames: cfg.audit_frames,
+            audit_frame_max: cfg.audit_frame_max,
+            audit_max_bytes: cfg.audit_max_bytes,
+            captures_ttl_s: cfg.captures_ttl_s,
+            captures_max_bytes: cfg.captures_max_bytes,
+            esc_trim_threshold_chars: cfg.escalation_trim_threshold_chars,
+            esc_cache_ttl_s: cfg.escalation_cache_ttl_s,
+            esc_cache_max_entries: cfg.escalation_cache_max_entries,
+            esc_max_calls_per_minute: cfg.escalation_max_calls_per_minute,
+            esc_max_calls_per_operation: cfg.escalation_max_calls_per_operation,
+            file_roots_text: cfg.file_roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"),
+            default_input_method: cfg.default_input_method.clone(),
+            capture_backend: cfg.capture_backend.clone(),
+            transfer_chunk_bytes: cfg.transfer_chunk_bytes,
+            transfer_resume_window_s: cfg.transfer_resume_window_s,
             status: String::new(),
             status_checked: std::time::Instant::now() - std::time::Duration::from_secs(10),
             saved_note: String::new(),
@@ -1013,6 +1334,36 @@ impl SettingsApp {
         cfg.handoff_idle_threshold_s = self.handoff_idle_threshold_s;
         cfg.handoff_timeout_s = self.handoff_timeout_s;
         cfg.handoff_cooldown_s = self.handoff_cooldown_s;
+        cfg.refs_allow_re_resolve = self.refs_allow_re_resolve;
+        cfg.protected_tier1_hard_deny = self.protected_tier1_hard_deny;
+        cfg.protected_quarantine = self.protected_quarantine;
+        cfg.protected_mass_count = self.protected_mass_count;
+        cfg.protected_mass_bytes = self.protected_mass_bytes;
+        cfg.gui_gate = self.gui_gate;
+        cfg.gate_idle_seconds = self.gate_idle_seconds;
+        cfg.operator_hotkey = self.operator_hotkey.trim().to_string();
+        cfg.suspend_scope = self.suspend_scope;
+        cfg.failsafe_silence_s = self.failsafe_silence_s;
+        cfg.control_idle_s = self.control_idle_s;
+        cfg.audit_frames = self.audit_frames;
+        cfg.audit_frame_max = self.audit_frame_max;
+        cfg.audit_max_bytes = self.audit_max_bytes;
+        cfg.captures_ttl_s = self.captures_ttl_s;
+        cfg.captures_max_bytes = self.captures_max_bytes;
+        cfg.escalation_trim_threshold_chars = self.esc_trim_threshold_chars;
+        cfg.escalation_cache_ttl_s = self.esc_cache_ttl_s;
+        cfg.escalation_cache_max_entries = self.esc_cache_max_entries;
+        cfg.escalation_max_calls_per_minute = self.esc_max_calls_per_minute;
+        cfg.escalation_max_calls_per_operation = self.esc_max_calls_per_operation;
+        cfg.file_roots = self.file_roots_text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).map(std::path::PathBuf::from).collect();
+        if !self.default_input_method.trim().is_empty() {
+            cfg.default_input_method = self.default_input_method.trim().to_string();
+        }
+        if !self.capture_backend.trim().is_empty() {
+            cfg.capture_backend = self.capture_backend.trim().to_string();
+        }
+        cfg.transfer_chunk_bytes = self.transfer_chunk_bytes;
+        cfg.transfer_resume_window_s = self.transfer_resume_window_s;
         cfg.escalation_enabled = self.esc_enabled;
         cfg.escalation_provider = self.esc_provider.trim().to_string();
         cfg.escalation_vision_model = self.esc_models[0].trim().to_string();
@@ -1569,6 +1920,25 @@ impl eframe::App for SettingsApp {
             });
 
 
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Tab)) {
+            let pos = SECTIONS.iter().position(|s| s.tab == self.settings_tab).unwrap_or(0);
+            self.settings_tab = SECTIONS[(pos + SECTIONS.len() - 1) % SECTIONS.len()].tab;
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab)) {
+            let pos = SECTIONS.iter().position(|s| s.tab == self.settings_tab).unwrap_or(0);
+            self.settings_tab = SECTIONS[(pos + 1) % SECTIONS.len()].tab;
+        }
+        egui::SidePanel::left("settings-tabs").resizable(false).default_width(204.0).show(ctx, |ui| {
+            ui.add_space(8.0);
+            ui.heading(t.window_title);
+            ui.separator();
+            for sec in SECTIONS {
+                let selected = self.settings_tab == sec.tab;
+                if ui.selectable_label(selected, format!("{}  {}", sec.icon, sec.tab.title(t))).clicked() {
+                    self.settings_tab = sec.tab;
+                }
+            }
+        });
+
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading(t.window_title);
             ui.label(&self.status);
@@ -1583,7 +1953,9 @@ impl eframe::App for SettingsApp {
             }
             ui.separator();
 
+            let tab = self.settings_tab;
             egui::ScrollArea::vertical().show(ui, |ui| {
+                if tab == SettingsTab::Profiles {
                 ui.group(|ui| {
                 ui.heading(t.profile_heading);
                 for (p, desc) in [
@@ -1591,11 +1963,13 @@ impl eframe::App for SettingsApp {
                     (Profile::Guided, t.profile_guided),
                     (Profile::Full, t.profile_full),
                 ] {
-                    ui.radio_value(&mut self.profile, p, desc);
+                    with_tip(ui.radio_value(&mut self.profile, p, desc), "profile");
                 }
                 });
+                }
 
                 ui.add_space(10.0);
+                if tab == SettingsTab::Profiles {
                 ui.group(|ui| {
                 ui.heading(t.allow_heading);
                 ui.label(t.allow_desc);
@@ -1607,7 +1981,7 @@ impl eframe::App for SettingsApp {
                     } else {
                         format!("{proc} — {title}")
                     };
-                    if ui.checkbox(&mut checked, label).changed() {
+                    if with_tip(ui.checkbox(&mut checked, label), "allow_processes").changed() {
                         toggle.push((proc.to_lowercase(), checked));
                     }
                 }
@@ -1619,11 +1993,11 @@ impl eframe::App for SettingsApp {
                 for proc in self.allow.clone() {
                     if !running_lower.contains(&proc) {
                         let mut checked = true;
-                        if ui
+                        if with_tip(ui
                             .checkbox(
                                 &mut checked,
                                 format!("{proc}{}", t.not_running_suffix),
-                            )
+                            ), "allow_processes")
                             .changed()
                         {
                             toggle.push((proc.clone(), checked));
@@ -1658,19 +2032,78 @@ impl eframe::App for SettingsApp {
                     );
                 }
                 });
+                }
 
                 ui.add_space(10.0);
+                if tab == SettingsTab::Profiles {
+                ui.group(|ui| {
+                ui.heading(t.tab_profiles);
+                toggle_row(ui, "protected_tier1_hard_deny", &mut self.protected_tier1_hard_deny);
+                toggle_row(ui, "protected_quarantine", &mut self.protected_quarantine);
+                stepper_row(ui, "protected_mass_count", &mut self.protected_mass_count, 0, 10000000, "items", 100);
+                stepper_row(ui, "protected_mass_bytes", &mut self.protected_mass_bytes, 0, 1099511627776, "bytes", 1048576);
+                });
+                }
+
+                ui.add_space(10.0);
+                if tab == SettingsTab::Control {
                 ui.group(|ui| {
                 ui.heading(t.safety_heading);
-                ui.checkbox(&mut self.block_win_keys, t.block_win_keys);
-                ui.checkbox(&mut self.require_local_arm, t.require_local_arm);
+                toggle_row(ui, "block_win_keys", &mut self.block_win_keys);
+                toggle_row(ui, "require_local_arm", &mut self.require_local_arm);
                 });
+                }
 
                 ui.add_space(10.0);
+                if tab == SettingsTab::Control {
+                ui.group(|ui| {
+                ui.heading(t.tab_control);
+                setting_row(ui, "gui_gate", |ui| {
+                    let inner = egui::ComboBox::from_id_salt("gui-gate")
+                        .selected_text(self.gui_gate.as_str())
+                        .show_ui(ui, |ui| {
+                            for v in [crate::config::GuiGate::Auto, crate::config::GuiGate::On, crate::config::GuiGate::AlwaysConfirm, crate::config::GuiGate::Off] {
+                                ui.selectable_value(&mut self.gui_gate, v, v.as_str());
+                            }
+                        });
+                    with_tip(inner.response, "gui_gate")
+                });
+                stepper_row(ui, "gate_idle_seconds", &mut self.gate_idle_seconds, 0, 3600, "seconds", 10);
+                setting_row(ui, "operator_hotkey", |ui| with_tip(ui.add(egui::TextEdit::singleline(&mut self.operator_hotkey).desired_width(200.0)), "operator_hotkey"));
+                setting_row(ui, "suspend_scope", |ui| {
+                    let inner = egui::ComboBox::from_id_salt("suspend-scope")
+                        .selected_text(self.suspend_scope.as_str())
+                        .show_ui(ui, |ui| {
+                            for v in [crate::config::SuspendScope::Input, crate::config::SuspendScope::AllActions] {
+                                ui.selectable_value(&mut self.suspend_scope, v, v.as_str());
+                            }
+                        });
+                    with_tip(inner.response, "suspend_scope")
+                });
+                stepper_row(ui, "failsafe_silence", &mut self.failsafe_silence_s, 0, 3600, "seconds", 1);
+                setting_row(ui, "control_idle", |ui| with_tip(ui.add(egui::Slider::new(&mut self.control_idle_s, 1..=300).custom_formatter(|n, _| format!("{n:.0}s"))), "control_idle"));
+                setting_row(ui, "handoff_prompt", |ui| {
+                    let inner = egui::ComboBox::from_id_salt("handoff-prompt")
+                        .selected_text(self.handoff_prompt.clone())
+                        .show_ui(ui, |ui| {
+                            for v in ["auto", "off"] {
+                                ui.selectable_value(&mut self.handoff_prompt, v.to_string(), v);
+                            }
+                        });
+                    with_tip(inner.response, "handoff_prompt")
+                });
+                stepper_row(ui, "handoff_idle_threshold", &mut self.handoff_idle_threshold_s, 0, 3600, "seconds", 10);
+                stepper_row(ui, "handoff_timeout", &mut self.handoff_timeout_s, 1, 600, "seconds", 1);
+                stepper_row(ui, "handoff_cooldown", &mut self.handoff_cooldown_s, 0, 86400, "seconds", 30);
+                });
+                }
+
+                ui.add_space(10.0);
+                if tab == SettingsTab::Privacy {
                 ui.group(|ui| {
                 ui.heading(t.audit_heading);
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.audit_enabled, t.audit_enable);
+                    toggle_row(ui, "audit_enabled", &mut self.audit_enabled);
                     if ui.button(t.audit_open).clicked() {
                         let path = config::audit_path();
                         if let Some(parent) = path.parent() {
@@ -1687,14 +2120,21 @@ impl eframe::App for SettingsApp {
                     t.audit_path_prefix,
                     config::audit_path().display()
                 ));
+                toggle_row(ui, "audit_frames", &mut self.audit_frames);
+                setting_row(ui, "audit_frame_max", |ui| with_tip(ui.add(egui::DragValue::new(&mut self.audit_frame_max).range(0..=1000)), "audit_frame_max"));
+                stepper_row(ui, "audit_max_bytes", &mut self.audit_max_bytes, 0, 1099511627776, "bytes", 1048576);
+                stepper_row(ui, "captures_ttl", &mut self.captures_ttl_s, 0, 86400, "seconds", 60);
+                stepper_row(ui, "captures_max_bytes", &mut self.captures_max_bytes, 0, 1099511627776, "bytes", 16777216);
                 });
+                }
 
                 ui.add_space(10.0);
                 ui.group(|ui| {
+                if tab == SettingsTab::General {
                 ui.heading(t.server_heading);
                 ui.horizontal(|ui| {
                     ui.label(t.token_label);
-                    ui.add(egui::TextEdit::singleline(&mut self.token).password(true).desired_width(260.0));
+                    with_tip(ui.add(egui::TextEdit::singleline(&mut self.token).password(true).desired_width(260.0)), "auth_token");
                     if ui.button(t.token_gen).clicked() {
                         // Fork spec section 6: 32 random bytes, hex.
                         let bytes: [u8; 32] = rand::random();
@@ -1714,29 +2154,32 @@ impl eframe::App for SettingsApp {
                     // tells the user everything they need.
                     ui.label(t.token_client);
                 }
-                ui.checkbox(&mut self.loopback_only, t.loopback_only);
-                ui.add_enabled(!self.loopback_only, egui::Checkbox::new(&mut self.serve_loopback, t.serve_loopback));
+                toggle_row(ui, "loopback_only", &mut self.loopback_only);
+                toggle_row(ui, "serve_loopback", &mut self.serve_loopback);
                 ui.horizontal(|ui| {
                     ui.label(t.server_host_label);
-                    ui.add(egui::TextEdit::singleline(&mut self.server_host).desired_width(160.0));
+                    with_tip(ui.add(egui::TextEdit::singleline(&mut self.server_host).desired_width(160.0)), "server_host");
                 });
                 ui.horizontal(|ui| {
                     ui.label(t.server_port_label);
-                    ui.add(egui::TextEdit::singleline(&mut self.server_port).desired_width(80.0));
+                    with_tip(ui.add(egui::TextEdit::singleline(&mut self.server_port).desired_width(80.0)), "server_port");
                 });
                 ui.horizontal(|ui| {
                     ui.label(t.server_public_url_label);
-                    ui.add(egui::TextEdit::singleline(&mut self.server_public_url).desired_width(260.0));
+                    with_tip(ui.add(egui::TextEdit::singleline(&mut self.server_public_url).desired_width(260.0)), "server_public_url");
                 });
                 ui.label(t.server_bind_note);
 
+                }
                 ui.add_space(10.0);
+                if tab == SettingsTab::Profiles {
                 ui.separator();
-                ui.heading(t.tokens_heading);
+                with_tip(ui.heading(t.tokens_heading), "scoped_tokens");
                 ui.label(t.tokens_note);
                 if self.scoped_tokens.is_empty() {
                     ui.label(t.token_none);
                 }
+                toggle_row(ui, "refs_allow_re_resolve", &mut self.refs_allow_re_resolve);
                 let mut revoke_at: Option<usize> = None;
                 for (i, rec) in self.scoped_tokens.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -1799,15 +2242,17 @@ impl eframe::App for SettingsApp {
                         }
                     });
                 }
+                }
                 });
 
                 ui.add_space(10.0);
+                if tab == SettingsTab::Cloud {
                 ui.group(|ui| {
                 ui.heading(t.esc_heading);
-                ui.checkbox(&mut self.esc_enabled, t.esc_enable);
+                toggle_row(ui, "esc_enabled", &mut self.esc_enabled);
                 ui.horizontal(|ui| {
                     ui.label(t.esc_provider_label);
-                    ui.text_edit_singleline(&mut self.esc_provider);
+                    with_tip(ui.text_edit_singleline(&mut self.esc_provider), "esc_provider");
                 });
                 ui.horizontal(|ui| {
                     ui.label(t.esc_key_label);
@@ -1840,18 +2285,25 @@ impl eframe::App for SettingsApp {
                     }
                 }
                 ui.separator();
-                ui.checkbox(&mut self.esc_trig_miss, t.esc_trig_miss);
-                ui.checkbox(&mut self.esc_trig_lowconf, t.esc_trig_lowconf);
-                ui.checkbox(&mut self.esc_trig_manual, t.esc_trig_manual);
-                ui.checkbox(&mut self.esc_region_only, t.esc_region_only);
-                ui.checkbox(&mut self.esc_trim_via, t.esc_trim_via);
+                with_tip(ui.checkbox(&mut self.esc_trig_miss, t.esc_trig_miss), "esc_triggers");
+                with_tip(ui.checkbox(&mut self.esc_trig_lowconf, t.esc_trig_lowconf), "esc_triggers");
+                with_tip(ui.checkbox(&mut self.esc_trig_manual, t.esc_trig_manual), "esc_triggers");
+                with_tip(ui.checkbox(&mut self.esc_region_only, t.esc_region_only), "esc_region_only");
+                toggle_row(ui, "esc_assist_trimming", &mut self.esc_trim_via);
+                stepper_row(ui, "esc_trim_threshold", &mut self.esc_trim_threshold_chars, 0, 1000000, "chars", 1000);
+                stepper_row(ui, "esc_cache_ttl", &mut self.esc_cache_ttl_s, 0, 86400, "seconds", 60);
+                setting_row(ui, "esc_cache_entries", |ui| with_tip(ui.add(egui::DragValue::new(&mut self.esc_cache_max_entries).range(0..=100000)), "esc_cache_entries"));
+                stepper_row(ui, "esc_calls_minute", &mut self.esc_max_calls_per_minute, 0, 100000, "/min", 10);
+                stepper_row(ui, "esc_calls_operation", &mut self.esc_max_calls_per_operation, 0, 100000, "/op", 10);
                 });
+                }
                 let slot_labels = [
                     t.slot_vision_label,
                     t.slot_decision_text_label,
                     t.slot_decision_image_label,
                     t.slot_embedding_label,
                 ];
+                if tab == SettingsTab::Cloud {
                 for slot in 0..4 {
                     ui.group(|ui| {
                     ui.label(egui::RichText::new(slot_labels[slot]).strong());
@@ -1958,20 +2410,20 @@ impl eframe::App for SettingsApp {
                     }
                     ui.horizontal(|ui| {
                         ui.label(t.esc_endpoint_label);
-                        ui.add_enabled(
+                        with_tip(ui.add_enabled(
                             self.esc_custom[slot],
                             egui::TextEdit::singleline(&mut self.esc_endpoints[slot])
                                 .desired_width(300.0),
-                        );
+                        ), "esc_models");
                     });
                     ui.horizontal(|ui| {
                         ui.label(t.esc_slot_key_label);
-                        ui.add_enabled(
+                        with_tip(ui.add_enabled(
                             self.esc_custom[slot],
                             egui::TextEdit::singleline(&mut self.esc_slot_key_inputs[slot])
                                 .password(true)
                                 .desired_width(200.0),
-                        );
+                        ), "esc_key");
                         if self.esc_slot_key_set[slot]
                             && ui
                                 .add_enabled(
@@ -2025,7 +2477,7 @@ impl eframe::App for SettingsApp {
                                 let fetched =
                                     self.esc_fallback_fetched[slot][entry].clone();
                                 let mut picked = false;
-                                egui::ComboBox::from_id_salt(format!("esc-fb-{slot}-{entry}"))
+                                let _esc_fb_inner = egui::ComboBox::from_id_salt(format!("esc-fb-{slot}-{entry}"))
                                     .selected_text(self.esc_fallbacks[slot][entry].0.clone())
                                     .width(300.0)
                                     .show_ui(ui, |ui| {
@@ -2049,7 +2501,7 @@ impl eframe::App for SettingsApp {
                                                 picked = true;
                                             }
                                         }
-                                    });
+                                    }); with_tip(_esc_fb_inner.response, "esc_fallbacks");
                                 if picked {
                                     self.esc_fetch_capability_entry(slot, entry);
                                 }
@@ -2128,30 +2580,30 @@ impl eframe::App for SettingsApp {
                                 self.esc_battery_view = Some((slot, Some(entry)));
                             }
                         }
-                        ui.checkbox(
+                        with_tip(ui.checkbox(
                             &mut self.esc_fallback_custom[slot][entry],
                             t.esc_custom_toggle,
-                        );
+                        ), "esc_custom");
                         ui.horizontal(|ui| {
                             ui.label(t.esc_endpoint_label);
-                            ui.add_enabled(
+                            with_tip(ui.add_enabled(
                                 self.esc_fallback_custom[slot][entry],
                                 egui::TextEdit::singleline(
                                     &mut self.esc_fallbacks[slot][entry].1,
                                 )
                                 .desired_width(300.0),
-                            );
+                            ), "esc_fallbacks");
                         });
                         ui.horizontal(|ui| {
                             ui.label(t.esc_slot_key_label);
-                            ui.add_enabled(
+                            with_tip(ui.add_enabled(
                                 self.esc_fallback_custom[slot][entry],
                                 egui::TextEdit::singleline(
                                     &mut self.esc_fallback_key_inputs[slot][entry],
                                 )
                                 .password(true)
                                 .desired_width(200.0),
-                            );
+                            ), "esc_key");
                             if self.esc_fallback_key_set[slot][entry]
                                 && ui
                                     .add_enabled(
@@ -2237,17 +2689,19 @@ impl eframe::App for SettingsApp {
                     }
                     });
                 }
+                }
 
                 ui.add_space(10.0);
+                if tab == SettingsTab::Profiles {
                 ui.group(|ui| {
                 ui.heading(t.browser_heading);
-                ui.checkbox(&mut self.browser_enabled, t.browser_enable);
+                toggle_row(ui, "browser_enabled", &mut self.browser_enabled);
                 ui.horizontal(|ui| {
                     ui.label(t.browser_port_label);
-                    ui.add(
+                    with_tip(ui.add(
                         egui::TextEdit::singleline(&mut self.browser_port)
                             .desired_width(80.0),
-                    );
+                    ), "browser_port");
                 });
                 ui.label(t.browser_policy_heading);
                 for row in &mut self.browser_policies {
@@ -2268,54 +2722,118 @@ impl eframe::App for SettingsApp {
                             crate::config::BrowserPolicyMode::Attach,
                             crate::config::BrowserPolicyMode::CdpPreferred,
                         ] {
-                            ui.radio_value(&mut row.mode, m, m.as_str());
+                            with_tip(ui.radio_value(&mut row.mode, m, m.as_str()), "browser_policies");
                         }
                     });
                 }
                 ui.label(t.browser_note);
                 });
+                }
 
                 ui.add_space(10.0);
+                if tab == SettingsTab::Overlay {
                 ui.group(|ui| {
                 ui.heading(t.overlay_heading);
-                ui.checkbox(&mut self.overlay_enabled, t.overlay_enable);
-                ui.checkbox(&mut self.operating_popup_enabled, t.operating_popup);
-                ui.checkbox(&mut self.preview_enabled, t.preview_enable);
-            ui.horizontal(|ui| {
-                ui.label("Preview timeout (s, 0 = never)");
-                ui.add(egui::DragValue::new(&mut self.preview_timeout_s).range(0..=600));
+                toggle_row(ui, "overlay_enabled", &mut self.overlay_enabled);
+                toggle_row(ui, "operating_popup", &mut self.operating_popup_enabled);
+                toggle_row(ui, "preview_enabled", &mut self.preview_enabled);
+            stepper_row(ui, "preview_timeout", &mut self.preview_timeout_s, 0, 600, "seconds", 1);
+            toggle_row(ui, "input_hint_banner", &mut self.input_hint_banner);
+            setting_row(ui, "overlay_mode", |ui| {
+                let inner = egui::ComboBox::from_id_salt("overlay-mode")
+                    .selected_text(self.overlay_mode.clone())
+                    .show_ui(ui, |ui| {
+                        for v in ["input_only", "always", "off"] {
+                            ui.selectable_value(&mut self.overlay_mode, v.to_string(), v);
+                        }
+                    });
+                with_tip(inner.response, "overlay_mode")
             });
-            ui.label(t.handoff_prompt_label);
-            egui::ComboBox::from_id_salt("handoff-prompt")
-                .selected_text(self.handoff_prompt.clone())
-                .show_ui(ui, |ui| {
-                    for v in ["auto", "off"] {
-                        ui.selectable_value(&mut self.handoff_prompt, v.to_string(), v);
-                    }
                 });
-            ui.horizontal(|ui| {
-                ui.label(t.handoff_idle_label);
-                ui.add(egui::DragValue::new(&mut self.handoff_idle_threshold_s).range(0..=3600));
-            });
-            ui.horizontal(|ui| {
-                ui.label(t.handoff_timeout_label);
-                ui.add(egui::DragValue::new(&mut self.handoff_timeout_s).range(1..=600));
-            });
-            ui.horizontal(|ui| {
-                ui.label(t.handoff_cooldown_label);
-                ui.add(egui::DragValue::new(&mut self.handoff_cooldown_s).range(0..=86400));
-            });
-            ui.checkbox(&mut self.input_hint_banner, t.input_hint_banner);
-            egui::ComboBox::from_id_salt("overlay-mode")
-                .selected_text(self.overlay_mode.clone())
-                .show_ui(ui, |ui| {
-                    for v in ["input_only", "always", "off"] {
-                        ui.selectable_value(&mut self.overlay_mode, v.to_string(), v);
-                    }
+                }
+
+                ui.add_space(10.0);
+                if tab == SettingsTab::Advanced {
+                ui.group(|ui| {
+                ui.heading(t.tab_advanced);
+                setting_row(ui, "file_roots", |ui| with_tip(ui.add(egui::TextEdit::multiline(&mut self.file_roots_text).desired_width(420.0).desired_rows(3)), "file_roots"));
+                setting_row(ui, "default_input_method", |ui| {
+                    let inner = egui::ComboBox::from_id_salt("default-input-method")
+                        .selected_text(self.default_input_method.clone())
+                        .show_ui(ui, |ui| {
+                            for v in ["sendinput", "uia", "message"] {
+                                ui.selectable_value(&mut self.default_input_method, v.to_string(), v);
+                            }
+                        });
+                    with_tip(inner.response, "default_input_method")
                 });
+                setting_row(ui, "capture_backend", |ui| {
+                    let inner = egui::ComboBox::from_id_salt("capture-backend")
+                        .selected_text(self.capture_backend.clone())
+                        .show_ui(ui, |ui| {
+                            for v in ["auto", "dxgi", "gdi"] {
+                                ui.selectable_value(&mut self.capture_backend, v.to_string(), v);
+                            }
+                        });
+                    with_tip(inner.response, "capture_backend")
                 });
+                stepper_row(ui, "transfer_chunk", &mut self.transfer_chunk_bytes, 0, 67108864, "bytes", 1048576);
+                stepper_row(ui, "transfer_resume", &mut self.transfer_resume_window_s, 0, 86400, "seconds", 60);
+                });
+                }
             });
 
         });
+    }
+}
+
+#[cfg(test)]
+mod settings_registry_tests {
+    use super::*;
+
+    #[test]
+    fn every_registered_setting_has_tooltip_text() {
+        for m in SETTING_META {
+            assert!(!m.tip_en.is_empty(), "missing EN tooltip for {}", m.id);
+            assert!(!m.tip_ja.is_empty(), "missing JA tooltip for {}", m.id);
+            assert!(!m.label_en.is_empty() && !m.label_ja.is_empty(), "missing label for {}", m.id);
+            assert!(!m.desc_en.is_empty() && !m.desc_ja.is_empty(), "missing description for {}", m.id);
+        }
+    }
+
+    #[test]
+    fn meta_covers_inventory_exactly() {
+        assert_eq!(SETTING_META.len(), INVENTORY_IDS.len());
+        for id in INVENTORY_IDS {
+            assert!(SETTING_META.iter().any(|m| m.id == *id), "missing meta for {id}");
+        }
+        for m in SETTING_META {
+            assert!(INVENTORY_IDS.contains(&m.id), "uninventoried meta {}", m.id);
+        }
+    }
+
+    #[test]
+    fn meta_ids_unique_and_sections_complete() {
+        let mut seen = std::collections::BTreeSet::new();
+        for m in SETTING_META {
+            assert!(seen.insert(m.id), "duplicate setting id {}", m.id);
+        }
+        assert_eq!(SECTIONS.len(), 7);
+        let mut tabs = std::collections::BTreeSet::new();
+        for s in SECTIONS {
+            assert!(tabs.insert(s.tab as u8), "duplicate section tab");
+            assert!(!s.icon.is_empty());
+        }
+        for tab in [
+            SettingsTab::General,
+            SettingsTab::Profiles,
+            SettingsTab::Control,
+            SettingsTab::Overlay,
+            SettingsTab::Cloud,
+            SettingsTab::Privacy,
+            SettingsTab::Advanced,
+        ] {
+            assert!(SETTING_META.iter().any(|m| m.tab == tab), "empty section {tab:?}");
+        }
     }
 }

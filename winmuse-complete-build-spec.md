@@ -587,7 +587,7 @@ shows on the display(s) being driven, naming the controlling
 client/session where the surface allows (tooltip or tray text). It
 renders from the live display layout, never takes focus, never receives
 input, and clears shortly after the sequence ends. Configurable: on/off,
-color, linger time.
+color, linger time. Its rendering is a thin, even frame inset slightly from the screen edges in the calm blue accent (amber while awaiting arm, red for the ESC-cancel flash) with a short soft falloff, replacing the earlier wide glow falloff; the policy above is unchanged.
 
 **Glow means input control (Prompt 12).** The frame is shown only
 while winmuse is accessing the operator's mouse or keyboard. The
@@ -611,10 +611,10 @@ without raising glow or banner. The preview window carries
 clickable **Bring to front** (raises the last targeted window)
 and **Close** buttons, never takes focus, and auto-dismisses
 after `[preview] timeout_seconds` (default 30; `0` disables)
-so it cannot stick on screen; its window capture is
+so it cannot stick on screen. It sits at the bottom-right of the primary screen as a rounded dark-glass card with a **Preview** header, the action caption, and a subtle progress shimmer under the thumbnail while an action is in flight; its window capture is
 time-bounded so a hung target cannot wedge the preview worker. While the glow is on — and only
 then — a click-through hint banner sits at the top-centre of the
-primary screen: "winmuse is using your mouse & keyboard — Press
+primary screen as a slim dark-glass pill with a status dot, followed by the hint text: "winmuse is using your mouse & keyboard — Press
 ESC to cancel • <operator hotkey> to pause", rendered from the
 configured `operator_hotkey` (§7.3), re-centring on the primary
 geometry if the layout changes, and suppressed by
@@ -1201,7 +1201,7 @@ configuration.
 box. Each model category gets its own bordered box; fallback rows
 are stacked identically to the primary row, with separator lines
 between fallback entries. The Settings window is single-instance:
-invoking it again focuses the already-open window.
+invoking it again focuses the already-open window. The window is tabbed (General, Profiles & Access, Control & Presence, Overlay & Feedback, Cloud Models, Privacy & Audit, Advanced) from one data-driven registry in `src/gui.rs` (`SECTIONS` for tabs; `SETTING_META` keyed by setting id carrying EN/JA label, description, and tooltip, enforced by registry tests so a registered setting cannot lack tooltip text). Every row is label + one muted description line + right-aligned control, numerics always shown with units; Ctrl+Tab / Ctrl+Shift+Tab cycle tabs, and opening/closing without Save leaves the config file byte-identical. Part B rows bind existing config keys (presence gate, handoff timers, operation idle auto-off, escalation trim/cache/budgets, audit/capture retention, protected mass-operation limits, transfer chunk/resume, file roots, default input method, capture backend); no key names or defaults changed.
 
 **Slot self-tests, telemetry, caching, budgets (Prompt 11).**
 `verify_slots` probes each configured slot with a minimal live
