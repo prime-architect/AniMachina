@@ -7,8 +7,8 @@ at the PC always knows it is happening and can stop it instantly.
 
 Design principles:
 
-- **Visible.** While the agent operates, a glowing frame and an operating popup naming the controlling
-  session ("ESC to cancel" while active) are shown on screen.
+- **Visible.** While the agent operates, a glowing frame and a hint banner ("ESC to cancel" while active),
+  plus a live activity display of steps and effects, are shown on screen.
   Screenshots taken by the agent never contain the overlay, so the
   agent sees the clean desktop.
 - **Stoppable.** Pressing **ESC** cancels the operation immediately.
@@ -28,6 +28,37 @@ The original Python implementation is kept under `server/` as the
 reference the Rust version was ported from; a dependency-light Python
 client (`client/`) and an optional screenshot judge (`judge/`) are
 included.
+
+## Quickstart (download and run)
+
+1. Download `animachina-v2.0.0-windows-x64.zip` from the
+   [latest release](https://github.com/prime-architect/AniMachina/releases/latest)
+   and unzip it anywhere (for example `C:\Tools\AniMachina`).
+2. Run `animachina.exe`. On first launch the Settings wizard opens
+   (until setup finishes, the server binds loopback only):
+   1. pick a permission profile;
+   2. pick how clients reach this PC — this PC only, your local
+      network, or your mesh VPN (Tailscale, ZeroTier, and NetBird
+      are detected automatically; missing ones offer a download
+      button);
+   3. generate the server token, or choose OAuth-only;
+   4. optional: connect cloud models (one key suggests and
+      verifies a model per slot);
+   5. press **Start serving** and copy the Client URL;
+   6. in your MCP client, add a server with that URL. AniMachina's
+      approval page opens in your browser — approve it once and
+      the client signs itself in from then on. (Token alternative:
+      the same URL with header `Authorization: Bearer <token>`.)
+   7. optional: start at sign-in.
+3. Stop it from the tray menu (**Exit**), or run
+   `scripts\stop-animachina.ps1`. Remove the sign-in task with
+   `scripts\uninstall-task.ps1`.
+
+> **SmartScreen:** this build is unsigned, so Windows may show
+> "Windows protected your PC" on first run. If you downloaded it
+> from the releases page, choose **More info → Run anyway**.
+
+Prefer building from source? See [Quick start](#quick-start) below.
 
 ## Architecture
 
@@ -298,25 +329,22 @@ Any tool call implicitly begins an operation. The blue glow overlay appears only
 
 Under `guided` or `full`, `operation_begin` itself never prompts: the handoff gate arms at begin (`operation_status` reports `handoff_result = "pending"`) and evaluates lazily at the operation's first input-class tool call (`click`, `drag`, `scroll`, `mouse_move`, `key_press`, `type_text`, `paste_text`, or `input_batch` with an input step). Non-input work (exec, shell, files, screenshots) never prompts, so a shell-only operation settles to `not_required` with no prompt and no audit entry. When that first input arrives, animachina checks whether you are active at the PC: if you typed or clicked within the last minute (`[overlay] handoff_idle_threshold_s`, default 60), a borderless topmost animachina prompt — just the verification box, no window header, and no way to dismiss it except its own buttons — asks whether to hand over control, with **Proceed** and **Cancel** buttons (Enter/Esc work too) and a countdown. Not answering within 30 seconds (`handoff_timeout_s`) hands over automatically, so a remote instruction never deadlocks; **Cancel** fails that input call with `user_declined_handoff`, delivers no input, and marks the operation declined (later input calls in it fail the same way without prompting again; non-input tools keep working). An approval suppresses further prompts for 5 minutes (`handoff_cooldown_s`, default 300). Idle or locked sessions skip the prompt, `observe` is never gated, and `[overlay] handoff_prompt = "off"` restores the legacy behaviour exactly. `operation_status` reports `handoff_prompt_shown`, `handoff_result`, and `handoff_idle_seconds` for the current operation.
 
-### Action preview window
+### Activity display
 
-While an operation runs, a small preview window sits at the
-top-right of the primary screen (modelled on Cua Driver's experimental PiP
-preview). After each action it shows what the agent just did: for
-UI Automation actions, a capture of the target window itself — taken
-with `PrintWindow`, so it works even while the window is behind
-others — and for coordinate actions, a capture of the screen, each
-with a one-line label (`set_element_value (25 chars)`, `click (…)`).
-Typed text is labelled by length only, never by content. The card carries a **Preview** header and a brief progress shimmer under the thumbnail while the latest action is settling.
+While an operation runs, a small window at the top-right of the
+primary screen shows what the agent is doing: the operation
+label, elapsed time, and a scrolling feed of plain-language
+steps and effects (files written or deleted, shell commands,
+processes started). The current step is shown prominently. The
+display stays up for the whole operation and hides itself while
+the agent takes a screenshot, so agent screenshots stay clean.
+Typed text is described by length only, never by content.
 
 The window never steals focus (`WS_EX_NOACTIVATE`). It carries two
 buttons the person at the PC can click: **Bring to front** raises
 the window the last action targeted, and **Close** dismisses the
-preview until the next action. Like the overlay, it hides itself
-while the agent takes a screenshot, so agent screenshots stay clean.
-A shown preview dismisses itself after `[preview] timeout_seconds` (default 30 seconds; `0` disables it), so it can never get stuck on screen.
-Disable it with `[preview] enabled = false` in the config or in the
-Settings GUI.
+display until the next step. Disable it with
+`[preview] enabled = false` in the config or in the Settings GUI.
 
 ## Permission profiles
 

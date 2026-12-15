@@ -1,0 +1,52 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: animachina
+
+      - name: Build release
+        working-directory: animachina
+        run: cargo build --release --locked
+
+      - name: Assemble release zip
+        id: zip
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path animachina/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $stage = "animachina-v$version-windows-x64"
+          New-Item -ItemType Directory -Force "$stage/scripts" | Out-Null
+          Copy-Item animachina/target/release/animachina.exe "$stage/"
+          Copy-Item scripts/install-task.ps1, scripts/uninstall-task.ps1, scripts/stop-animachina.ps1, scripts/setup-firewall.ps1 "$stage/scripts/"
+          Copy-Item animachina/config.example.toml "$stage/"
+          Copy-Item README.md, LICENSE "$stage/"
+          Compress-Archive -Path $stage -DestinationPath "$stage.zip"
+          echo "zip=$stage.zip" >> $env:GITHUB_OUTPUT
+          echo "Built $stage.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: animachina-windows-x64
+          path: ${{ steps.zip.outputs.zip }}
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" "${{ steps.zip.outputs.zip }}" --title "AniMachina ${{ github.ref_name }}" --generate-notes
