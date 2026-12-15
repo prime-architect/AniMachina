@@ -7099,26 +7099,52 @@ pub fn detect_bind(cfg: &Config) -> (String, u16) {
 /// work at the same time as direct tailnet access. Binding 0.0.0.0
 /// already covers loopback, so no second entry is added for it.
 pub fn detect_binds(cfg: &Config) -> Vec<(String, u16)> {
-    let port = std::env::var("ANIMACHINA_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .or(cfg.server_port)
-        .unwrap_or(18081);
-    if cfg.loopback_only {
+    let port = effective_port(cfg);
+    // Bind gate (D2): until setup completes its Start-serving arm,
+    // loopback only — for every path, explicit host included.
+    if cfg.loopback_only || !cfg.bind_gate_open() {
         return vec![("127.0.0.1".to_string(), port)];
     }
     let env_host = std::env::var("ANIMACHINA_HOST").ok().filter(|h| !h.is_empty());
     let explicit = env_host.is_some() || cfg.server_host.is_some();
+    // Setup network path (deliberate operator choice; the wizard
+    // sets it). LAN/Mesh addresses are private by construction and
+    // pass bind_allowed as explicit-equivalent below.
+    let mut path_host: Option<String> = None;
+    let mut path_deliberate = false;
+    if !explicit {
+        match cfg.network_path.as_deref() {
+            Some("loopback") => return vec![("127.0.0.1".to_string(), port)],
+            Some("lan") => match lan_ipv4() {
+                Some(ip) => {
+                    path_host = Some(ip);
+                    path_deliberate = true;
+                }
+                None => return vec![("127.0.0.1".to_string(), port)],
+            },
+            Some("mesh") => {
+                path_host = mesh_ip_for(cfg, &detect_network_cached());
+                path_deliberate = true;
+            }
+            _ => {}
+        }
+    }
     let mut host = env_host
         .or_else(|| cfg.server_host.clone())
+        .or_else(|| path_host.clone())
         .or_else(|| tailnet_ipv4())
         .unwrap_or_else(|| "127.0.0.1".to_string());
-    if !bind_allowed(&host, explicit) {
+    if !bind_allowed(&host, explicit || path_deliberate) {
         tracing::warn!(
             "refusing disallowed bind host '{host}': auto bind is only loopback and the Tailscale \
              100.64.0.0/10 range; falling back"
         );
         host = tailnet_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
+    } else if path_deliberate && !explicit && !is_loopback_host(&host) {
+        tracing::warn!(
+            "binding setup network-path address '{host}' (network_path = {}); the bearer token still applies",
+            cfg.network_path.as_deref().unwrap_or_default()
+        );
     } else if explicit && !is_loopback_host(&host) {
         let o = host.parse::<std::net::Ipv4Addr>().map(|ip| ip.octets());
         let is_tailnet = matches!(o, Ok(o) if o[0] == 100 && (64..=127).contains(&o[1]));
@@ -7150,7 +7176,8 @@ pub fn should_rebind_missing_tailnet(
     active: &[(String, u16)],
     tailnet_ip: Option<&str>,
 ) -> bool {
-    !cfg.loopback_only
+    cfg.bind_gate_open()
+        && !cfg.loopback_only
         && !explicit_host
         && tailnet_ip.is_some()
         && !active.is_empty()
@@ -7191,6 +7218,229 @@ fn tailnet_dns_name() -> Option<String> {
         .trim_end_matches('.')
         .to_string();
     (!name.is_empty()).then_some(name)
+}
+
+/// Effective listen port: ANIMACHINA_PORT env, then config, then 18081.
+pub fn effective_port(cfg: &Config) -> u16 {
+    std::env::var("ANIMACHINA_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .or(cfg.server_port)
+        .unwrap_or(18081)
+}
+
+/// This machine's primary LAN IPv4 (default-route source address)
+/// via a UDP connect probe (sends no traffic).
+pub fn lan_ipv4() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) => Some(ip.to_string()),
+        std::net::IpAddr::V6(_) => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MeshProviderInfo {
+    pub kind: &'static str,
+    pub label: &'static str,
+    pub installed: bool,
+    pub ip: Option<String>,
+    pub dns_name: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NetworkInfo {
+    pub lan_ip: Option<String>,
+    pub providers: Vec<MeshProviderInfo>,
+}
+
+fn run_output(program: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(program).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn first_ipv4_in(text: &str) -> Option<String> {
+    for tok in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        let cand = tok.trim().trim_matches(|c| c == '[' || c == ']' || c == '"');
+        let cand = cand.split('/').next().unwrap_or(cand);
+        if cand.parse::<std::net::Ipv4Addr>().is_ok() {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+fn zerotier_detect() -> (bool, Option<String>) {
+    // CLI on PATH first, then the Windows install location.
+    let attempts: [(&str, &[&str]); 2] = [
+        ("zerotier-cli", &["listnetworks"]),
+        (
+            r"C:\Program Files (x86)\ZeroTier\One\zerotier-one_x64.exe",
+            &["-q", "listnetworks"],
+        ),
+    ];
+    for (prog, args) in attempts {
+        if let Some(out) = run_output(prog, args) {
+            for line in out.lines() {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                if f.len() >= 6 && f[2] == "OK" {
+                    if let Some(ip) = f[5..].iter().find_map(|t| first_ipv4_in(t)) {
+                        return (true, Some(ip));
+                    }
+                }
+            }
+            return (true, None);
+        }
+    }
+    (false, None)
+}
+
+fn netbird_detect() -> (bool, Option<String>) {
+    if let Some(out) = run_output("netbird", &["status", "--json"]) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&out) {
+            for key in ["netbirdIp", "netbird_ip", "ipAddress", "address", "ip"] {
+                if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                    if let Ok(ip) = s.trim().parse::<std::net::Ipv4Addr>() {
+                        return (true, Some(ip.to_string()));
+                    }
+                }
+            }
+        }
+        return (true, None);
+    }
+    if let Some(out) = run_output("netbird", &["status"]) {
+        return (true, first_ipv4_in(&out));
+    }
+    (false, None)
+}
+
+/// Fresh network detection for the setup wizard (spawns the mesh
+/// CLIs; callers that poll should use detect_network_cached).
+pub fn detect_network() -> NetworkInfo {
+    let ts_ip = tailnet_ipv4();
+    let ts_dns = if ts_ip.is_some() {
+        tailnet_dns_name()
+    } else {
+        None
+    };
+    let ts_installed = ts_ip.is_some() || run_output("tailscale", &["version"]).is_some();
+    let (zt_installed, zt_ip) = zerotier_detect();
+    let (nb_installed, nb_ip) = netbird_detect();
+    NetworkInfo {
+        lan_ip: lan_ipv4(),
+        providers: vec![
+            MeshProviderInfo {
+                kind: "tailscale",
+                label: "Tailscale",
+                installed: ts_installed,
+                ip: ts_ip,
+                dns_name: ts_dns,
+            },
+            MeshProviderInfo {
+                kind: "zerotier",
+                label: "ZeroTier",
+                installed: zt_installed,
+                ip: zt_ip,
+                dns_name: None,
+            },
+            MeshProviderInfo {
+                kind: "netbird",
+                label: "NetBird",
+                installed: nb_installed,
+                ip: nb_ip,
+                dns_name: None,
+            },
+        ],
+    }
+}
+
+static NET_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<(std::time::Instant, Option<NetworkInfo>)>,
+> = std::sync::OnceLock::new();
+
+/// detect_network with a 30 s cache (the supervisor rebind check
+/// polls; provider CLIs must not spawn every tick).
+pub fn detect_network_cached() -> NetworkInfo {
+    let cell = NET_CACHE
+        .get_or_init(|| std::sync::Mutex::new((std::time::Instant::now(), None)));
+    let mut guard = cell.lock().unwrap();
+    let fresh =
+        guard.1.is_some() && guard.0.elapsed() < std::time::Duration::from_secs(30);
+    if !fresh {
+        *guard = (std::time::Instant::now(), Some(detect_network()));
+    }
+    guard.1.clone().unwrap()
+}
+
+fn mesh_provider_for<'a>(cfg: &Config, net: &'a NetworkInfo) -> Option<&'a MeshProviderInfo> {
+    if let Some(want) = cfg.mesh_provider.as_deref() {
+        if let Some(p) = net.providers.iter().find(|p| p.kind == want && p.ip.is_some()) {
+            return Some(p);
+        }
+    }
+    net.providers.iter().find(|p| p.ip.is_some())
+}
+
+pub fn mesh_ip_for(cfg: &Config, net: &NetworkInfo) -> Option<String> {
+    mesh_provider_for(cfg, net)
+        .and_then(|p| p.ip.clone())
+        .or_else(tailnet_ipv4)
+}
+
+/// The one canonical client URL for the chosen network path (D5):
+/// the public_url override first, then the HTTPS mesh name where
+/// the path provides one, else the path IP. Raw bind details stay
+/// in Advanced connection options.
+pub fn canonical_client_url(cfg: &Config, net: &NetworkInfo) -> String {
+    let port = effective_port(cfg);
+    if let Some(base) = cfg
+        .server_public_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return format!("{}/mcp", base.trim_end_matches('/'));
+    }
+    match cfg.network_path.as_deref() {
+        Some("loopback") => format!("http://127.0.0.1:{port}/mcp"),
+        Some("lan") => match &net.lan_ip {
+            Some(ip) => format!("http://{ip}:{port}/mcp"),
+            None => format!("http://127.0.0.1:{port}/mcp"),
+        },
+        Some("mesh") => match mesh_provider_for(cfg, net) {
+            Some(p) => {
+                if let Some(dns) = &p.dns_name {
+                    if port == 18081 {
+                        format!("https://{dns}/mcp")
+                    } else {
+                        format!("https://{dns}:{port}/mcp")
+                    }
+                } else if let Some(ip) = &p.ip {
+                    format!("http://{ip}:{port}/mcp")
+                } else {
+                    format!("http://127.0.0.1:{port}/mcp")
+                }
+            }
+            None => format!("http://127.0.0.1:{port}/mcp"),
+        },
+        _ => {
+            // Legacy auto: tailnet HTTPS name when present, else IP.
+            let ts = net.providers.iter().find(|p| p.kind == "tailscale");
+            if let Some(dns) = ts.and_then(|p| p.dns_name.as_ref()) {
+                if port == 18081 {
+                    return format!("https://{dns}/mcp");
+                }
+                return format!("https://{dns}:{port}/mcp");
+            }
+            match ts.and_then(|p| p.ip.as_ref()) {
+                Some(ip) => format!("http://{ip}:{port}/mcp"),
+                None => format!("http://127.0.0.1:{port}/mcp"),
+            }
+        }
+    }
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -7991,6 +8241,9 @@ mod fg_tests {
     fn detect_binds_dual_and_explicit() {
         // Explicit tailnet host + serve_loopback (default) = both.
         let mut cfg = crate::config::Config::default();
+        cfg.profile_chosen = true;
+        cfg.auth_token = Some("tok".to_string());
+        cfg.serving_started = true;
         cfg.server_host = Some("100.97.244.83".to_string());
         cfg.server_port = Some(18081);
         assert_eq!(detect_binds(&cfg), vec![("100.97.244.83".to_string(), 18081), ("127.0.0.1".to_string(), 18081)]);
@@ -8009,11 +8262,17 @@ mod fg_tests {
         assert!(!bind_allowed("0.0.0.0", false));
         assert!(!bind_allowed("192.168.1.5", false));
         assert!(bind_allowed("192.168.1.5", true));
+        // Bind gate closed: loopback only even with an explicit host.
+        cfg.serving_started = false;
+        assert_eq!(detect_binds(&cfg), vec![("127.0.0.1".to_string(), 18081)]);
     }
 
     #[test]
     fn rebind_when_tailnet_appears_after_loopback_start() {
-        let cfg = crate::config::Config::default();
+        let mut cfg = crate::config::Config::default();
+        cfg.profile_chosen = true;
+        cfg.auth_token = Some("tok".to_string());
+        cfg.serving_started = true;
         let loopback_binds = vec![("127.0.0.1".to_string(), 18081)];
         let dual_binds = vec![
             ("100.97.244.83".to_string(), 18081),
@@ -8486,5 +8745,62 @@ mod p10_audit_tests {
         let mut r3 = CallToolResult::error(vec![ContentBlock::text(r#"{"a": 1}"#)]);
         add_structured_content(&mut r3);
         assert!(r3.structured_content.is_none());
+    }
+}
+
+#[cfg(test)]
+mod canonical_url_tests {
+    use super::*;
+
+    fn net() -> NetworkInfo {
+        NetworkInfo {
+            lan_ip: Some("192.168.1.50".to_string()),
+            providers: vec![
+                MeshProviderInfo {
+                    kind: "tailscale",
+                    label: "Tailscale",
+                    installed: true,
+                    ip: Some("100.97.244.83".to_string()),
+                    dns_name: Some("home.tail1234.ts.net".to_string()),
+                },
+                MeshProviderInfo {
+                    kind: "zerotier",
+                    label: "ZeroTier",
+                    installed: true,
+                    ip: Some("10.147.20.5".to_string()),
+                    dns_name: None,
+                },
+                MeshProviderInfo {
+                    kind: "netbird",
+                    label: "NetBird",
+                    installed: false,
+                    ip: None,
+                    dns_name: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn canonical_url_per_path() {
+        let n = net();
+        let mut cfg = Config::default();
+        cfg.network_path = Some("loopback".to_string());
+        assert_eq!(canonical_client_url(&cfg, &n), "http://127.0.0.1:18081/mcp");
+        cfg.network_path = Some("lan".to_string());
+        assert_eq!(canonical_client_url(&cfg, &n), "http://192.168.1.50:18081/mcp");
+        cfg.network_path = Some("mesh".to_string());
+        cfg.mesh_provider = Some("tailscale".to_string());
+        assert_eq!(canonical_client_url(&cfg, &n), "https://home.tail1234.ts.net/mcp");
+        cfg.mesh_provider = Some("zerotier".to_string());
+        assert_eq!(canonical_client_url(&cfg, &n), "http://10.147.20.5:18081/mcp");
+        cfg.network_path = None;
+        cfg.mesh_provider = None;
+        assert_eq!(canonical_client_url(&cfg, &n), "https://home.tail1234.ts.net/mcp");
+        cfg.server_public_url = Some("https://override.example.com/".to_string());
+        assert_eq!(
+            canonical_client_url(&cfg, &n),
+            "https://override.example.com/mcp"
+        );
     }
 }

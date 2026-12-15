@@ -147,6 +147,7 @@ static PROBE_ONCE: std::sync::Once = std::sync::Once::new();
 async fn supervise(shared: Arc<state::Shared>) {
     let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut active_binds: Vec<(String, u16)> = Vec::new();
+    let mut last_bind_key: Option<String> = None;
     let mut last_rebind_check = std::time::Instant::now();
     loop {
         // Cold-logon self-heal: if we started loopback-only
@@ -175,6 +176,29 @@ async fn supervise(shared: Arc<state::Shared>) {
                 shared.control.running.store(false, Ordering::Relaxed);
                 *shared.listen.write().unwrap() = None;
             }
+            // Setup/bind configuration changed under a running
+            // server (Start serving pressed, network path or bind
+            // overrides edited): rebind so the gate and path take
+            // effect without a manual restart.
+            let gate_key = format!(
+                "{}|{:?}|{:?}|{}|{:?}|{}",
+                cfg.bind_gate_open(),
+                cfg.network_path,
+                cfg.mesh_provider,
+                cfg.loopback_only,
+                cfg.server_host,
+                server::effective_port(&cfg)
+            );
+            if last_bind_key.is_some() && last_bind_key.as_deref() != Some(gate_key.as_str()) {
+                tracing::warn!("setup/bind configuration changed; rebinding");
+                for h in handles.drain(..) {
+                    h.abort();
+                }
+                active_binds.clear();
+                last_bind_key = None;
+                shared.control.running.store(false, Ordering::Relaxed);
+                *shared.listen.write().unwrap() = None;
+            }
         }
         let want = shared.control.desired.load(Ordering::Relaxed);
         match (want, !handles.is_empty()) {
@@ -184,7 +208,7 @@ async fn supervise(shared: Arc<state::Shared>) {
                 // unless the user explicitly opted into loopback-only
                 // mode in Settings. Without one, refuse to serve at
                 // all (the status file and GUI show why).
-                if !cfg.loopback_only && !cfg.has_token() && shared.tokens.records().is_empty() {
+                if cfg.bind_gate_open() && !cfg.loopback_only && !cfg.has_token() && !cfg.oauth_only && shared.tokens.records().is_empty() {
                     tracing::error!(
                         "refusing to serve: no auth_token is configured. Set a bearer \
                          token in Settings, or enable loopback-only mode \
@@ -201,7 +225,8 @@ async fn supervise(shared: Arc<state::Shared>) {
                     // host (env or config) or loopback-only mode
                     // never waits: those binds are deliberate.
                     let explicit_host = explicit_host_configured(&cfg);
-                    if !cfg.loopback_only
+                    if cfg.bind_gate_open()
+                        && !cfg.loopback_only
                         && !explicit_host
                         && binds.iter().all(|(h, _)| h == "127.0.0.1")
                     {
@@ -214,7 +239,8 @@ async fn supervise(shared: Arc<state::Shared>) {
                             binds = server::detect_binds(&cfg);
                         }
                     }
-                    if !cfg.loopback_only
+                    if cfg.bind_gate_open()
+                        && !cfg.loopback_only
                         && binds.iter().all(|(h, _)| h == "127.0.0.1")
                         && server::tailnet_ipv4().is_none()
                     {
@@ -257,6 +283,15 @@ async fn supervise(shared: Arc<state::Shared>) {
                 }
             });
                         active_binds = binds.clone();
+                        last_bind_key = Some(format!(
+                            "{}|{:?}|{:?}|{}|{:?}|{}",
+                            cfg.bind_gate_open(),
+                            cfg.network_path,
+                            cfg.mesh_provider,
+                            cfg.loopback_only,
+                            cfg.server_host,
+                            server::effective_port(&cfg)
+                        ));
                     }
                 }
             }
@@ -265,6 +300,7 @@ async fn supervise(shared: Arc<state::Shared>) {
                     h.abort();
                 }
                 active_binds.clear();
+                last_bind_key = None;
                 shared.control.running.store(false, Ordering::Relaxed);
                 *shared.listen.write().unwrap() = None;
                 tracing::info!("animachina serving stopped");
@@ -347,7 +383,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             config::Config::default()
         }
     };
-    let first_run = !initial.profile_chosen;
+    let first_run = !initial.setup_complete();
     let shared = Arc::new(state::Shared::new(initial, config::audit_path()));
     config::spawn_watcher(shared.clone(), config_path);
     crate::state::spawn_failsafe_watchdog(shared.clone());
@@ -366,8 +402,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     status::spawn(shared.clone());
     tray::spawn(shared.clone());
     if first_run {
-        // No profile chosen yet: the owner's first act is choosing
-        // one in the settings window (there is no silent default).
+        // Setup incomplete: the owner's first act is the setup
+        // flow in the settings window (there is no silent default).
         tray::launch_settings();
     }
 

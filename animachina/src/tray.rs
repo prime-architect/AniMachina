@@ -118,7 +118,7 @@ fn state_label(state: &str, serving: bool) -> &'static str {
     }
 }
 
-fn tip_text(state: &str, serving: bool, profile: &str, last: Option<&str>, holder: Option<&str>) -> String {
+fn tip_text(state: &str, serving: bool, profile: &str, last: Option<&str>, holder: Option<&str>, setup_complete: bool) -> String {
     let ja = crate::config::os_is_japanese();
     let mut tip = if ja {
         format!(
@@ -147,6 +147,13 @@ fn tip_text(state: &str, serving: bool, profile: &str, last: Option<&str>, holde
             tip.push_str(&format!(" - Last action: {last}"));
         }
     }
+    if !setup_complete {
+        if ja {
+            tip.push_str(" ・ セットアップ未完了（設定を開く）");
+        } else {
+            tip.push_str(" - Setup incomplete (open Settings)");
+        }
+    }
     tip
 }
 
@@ -167,17 +174,12 @@ fn dist_to_segment(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
 }
 
 /// Render the tray icon as BGRA pixels: a filled disc in the state
-/// color with a white "W" letterform, so the icon is recognizable
+/// color with a white "A" letterform, so the icon is recognizable
 /// in the notification-area overflow instead of a plain dot.
 fn render_icon_pixels(rgb: (u8, u8, u8)) -> Vec<u8> {
     const STROKE: f32 = 1.6;
-    const W_PTS: [(f32, f32); 5] = [
-        (8.0, 10.0),
-        (11.0, 22.0),
-        (16.0, 13.0),
-        (21.0, 22.0),
-        (24.0, 10.0),
-    ];
+    const A_PTS: [(f32, f32); 3] = [(8.0, 22.0), (16.0, 10.0), (24.0, 22.0)];
+    const A_BAR: [(f32, f32); 2] = [(11.4, 17.0), (20.6, 17.0)];
     let s = ICON_SIZE;
     let mut px = vec![0u8; s * s * 4];
     for y in 0..s {
@@ -186,8 +188,9 @@ fn render_icon_pixels(rgb: (u8, u8, u8)) -> Vec<u8> {
             let dy = y as f32 - 15.5;
             let dist = (dx * dx + dy * dy).sqrt();
             let a = ((14.5 - dist).clamp(0.0, 1.0) * 255.0) as u8;
-            let on_w = (0..W_PTS.len() - 1)
-                .any(|i| dist_to_segment(x as f32, y as f32, W_PTS[i], W_PTS[i + 1]) <= STROKE);
+            let on_w = (0..A_PTS.len() - 1)
+                .any(|i| dist_to_segment(x as f32, y as f32, A_PTS[i], A_PTS[i + 1]) <= STROKE)
+                || dist_to_segment(x as f32, y as f32, A_BAR[0], A_BAR[1]) <= STROKE;
             let (r, g, b) = if on_w && a > 0 { (255, 255, 255) } else { rgb };
             let i = (y * s + x) * 4;
             px[i] = b;
@@ -218,7 +221,7 @@ fn render_mask_bytes(alpha: &[u8]) -> Vec<u8> {
 }
 
 /// Render a filled-circle icon in the state color, with a white
-/// "W" so animachina is findable in the notification area.
+/// "A" so animachina is findable in the notification area.
 fn make_icon(rgb: (u8, u8, u8)) -> HICON {
     let s = ICON_SIZE as i32;
     let pixels = render_icon_pixels(rgb);
@@ -457,6 +460,7 @@ fn refresh_icon(hwnd: HWND) {
         let serving = c.shared.control.running.load(Ordering::Relaxed);
         let state = op_state_name(&c.shared);
         let profile = c.shared.config.read().unwrap().profile.as_str().to_string();
+        let setup_complete = c.shared.config.read().unwrap().setup_complete();
         let last = last_action_display(&c.shared);
         let holder = {
             let expiry = std::time::Duration::from_secs(
@@ -467,7 +471,7 @@ fn refresh_icon(hwnd: HWND) {
                 .map(|(_, l, _)| l)
         };
         let key = format!(
-            "{serving}|{state}|{profile}|{}|{}",
+            "{serving}|{state}|{profile}|{}|{}|{setup_complete}",
             last_action_name(&c.shared).unwrap_or_default(),
             holder.as_deref().unwrap_or("")
         );
@@ -476,7 +480,7 @@ fn refresh_icon(hwnd: HWND) {
         }
         let added = c.icon_added;
         let icon = make_icon(state_color(state, serving));
-        let tip = tip_text(state, serving, &profile, last.as_deref(), holder.as_deref());
+        let tip = tip_text(state, serving, &profile, last.as_deref(), holder.as_deref(), setup_complete);
         (key, icon, tip, added)
     };
     let data = notify_data(hwnd, icon, &tip);
@@ -743,6 +747,7 @@ pub fn spawn(shared: Arc<Shared>) {
             let serving = c.shared.control.running.load(Ordering::Relaxed);
             let state = op_state_name(&c.shared);
             let profile = c.shared.config.read().unwrap().profile.as_str().to_string();
+            let setup_complete = c.shared.config.read().unwrap().setup_complete();
             let icon = make_icon(state_color(state, serving));
             let holder = {
                 let expiry = std::time::Duration::from_secs(
@@ -758,6 +763,7 @@ pub fn spawn(shared: Arc<Shared>) {
                 &profile,
                 last_action_display(&c.shared).as_deref(),
                 holder.as_deref(),
+                setup_complete,
             );
             (icon, tip)
         };
@@ -823,16 +829,16 @@ mod tests {
     #[test]
     fn disc_uses_state_color_in_bgra_order() {
         let p = render_icon_pixels((34, 197, 94));
-        // (4, 16) is inside the disc and away from the W strokes.
+        // (4, 16) is inside the disc and away from the A strokes.
         assert_eq!(px(&p, 4, 16), [94, 197, 34, 255]);
     }
 
     #[test]
-    fn w_letter_is_white_over_disc() {
+    fn a_letter_is_white_over_disc() {
         let p = render_icon_pixels((34, 197, 94));
-        // Center vertex of the W, and its top-left endpoint.
-        assert_eq!(px(&p, 16, 13), [255, 255, 255, 255]);
-        assert_eq!(px(&p, 8, 10), [255, 255, 255, 255]);
+        // Apex of the A, and its bottom-left foot.
+        assert_eq!(px(&p, 16, 10), [255, 255, 255, 255]);
+        assert_eq!(px(&p, 8, 22), [255, 255, 255, 255]);
     }
 
     #[test]

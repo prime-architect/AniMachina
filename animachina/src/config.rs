@@ -317,6 +317,20 @@ pub struct Config {
     /// as [[browser.policy]] entries. Instances with no entry
     /// default to Attach (the grantable state).
     pub browser_policies: Vec<BrowserPolicy>,
+    /// [setup] first-run setup progress (D2/D6). The server must
+    /// not bind non-loopback until `bind_gate_open` passes;
+    /// `setup_done` flips when the first client connects.
+    pub serving_started: bool,
+    /// [setup] token auth explicitly disabled (OAuth-only use):
+    /// satisfies the bind gate's credential arm without a token.
+    pub oauth_only: bool,
+    /// [setup] chosen network path: "loopback" | "lan" | "mesh".
+    /// None = legacy auto (tailnet-derived, pre-setup installs).
+    pub network_path: Option<String>,
+    /// [setup] mesh provider when the path is "mesh":
+    /// "tailscale" | "zerotier" | "netbird".
+    pub mesh_provider: Option<String>,
+    pub setup_done: bool,
     /// Human-readable note about the config source, for status.
     pub source_note: String,
 }
@@ -402,6 +416,11 @@ impl Default for Config {
             browser_cdp_enabled: false,
             browser_cdp_port: 9222,
             browser_policies: Vec::new(),
+            serving_started: false,
+            oauth_only: false,
+            network_path: None,
+            mesh_provider: None,
+            setup_done: false,
             source_note: "no config file; running in observe".to_string(),
         }
     }
@@ -442,6 +461,22 @@ impl Config {
     pub fn auth_required(&self) -> bool {
         self.has_token() || !self.loopback_only
     }
+
+    /// Bind gate (D2): no non-loopback bind until a profile was
+    /// chosen, a credential is in place (token set, or token auth
+    /// explicitly disabled for OAuth-only use), and the operator
+    /// pressed "Start serving". Before that: loopback only.
+    pub fn bind_gate_open(&self) -> bool {
+        self.profile_chosen
+            && (self.has_token() || self.oauth_only)
+            && self.serving_started
+    }
+
+    /// Setup-complete (D6): the persisted flag, or any registered
+    /// OAuth client exists (the first client has connected).
+    pub fn setup_complete(&self) -> bool {
+        self.setup_done || crate::oauth::registered_client_count() > 0
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -465,6 +500,16 @@ struct RawConfig {
     transfer: Option<RawTransfers>,
     escalation: Option<RawEscalation>,
     browser: Option<RawBrowser>,
+    setup: Option<RawSetup>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawSetup {
+    serving_started: Option<bool>,
+    oauth_only: Option<bool>,
+    network_path: Option<String>,
+    mesh_provider: Option<String>,
+    setup_done: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -779,6 +824,26 @@ pub fn load(path: &PathBuf) -> Result<Config, String> {
             .public_url
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty());
+    }
+    // [setup] mapping runs after profile/token so the legacy
+    // inference below can see both. A pre-setup install (profile
+    // chosen, token set, no serving_started key) was already
+    // serving and stays serving; an explicit false is honored.
+    let legacy_serving = cfg.profile_chosen && cfg.has_token();
+    if let Some(su) = raw.setup {
+        cfg.oauth_only = su.oauth_only.unwrap_or(false);
+        cfg.network_path = su
+            .network_path
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        cfg.mesh_provider = su
+            .mesh_provider
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        cfg.setup_done = su.setup_done.unwrap_or(false);
+        cfg.serving_started = su.serving_started.unwrap_or(legacy_serving);
+    } else {
+        cfg.serving_started = legacy_serving;
     }
     if let Some(ov) = raw.overlay {
         if let Some(b) = ov.enabled {
@@ -1173,6 +1238,22 @@ pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
         }
         if let Some(u) = &cfg.server_public_url {
             out.push_str(&format!("public_url = \"{}\"\n", esc(u)));
+        }
+    }
+    if cfg.serving_started || cfg.oauth_only || cfg.network_path.is_some() || cfg.mesh_provider.is_some() || cfg.setup_done {
+        out.push_str("\n[setup]\n");
+        out.push_str(&format!("serving_started = {}\n", cfg.serving_started));
+        if cfg.oauth_only {
+            out.push_str("oauth_only = true\n");
+        }
+        if let Some(p) = &cfg.network_path {
+            out.push_str(&format!("network_path = \"{}\"\n", esc(p)));
+        }
+        if let Some(p) = &cfg.mesh_provider {
+            out.push_str(&format!("mesh_provider = \"{}\"\n", esc(p)));
+        }
+        if cfg.setup_done {
+            out.push_str("setup_done = true\n");
         }
     }
     out.push_str("\n[overlay]\n");
@@ -1623,6 +1704,63 @@ mod handoff_config_tests {
         assert_eq!(back.handoff_idle_threshold_s, 5);
         assert_eq!(back.handoff_timeout_s, 3);
         assert_eq!(back.handoff_cooldown_s, 7);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bind_gate_matrix() {
+        let mut cfg = Config::default();
+        assert!(!cfg.bind_gate_open(), "fresh default must be closed");
+        cfg.profile_chosen = true;
+        cfg.auth_token = Some("tok".to_string());
+        assert!(!cfg.bind_gate_open(), "no Start-serving yet");
+        cfg.serving_started = true;
+        assert!(cfg.bind_gate_open());
+        cfg.auth_token = None;
+        assert!(!cfg.bind_gate_open(), "credential arm required");
+        cfg.oauth_only = true;
+        assert!(cfg.bind_gate_open(), "OAuth-only satisfies the gate");
+        cfg.profile_chosen = false;
+        assert!(!cfg.bind_gate_open(), "profile arm required");
+    }
+
+    #[test]
+    fn setup_legacy_inference_and_explicit_false() {
+        let legacy = write_tmp(
+            "setup-legacy",
+            "profile = \"full\"\nauth_token = \"tok\"\n",
+        );
+        let cfg = load(&legacy).expect("legacy config loads");
+        assert!(cfg.serving_started, "pre-setup install stays serving");
+        let _ = std::fs::remove_file(&legacy);
+
+        let gated = write_tmp(
+            "setup-gated",
+            "profile = \"full\"\nauth_token = \"tok\"\n\n[setup]\nserving_started = false\nnetwork_path = \"mesh\"\nmesh_provider = \"tailscale\"\n",
+        );
+        let cfg = load(&gated).expect("gated config loads");
+        assert!(!cfg.serving_started, "explicit false is honored");
+        assert_eq!(cfg.network_path.as_deref(), Some("mesh"));
+        assert_eq!(cfg.mesh_provider.as_deref(), Some("tailscale"));
+        assert!(!cfg.bind_gate_open());
+        let _ = std::fs::remove_file(&gated);
+    }
+
+    #[test]
+    fn setup_roundtrip_through_save() {
+        let path = write_tmp("setup-roundtrip", "");
+        let mut cfg = Config::default();
+        cfg.profile_chosen = true;
+        cfg.serving_started = true;
+        cfg.oauth_only = true;
+        cfg.network_path = Some("lan".to_string());
+        cfg.setup_done = true;
+        save(&path, &cfg).unwrap();
+        let back = load(&path).expect("saved config must reparse");
+        assert!(back.serving_started);
+        assert!(back.oauth_only);
+        assert_eq!(back.network_path.as_deref(), Some("lan"));
+        assert!(back.setup_done);
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -237,6 +237,11 @@ pub struct OAuthStore {
     path: PathBuf,
     persisted: Mutex<Persisted>,
     codes: Mutex<HashMap<String, CodeRecord>>,
+    loaded_mtime: Mutex<Option<std::time::SystemTime>>,
+}
+
+fn file_mtime(path: &PathBuf) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 impl OAuthStore {
@@ -253,10 +258,12 @@ impl OAuthStore {
         };
         let now = now_epoch();
         persisted.tokens.retain(|t| t.refresh_expires_at > now);
+        let mtime = file_mtime(&path);
         OAuthStore {
             path,
             persisted: Mutex::new(persisted),
             codes: Mutex::new(HashMap::new()),
+            loaded_mtime: Mutex::new(mtime),
         }
     }
 
@@ -269,7 +276,36 @@ impl OAuthStore {
         let text = toml::to_string(p)
             .map_err(|e| OAuthError::invalid_request(format!("serialize oauth store: {e}")))?;
         std::fs::write(&self.path, text)
-            .map_err(|e| OAuthError::invalid_request(format!("write {}: {e}", self.path.display())))
+            .map_err(|e| OAuthError::invalid_request(format!("write {}: {e}", self.path.display())))?;
+        *self.loaded_mtime.lock().unwrap() = file_mtime(&self.path);
+        Ok(())
+    }
+
+    /// Reload from disk when another process (the settings GUI
+    /// revoking a client) rewrote the store file, so this
+    /// process never resurrects revoked rows with a stale save.
+    fn reload_if_changed(&self) {
+        let mt = file_mtime(&self.path);
+        {
+            let cur = self.loaded_mtime.lock().unwrap();
+            if mt.is_none() || mt == *cur {
+                return;
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(&self.path) {
+            if let Ok(mut fresh) = toml::from_str::<Persisted>(&text) {
+                let now = now_epoch();
+                fresh.tokens.retain(|t| t.refresh_expires_at > now);
+                *self.persisted.lock().unwrap() = fresh;
+                *self.loaded_mtime.lock().unwrap() = mt;
+            }
+        }
+    }
+
+    /// All registered clients (for the settings GUI list).
+    pub fn list_clients(&self) -> Vec<ClientRecord> {
+        self.reload_if_changed();
+        self.persisted.lock().unwrap().clients.clone()
     }
 
     pub fn register_client(
@@ -278,6 +314,7 @@ impl OAuthStore {
         redirect_uris: &[String],
         scope: &str,
     ) -> OAuthResult<ClientRecord> {
+        self.reload_if_changed();
         if redirect_uris.is_empty() || redirect_uris.len() > 10 {
             return Err(OAuthError::invalid_request(
                 "redirect_uris must carry 1 to 10 entries",
@@ -310,6 +347,7 @@ impl OAuthStore {
     }
 
     pub fn client(&self, client_id: &str) -> Option<ClientRecord> {
+        self.reload_if_changed();
         self.persisted
             .lock()
             .unwrap()
@@ -322,6 +360,7 @@ impl OAuthStore {
     // Used by tests and store cleanup; no HTTP delete endpoint.
     #[allow(dead_code)]
     pub fn delete_client(&self, client_id: &str) -> bool {
+        self.reload_if_changed();
         let removed;
         {
             let mut p = self.persisted.lock().unwrap();
@@ -373,6 +412,7 @@ impl OAuthStore {
     }
 
     fn issue_pair(&self, client_id: &str, profile: Profile) -> TokenPair {
+        self.reload_if_changed();
         let mut access = random_hex();
         let mut refresh = random_hex();
         while refresh == access {
@@ -443,6 +483,7 @@ impl OAuthStore {
     }
 
     pub fn refresh(&self, presented: &str, client_id: Option<&str>) -> OAuthResult<TokenPair> {
+        self.reload_if_changed();
         let want = hash_token(presented.trim());
         let mut p = self.persisted.lock().unwrap();
         let idx = p
@@ -472,6 +513,7 @@ impl OAuthStore {
     }
 
     pub fn revoke(&self, presented: &str, client_id: Option<&str>) -> bool {
+        self.reload_if_changed();
         let want = hash_token(presented.trim());
         let mut p = self.persisted.lock().unwrap();
         let before = p.tokens.len();
@@ -489,6 +531,7 @@ impl OAuthStore {
     }
 
     pub fn is_empty(&self) -> bool {
+        self.reload_if_changed();
         let p = self.persisted.lock().unwrap();
         p.clients.is_empty() && p.tokens.is_empty()
     }
@@ -498,6 +541,7 @@ impl OAuthStore {
         if presented.is_empty() {
             return None;
         }
+        self.reload_if_changed();
         let want = hash_token(presented);
         let now = now_epoch();
         let p = self.persisted.lock().unwrap();
@@ -517,6 +561,11 @@ impl OAuthStore {
             allowlist: None,
         })
     }
+}
+
+/// Registered-client count from a fresh store read (setup state).
+pub fn registered_client_count() -> usize {
+    OAuthStore::new(store_path()).list_clients().len()
 }
 
 #[cfg(test)]

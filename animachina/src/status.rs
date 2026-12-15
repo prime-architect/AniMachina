@@ -47,11 +47,15 @@ pub fn spawn(shared: Arc<Shared>) {
             // loopback fallback when no tailnet address exists.
             let warning: Option<&'static str> = {
                 let c = shared.config.read().unwrap();
-                if !c.loopback_only && !c.has_token() && shared.tokens.records().is_empty() {
+                if !c.setup_complete() {
+                    Some(
+                        "setup incomplete: finish setup in Settings (loopback only until then)",
+                    )
+                } else if !c.loopback_only && !c.has_token() && !c.oauth_only && shared.tokens.records().is_empty() {
                     Some(
                         "not serving: no auth_token is set (required unless loopback-only mode is enabled in Settings)",
                     )
-                } else if !c.loopback_only
+                } else if c.bind_gate_open() && !c.loopback_only
                     && serving
                     && addr
                         .as_deref()
