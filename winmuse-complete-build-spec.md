@@ -629,34 +629,50 @@ No glow or banner ever leaks past the operation lifecycle: ESC
 cancel, explicit end, idle timeout, and session close all clear
 them through the same machinery as the frame.
 
-At `operation_begin` under `guided` or `full`, a user-presence
-handoff gate runs before control is armed. When the operator
-is active (`idle_seconds` below `[overlay]
-handoff_idle_threshold_s`, default 60) and no approval happened
-within `[overlay] handoff_cooldown_s` (default 300), winmuse
-shows its own topmost prompt window (never a generic dialog)
-stating that winmuse is about to take control, with clickable
-**Proceed** and **Cancel** buttons, Enter/Esc keyboard answers,
-and a live countdown of `[overlay] handoff_timeout_s` seconds
-(default 30). Proceed records `approved`; expiry records
-`timeout` and proceeds (timeout is consent, so a remote
-instruction cannot deadlock); Cancel records `declined`,
-fails the begin with the typed `user_declined_handoff` error,
-and neither shows the operation overlay nor arms control.
-Approvals (explicit or by timeout) start the cooldown across
+The user-presence handoff gate arms at `operation_begin`
+(`handoff_result` = `pending` in status) and evaluates lazily
+at the operation's first input-class tool call — `click`,
+`drag`, `scroll`, `mouse_move`, `key_press`, `type_text`,
+`paste_text`, or `input_batch` with an input step (the single
+classification point is `PHYSICAL_INPUT_TOOLS` /
+`handoff_gate_trigger` in `src/server.rs`). Every other tool
+(exec, shell, jobs, files, reads, screenshots, UIA queries)
+never triggers the gate. When the operator is active
+(`idle_seconds` below `[overlay] handoff_idle_threshold_s`,
+default 60) and no approval happened within
+`[overlay] handoff_cooldown_s` (default 300), winmuse shows
+its own borderless topmost prompt — only the verification
+box itself (status line, question, live countdown, Proceed /
+Cancel), no title bar or system menu and no chrome-level
+dismiss — stating that winmuse is about to take control, with
+clickable **Proceed** and **Cancel** buttons and Enter/Esc
+keyboard answers, and a live countdown of
+`[overlay] handoff_timeout_s` seconds (default 30). Proceed
+records `approved`; expiry records `timeout` and proceeds
+(timeout is consent, so a remote instruction cannot
+deadlock); Cancel records `declined`, fails the input call
+with the typed `user_declined_handoff` error, delivers no
+input, and marks the operation declined: later input calls
+in the same operation fail the same way without prompting
+again, while non-input tools keep working. Approvals
+(explicit or by timeout) start the cooldown across
 operations; a decline does not, and the server adds no retry
 loop of its own. Idle-past-threshold, locked-session,
-unknown-idle, and cooldown-suppressed begins skip the prompt
-as `not_required`; `[overlay] handoff_prompt = "off"` disables
-the gate entirely, and `observe` begins are never gated.
-Every gated begin audit-logs the decision with its idle
-reading, and `operation_status` reports `handoff_prompt_shown`,
-`handoff_result` (`approved` | `declined` | `timeout` |
-`not_required` | `disabled`, null before any begin), and
-`handoff_idle_seconds`. Invalid handoff values (unknown prompt
-mode, zero timeout) are typed config errors at load. The
-pre-existing F9 local-arm flow after a successful begin is
-unchanged.
+unknown-idle, and cooldown-suppressed first inputs resolve
+as `not_required`; an operation that ends with the gate
+never evaluated settles to `not_required` with
+`handoff_prompt_shown` false and no audit entry;
+`[overlay] handoff_prompt = "off"` disables the gate
+(`disabled`), and `observe` is never gated. Every resolution
+audit-logs the decision with the resolving (trigger) tool's
+name and its idle reading, and `operation_status` reports
+`handoff_prompt_shown`, `handoff_result` (`pending` |
+`approved` | `declined` | `timeout` | `not_required` |
+`disabled`, null before any begin), and
+`handoff_idle_seconds`. Invalid handoff values (unknown
+prompt mode, zero timeout) are typed config errors at load.
+The pre-existing F9 local-arm flow after a successful begin
+is unchanged.
 
 Alongside the frame, an **operating popup** appears while the agent is
 acting: a small fixed notice stating that the agent is operating the
@@ -1866,7 +1882,7 @@ path produced it.
 | Code | Meaning | Legitimate next step |
 |---|---|---|
 | `user_active` | The activity gate (§7.1) refused input: the operator used the machine recently, or the session is locked (§7.1). | Wait for idleness or unlock, or retry with `confirm_takeover`. |
-| `user_declined_handoff` | The operator present at the PC clicked Cancel on the handoff prompt (§7.2); `operation_begin` failed with this typed error and no control was taken. | Stop asking for now; do not retry the begin unchanged. |
+| `user_declined_handoff` | The operator present at the PC clicked Cancel on the handoff prompt (§7.2); the pending input call failed with this typed error, no input was delivered, and the operation is marked declined. | Stop asking for now; do not retry the input unchanged. Non-input tools still work in the operation. |
 | `suspended` | The operator has suspended agent input (§7.3). | Read-only work continues; wait for the operator to resume. |
 | `controlled_by_other` | Another client session holds the input lock (§7.5); the holder is named. | Wait, or work read-only. |
 | `stale_ref` | A reference, mark, or display target no longer resolves (§8.1, §8.4, §9.1). | Take a fresh snapshot or capture. |

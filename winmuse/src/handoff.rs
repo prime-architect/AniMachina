@@ -1,9 +1,11 @@
-﻿//! User-presence handoff prompt (operation_begin gate).
+﻿//! User-presence handoff prompt (first-input gate).
 //!
-//! When winmuse is about to arm control and the PC user is
-//! present and active, a winmuse prompt window asks on screen
-//! whether to hand control over. Approval or timeout proceeds;
-//! an explicit Cancel refuses the begin with a typed error.
+//! When winmuse is about to deliver its first input of an
+//! operation and the PC user is present and active, a winmuse
+//! prompt window asks on screen whether to hand control over.
+//! Approval or timeout proceeds; an explicit Cancel fails the
+//! input call with a typed error and marks the operation
+//! declined. operation_begin itself never prompts.
 //! The prompt reuses the same presence signal as the presence
 //! tool (presence::idle_seconds / session_locked); no second
 //! input tracker is added.
@@ -11,23 +13,25 @@
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect, RoundRect,
-    GetTextExtentPoint32W, InvalidateRect, SelectObject, SetBkMode, SetTextColor,
-    TextOutW, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, HFONT, HGDIOBJ,
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush,
+    DeleteDC, DeleteObject, EndPaint, FillRect, FrameRect, GdiFlush, InvalidateRect, RoundRect,
+    GetTextExtentPoint32W, SelectObject, SetBkMode, SetTextColor,
+    TextOutW, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS,
+    ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, HFONT, HGDIOBJ,
     OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetWindowLongPtrW,
-    LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
+    GetWindowRect, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    GWLP_USERDATA, IDC_ARROW, MSG, PM_REMOVE, SPI_GETWORKAREA, SW_SHOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_TOPMOST, WS_OVERLAPPED,
-    WS_SYSMENU, WS_VISIBLE,
+    UpdateLayeredWindow, GWLP_USERDATA, IDC_ARROW, MSG, PM_REMOVE, SPI_GETWORKAREA, SW_SHOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 
 use crate::config::Config;
@@ -83,15 +87,19 @@ pub struct GateOutcome {
     pub idle_seconds: Option<f64>,
 }
 
-/// Run the handoff gate for one operation_begin under guided or
-/// full: record the shared status snapshot, audit the decision,
-/// and show the prompt when required. The caller refuses the
-/// begin when the outcome is "declined".
+/// Run the handoff gate at an operation's first input-class
+/// call under guided or full: record the shared status
+/// snapshot, audit the decision (with `trigger` recorded as
+/// the resolving tool), and show the prompt when required.
+/// The caller fails the input call when the outcome is
+/// "declined". `trigger` is the tool whose call resolved the
+/// gate: a physical input tool, or "input_batch".
 pub fn run_gate(
     shared: &Shared,
     cfg: &Config,
     profile: &str,
     label: &str,
+    trigger: &str,
 ) -> GateOutcome {
     let idle = crate::presence::idle_seconds();
     let locked = crate::presence::session_locked();
@@ -107,8 +115,17 @@ pub fn run_gate(
         HandoffDecision::Disabled => ("disabled", false, false),
         HandoffDecision::NotRequired => ("not_required", false, false),
         HandoffDecision::Prompt => {
+            // While the prompt is on screen, a concurrent input
+            // call (the operator answering via a second call)
+            // delivers without re-entering the gate.
+            shared
+                .handoff_prompt_active
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             let (answer, shown) =
                 prompt_user(Duration::from_secs(cfg.handoff_timeout_s));
+            shared
+                .handoff_prompt_active
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             let (r, ap) = match answer {
                 HandoffAnswer::Approved => ("approved", true),
                 HandoffAnswer::Declined => ("declined", false),
@@ -122,10 +139,11 @@ pub fn run_gate(
     if cfg.audit_enabled {
         crate::audit::log_full(
             &shared.audit_path,
-            "operation_begin",
+            trigger,
             profile,
             &format!("handoff_{result}"),
             &serde_json::json!({
+                "trigger_tool": trigger,
                 "label": label,
                 "handoff_result": result,
                 "handoff_prompt_shown": shown,
@@ -171,10 +189,18 @@ const CLIENT_H: i32 = 240;
 const BTN_Y: i32 = 176;
 const BTN_H: i32 = 40;
 const BTN_W: i32 = 200;
+/// Transparent margin around the card, for the drop shadow.
+const SHADOW: i32 = 18;
+const WIN_W: i32 = CLIENT_W + 2 * SHADOW;
+const WIN_H: i32 = CLIENT_H + 2 * SHADOW;
+const CARD_R: f32 = 16.0;
 
-/// (x, y, w, h) client rects: (Proceed, Cancel).
+/// (x, y, w, h) window rects: (Proceed, Cancel).
 fn button_rects() -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
-    ((320, BTN_Y, BTN_W, BTN_H), (40, BTN_Y, BTN_W, BTN_H))
+    (
+        (SHADOW + 320, SHADOW + BTN_Y, BTN_W, BTN_H),
+        (SHADOW + 40, SHADOW + BTN_Y, BTN_W, BTN_H),
+    )
 }
 
 fn hit(rect: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
@@ -228,20 +254,10 @@ fn run_prompt(timeout: Duration) -> (HandoffAnswer, bool) {
             deadline: Instant::now() + timeout,
             answer: None,
         }));
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: CLIENT_W,
-            bottom: CLIENT_H,
-        };
-        let _ = windows::Win32::UI::WindowsAndMessaging::AdjustWindowRectEx(
-            &mut rect as *mut RECT,
-            style,
-            false,
-            WS_EX_TOPMOST,
-        );
-        let (ow, oh) = (rect.right - rect.left, rect.bottom - rect.top);
+        // Borderless box: the window IS the card (plus the
+        // transparent shadow margin); there is no title bar,
+        // no system menu, and no resize border.
+        let (ow, oh) = (WIN_W, WIN_H);
         let mut wa = RECT::default();
         let _ = windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
             SPI_GETWORKAREA,
@@ -252,10 +268,10 @@ fn run_prompt(timeout: Duration) -> (HandoffAnswer, bool) {
         let x = wa.left + (((wa.right - wa.left) - ow) / 2).max(0);
         let y = wa.top + (((wa.bottom - wa.top) - oh) / 2).max(0);
         let hwnd = match CreateWindowExW(
-            WS_EX_TOPMOST,
+            WS_EX_TOPMOST | WS_EX_LAYERED,
             class_name,
-            windows::core::w!("winmuse - control handoff"),
-            style | WS_VISIBLE,
+            windows::core::w!(""),
+            WS_POPUP | WS_VISIBLE,
             x,
             y,
             ow,
@@ -300,8 +316,8 @@ fn run_prompt(timeout: Duration) -> (HandoffAnswer, bool) {
                 let full = RECT {
                     left: 0,
                     top: 0,
-                    right: CLIENT_W,
-                    bottom: CLIENT_H,
+                    right: WIN_W,
+                    bottom: WIN_H,
                 };
                 let _ = InvalidateRect(Some(hwnd), Some(&full as *const RECT), true);
             }
@@ -348,11 +364,10 @@ unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
-        WM_CLOSE => {
-            (*state_ptr).answer = Some(HandoffAnswer::Declined);
-            let _ = DestroyWindow(hwnd);
-            LRESULT(0)
-        }
+        // No chrome-level dismiss: Alt+F4 / system close is
+        // swallowed. The prompt resolves only via Proceed,
+        // Cancel, the keyboard answers, or the timeout.
+        WM_CLOSE => LRESULT(0),
         WM_TIMER => {
             let _ = InvalidateRect(Some(hwnd), None, true);
             LRESULT(0)
@@ -385,49 +400,83 @@ unsafe fn draw_centered(
 
 unsafe fn paint(hwnd: HWND, st: &PromptState) {
     let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
-    let dc = BeginPaint(hwnd, &mut ps);
-    let mut client = RECT::default();
-    let _ = GetClientRect(hwnd, &mut client);
+    let paint_dc = BeginPaint(hwnd, &mut ps);
+    // Render into an offscreen 32bpp DIB and present layered:
+    // per-pixel alpha gives the borderless card its rounded
+    // corners and soft drop shadow. The card content below is
+    // drawn into `dc` (the memory DC), offset by the shadow
+    // margin, exactly as the old client-area paint did.
+    let mem = CreateCompatibleDC(Some(paint_dc));
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: WIN_W,
+            biHeight: -WIN_H,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let dib = match CreateDIBSection(Some(paint_dc), &mut bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        Ok(d) => d,
+        Err(_) => {
+            let _ = DeleteDC(mem);
+            let _ = EndPaint(hwnd, &ps);
+            return;
+        }
+    };
+    let old_bmp = SelectObject(mem, HGDIOBJ(dib.0));
+    let dc = mem;
+    let card = RECT {
+        left: SHADOW,
+        top: SHADOW,
+        right: SHADOW + CLIENT_W,
+        bottom: SHADOW + CLIENT_H,
+    };
     let bg = CreateSolidBrush(COLORREF(0x0030241F));
-    let _ = FillRect(dc, &client, bg);
+    let _ = FillRect(dc, &card, bg);
     let _ = DeleteObject(HGDIOBJ(bg.0));
     // accent inner frame (overhaul Part D.2 pill family)
     let inner = RECT {
-        left: 6,
-        top: 6,
-        right: client.right - 6,
-        bottom: client.bottom - 6,
+        left: card.left + 6,
+        top: card.top + 6,
+        right: card.right - 6,
+        bottom: card.bottom - 6,
     };
     let fb = CreateSolidBrush(COLORREF(0x00FAA560));
     let _ = FrameRect(dc, &inner, fb);
     let _ = DeleteObject(HGDIOBJ(fb.0));
     let _ = SetBkMode(dc, TRANSPARENT);
+    let cx = SHADOW + CLIENT_W / 2;
     let heading = make_font(22, 700);
     let body = make_font(16, 400);
     let btn = make_font(16, 700);
     let old = SelectObject(dc, HGDIOBJ(heading.0));
     let _ = SetTextColor(dc, COLORREF(0x00FFFFFF));
-    draw_centered(dc, "winmuse is about to take control", CLIENT_W / 2, 24);
+    draw_centered(dc, "winmuse is about to take control", cx, card.top + 24);
     let _ = SelectObject(dc, old);
     let old = SelectObject(dc, HGDIOBJ(body.0));
     let _ = SetTextColor(dc, COLORREF(0x00CCC0B8));
     draw_centered(
         dc,
         "Hand control of this machine over to the waiting agent?",
-        CLIENT_W / 2,
-        68,
+        cx,
+        card.top + 68,
     );
     draw_centered(
         dc,
         "Click Proceed or press Enter to hand over control.",
-        CLIENT_W / 2,
-        94,
+        cx,
+        card.top + 94,
     );
     draw_centered(
         dc,
         "Click Cancel or press Esc to refuse.",
-        CLIENT_W / 2,
-        120,
+        cx,
+        card.top + 120,
     );
     let remaining = st
         .deadline
@@ -437,8 +486,8 @@ unsafe fn paint(hwnd: HWND, st: &PromptState) {
     draw_centered(
         dc,
         &format!("If nobody answers, control proceeds automatically in {remaining}s."),
-        CLIENT_W / 2,
-        146,
+        cx,
+        card.top + 146,
     );
     let _ = SelectObject(dc, old);
     let (proceed, cancel) = button_rects();
@@ -469,7 +518,71 @@ unsafe fn paint(hwnd: HWND, st: &PromptState) {
     let _ = DeleteObject(HGDIOBJ(heading.0));
     let _ = DeleteObject(HGDIOBJ(body.0));
     let _ = DeleteObject(HGDIOBJ(btn.0));
+    // Per-pixel alpha: opaque inside the rounded card, a soft
+    // shadow outside it, transparent beyond the shadow's reach.
+    let _ = GdiFlush();
+    let px = std::slice::from_raw_parts_mut(bits as *mut u8, (WIN_W * WIN_H * 4) as usize);
+    let (ccx, ccy) = (
+        card.left as f32 + CLIENT_W as f32 / 2.0,
+        card.top as f32 + CLIENT_H as f32 / 2.0,
+    );
+    let (hw, hh) = (CLIENT_W as f32 / 2.0 - CARD_R, CLIENT_H as f32 / 2.0 - CARD_R);
+    for y in 0..WIN_H {
+        for x in 0..WIN_W {
+            let d = sd_round_box(x as f32 + 0.5 - ccx, y as f32 + 0.5 - ccy, hw, hh, CARD_R);
+            let idx = ((y * WIN_W + x) * 4) as usize;
+            if d <= 0.0 {
+                let cov = if d < -1.0 { 1.0 } else { 0.5 - d };
+                px[idx + 3] = (255.0 * cov) as u8;
+            } else {
+                let a = 115.0 * (-d / 8.0).exp();
+                if a >= 1.0 {
+                    px[idx] = 14;
+                    px[idx + 1] = 17;
+                    px[idx + 2] = 22;
+                    px[idx + 3] = a as u8;
+                } else {
+                    px[idx + 3] = 0;
+                }
+            }
+        }
+    }
+    let blend = BLENDFUNCTION {
+        BlendOp: 0, // AC_SRC_OVER
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: 1, // AC_SRC_ALPHA
+    };
+    let mut wr = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut wr);
+    let dst = POINT { x: wr.left, y: wr.top };
+    let size = SIZE { cx: WIN_W, cy: WIN_H };
+    let _ = UpdateLayeredWindow(
+        hwnd,
+        Some(paint_dc),
+        Some(&dst),
+        Some(&size),
+        Some(dc),
+        Some(&POINT { x: 0, y: 0 }),
+        COLORREF(0),
+        Some(&blend),
+        ULW_ALPHA,
+    );
+    let _ = SelectObject(dc, old_bmp);
+    let _ = DeleteObject(HGDIOBJ(dib.0));
+    let _ = DeleteDC(dc);
     let _ = EndPaint(hwnd, &ps);
+}
+
+/// Signed distance to a rounded box centred on the origin
+/// (negative inside): the straight-section half extents are
+/// reduced by the corner radius, as in the overlay pill SDF.
+fn sd_round_box(px: f32, py: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let qx = px.abs() - hw;
+    let qy = py.abs() - hh;
+    let ax = qx.max(0.0);
+    let ay = qy.max(0.0);
+    (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - r
 }
 
 #[cfg(test)]

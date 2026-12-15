@@ -922,7 +922,7 @@ fn output_schema_for(name: &str) -> Option<std::sync::Arc<serde_json::Map<String
         let mut tools = vec![
             Tool::new(
                 "operation_begin",
-                "Begin an operation session: clears any ESC cancellation and shows the on-screen overlay (blue glow frame + toast) so the user can see that muse is operating. With the default overlay_mode=input_only the glow appears only while physical input is delivered; overlay_mode=always keeps the legacy any-operation glow. Call before a run of actions. Under guided/full with handoff_prompt auto (the default), operation_begin first asks the PC user on screen when they are active; declining fails with error user_declined_handoff, and not answering within handoff_timeout_s proceeds automatically.",
+                "Begin an operation session: clears any ESC cancellation and shows the on-screen overlay (blue glow frame + toast) so the user can see that muse is operating. With the default overlay_mode=input_only the glow appears only while physical input is delivered; overlay_mode=always keeps the legacy any-operation glow. Call before a run of actions. Under guided/full with handoff_prompt auto (the default), the first input-class tool call of the operation (click, drag, scroll, mouse_move, key_press, type_text, paste_text, or input_batch with an input step) asks the PC user on screen when they are active; declining fails that call with error user_declined_handoff and delivers no input, and not answering within handoff_timeout_s proceeds automatically. Non-input tools never prompt.",
                 schema(json!({"type": "object", "properties": {
                     "label": {"type": "string", "default": ""}}})),
             ),
@@ -2014,6 +2014,56 @@ const INPUT_TOOLS: [&str; 15] = [
                         "GATED: {reason} \u{2014} GUI actions are paused while the user may be present; non-GUI tools (exec, shell, files) still work; retry with confirm_takeover=true to take over"
                     ))]);
                     return with_code_block(result, "user_active");
+                }
+            }
+        }
+        // Handoff gate (lazy): evaluated at the first input-class
+        // call of an operation, never at operation_begin and
+        // never for non-input tools. While a prompt is on screen
+        // a concurrent call (the operator answering through a
+        // second call) delivers without re-entering the gate.
+        // Runs before control acquire so the answering call can
+        // take the lock and click Proceed/Cancel.
+        if let Some(trigger) = handoff_gate_trigger(name, args) {
+            if !self
+                .shared
+                .handoff_prompt_active
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let snap = self.shared.handoff_snapshot();
+                let outcome = match snap.as_ref().map(|h| h.result.as_str()) {
+                    Some("declined") => Some(crate::handoff::GateOutcome {
+                        result: "declined",
+                        shown: snap.as_ref().map_or(false, |h| h.shown),
+                        idle_seconds: snap.as_ref().and_then(|h| h.idle_seconds),
+                    }),
+                    Some("pending") => {
+                        let label = self.shared.op.lock().unwrap().label.clone();
+                        Some(crate::handoff::run_gate(
+                            &self.shared,
+                            &cfg,
+                            eff_profile.as_str(),
+                            &label,
+                            trigger,
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some(outcome) = outcome.filter(|o| o.result == "declined") {
+                    log("handoff_declined");
+                    return with_code_block(
+                        CallToolResult::error(vec![ContentBlock::text(
+                            json!({
+                                "error": "user_declined_handoff",
+                                "detail": "The PC user declined the winmuse handoff prompt; no input was delivered. Non-input tools still work in this operation.",
+                                "handoff_idle_seconds": outcome.idle_seconds,
+                                "handoff_prompt_shown": outcome.shown,
+                                "trigger_tool": trigger,
+                            })
+                            .to_string(),
+                        )]),
+                        "user_declined_handoff",
+                    );
                 }
             }
         }
@@ -6448,26 +6498,12 @@ impl CuServer {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let handoff = crate::handoff::run_gate(
-                    &self.shared,
-                    cfg,
-                    eff_profile.as_str(),
-                    &label,
-                );
-                if handoff.result == "declined" {
-                    return (
-                        CallToolResult::error(vec![ContentBlock::text(
-                            json!({
-                                "error": "user_declined_handoff",
-                                "detail": "The PC user declined the winmuse handoff prompt; the operation was not begun and no control was taken.",
-                                "handoff_idle_seconds": handoff.idle_seconds,
-                                "handoff_prompt_shown": handoff.shown,
-                            })
-                            .to_string(),
-                        )]),
-                        "refused",
-                    );
-                }
+                // Arm the handoff gate: it evaluates lazily at
+                // the first input-class call (dispatch wrapper),
+                // never here, so shell-only operations never
+                // prompt. An operation that ends unevaluated
+                // settles to "not_required" with no audit entry.
+                self.shared.handoff_record(false, "pending", None, false);
                 if cfg.require_local_arm {
                     let mut op = self.shared.op.lock().unwrap();
                     op.cancelled = false;
@@ -6533,6 +6569,9 @@ impl CuServer {
                     op.end_reason = Some(crate::state::OpEndReason::Explicit);
                     op.cancelled
                 };
+                // An operation that ended with the gate never
+                // evaluated settles to "not_required" silently.
+                self.shared.handoff_settle_unresolved();
                 {
                     // Clear the preview frame, so the next operation
                     // does not resurrect the previous one's last
@@ -6815,6 +6854,34 @@ const PHYSICAL_INPUT_TOOLS: [&str; 8] = [
 
 fn is_physical_input(name: &str) -> bool {
     PHYSICAL_INPUT_TOOLS.contains(&name)
+}
+
+/// The handoff gate trigger (single classification point): a
+/// physical input tool name, "input_batch" when any step is a
+/// physical input tool, or None (never gated). A future input
+/// tool joins PHYSICAL_INPUT_TOOLS and is gated here; `batch`
+/// is not itself a trigger - its steps re-enter dispatch and
+/// trigger individually.
+fn handoff_gate_trigger(name: &str, args: Option<&Map<String, Value>>) -> Option<&'static str> {
+    if name == "input_batch" {
+        let any = args
+            .and_then(|a| a.get("steps"))
+            .and_then(|v| v.as_array())
+            .map(|steps| {
+                steps.iter().any(|s| {
+                    s.get("tool")
+                        .and_then(|t| t.as_str())
+                        .map(|t| t != "input_batch" && is_physical_input(t))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        return if any { Some("input_batch") } else { None };
+    }
+    PHYSICAL_INPUT_TOOLS
+        .iter()
+        .copied()
+        .find(|t| *t == name && *t != "input_batch")
 }
 
 /// Prompt 10: mirror a JSON-object (or array) text result into

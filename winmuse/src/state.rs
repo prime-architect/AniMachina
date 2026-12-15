@@ -483,6 +483,10 @@ pub struct Shared {
     /// When the handoff was last approved (explicitly or by
     /// timeout); prompts are suppressed for the cooldown window.
     pub handoff_approved_at: Mutex<Option<Instant>>,
+    /// True while the handoff prompt window is on screen. A
+    /// concurrent input call (the operator answering through a
+    /// second call) delivers without re-entering the gate.
+    pub handoff_prompt_active: AtomicBool,
 }
 
 /// One flattened snapshot node kept for diffing (C5).
@@ -610,6 +614,7 @@ impl Shared {
             browser_refs: Mutex::new(Default::default()),
             handoff_last: Mutex::new(None),
             handoff_approved_at: Mutex::new(None),
+            handoff_prompt_active: AtomicBool::new(false),
         };
         let (kept, deleted) =
             sh.captures.startup_sweep(std::time::Duration::from_secs(ttl_s));
@@ -682,6 +687,19 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .map_or(false, |t| t.elapsed() < Duration::from_secs(cooldown_s))
+    }
+
+    /// Settle an unevaluated gate at operation end: a pending
+    /// snapshot becomes "not_required" (no prompt was shown and
+    /// no audit entry is written - the gate never resolved).
+    pub fn handoff_settle_unresolved(&self) {
+        let mut last = self.handoff_last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = last.as_mut() {
+            if rec.result == "pending" {
+                rec.result = "not_required".to_string();
+                rec.shown = false;
+            }
+        }
     }
 
     /// Compare the current layout with this session's last
@@ -1211,31 +1229,41 @@ impl Shared {
     /// implicitly here; an explicit end or ESC cancellation still
     /// latches until the next operation_begin.
     pub fn op_touch_session(&self, session: &str) {
-        let require_arm = self.config.read().unwrap().require_local_arm;
-        let mut op = self.op.lock().unwrap();
-        op.last_call = Some(Instant::now());
-        if op.cancelled {
-            return;
-        }
-        if op.ended {
-            match op.end_reason {
-                Some(r) if r.is_auto() => {
-                    op.ended = false;
-                    op.end_reason = None;
+        let fresh = {
+            let require_arm = self.config.read().unwrap().require_local_arm;
+            let mut op = self.op.lock().unwrap();
+            op.last_call = Some(Instant::now());
+            if op.cancelled {
+                return;
+            }
+            if op.ended {
+                match op.end_reason {
+                    Some(r) if r.is_auto() => {
+                        op.ended = false;
+                        op.end_reason = None;
+                    }
+                    _ => return,
                 }
-                _ => return,
             }
-        }
-        if require_arm && !op.armed {
-            if op.owner.is_none() && op.awaiting_arm {
-                op.owner = Some(session.to_string());
+            if require_arm && !op.armed {
+                if op.owner.is_none() && op.awaiting_arm {
+                    op.owner = Some(session.to_string());
+                }
+                return;
             }
-            return;
+            let fresh = !op.active;
+            op.active = true;
+            op.esc_calls = 0;
+            op.input_active = false;
+            op.owner = Some(session.to_string());
+            fresh
+        };
+        // A fresh (implicitly begun) operation re-arms the
+        // handoff gate; the record happens after the op lock is
+        // released to keep lock ordering one-way.
+        if fresh {
+            self.handoff_record(false, "pending", None, false);
         }
-        op.active = true;
-        op.esc_calls = 0;
-        op.input_active = false;
-        op.owner = Some(session.to_string());
     }
 
     /// Touch, then return the cancellation message if the user has
@@ -1285,6 +1313,9 @@ impl Shared {
             op.flash_until = None;
             (owner, label)
         };
+        // An operation that ended with the handoff gate never
+        // evaluated settles to "not_required" (no audit entry).
+        self.handoff_settle_unresolved();
         if let Some(o) = &owner {
             self.control_release(o);
             self.clear_task_grants(o);
