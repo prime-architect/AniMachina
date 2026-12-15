@@ -132,6 +132,34 @@ struct Txt {
     limits_cache_heading: &'static str,
     storage_limits_heading: &'static str,
     protected_paths_heading: &'static str,
+    wiz_step1: &'static str,
+    wiz_step2: &'static str,
+    wiz_step3: &'static str,
+    wiz_step4: &'static str,
+    wiz_step5: &'static str,
+    wiz_step6: &'static str,
+    wiz_step7: &'static str,
+    path_loopback: &'static str,
+    path_lan: &'static str,
+    path_mesh: &'static str,
+    path_auto_note: &'static str,
+    net_detected: &'static str,
+    net_not_detected: &'static str,
+    net_get: &'static str,
+    net_redetect: &'static str,
+    net_canonical: &'static str,
+    oauth_only_label: &'static str,
+    client_waiting: &'static str,
+    client_connected: &'static str,
+    client_oauth_note: &'static str,
+    autostart_label: &'static str,
+    autostart_note: &'static str,
+    cloud_wiz_note: &'static str,
+    cloud_suggest_btn: &'static str,
+    cloud_open_tab: &'static str,
+    golive_btn: &'static str,
+    golive_note: &'static str,
+    serving_label: &'static str,
     handoff_prompt_label: &'static str,
     handoff_idle_label: &'static str,
     handoff_timeout_label: &'static str,
@@ -224,7 +252,7 @@ const JA: Txt = Txt {
     server_host_label: "Bind host (empty = auto Tailscale):",
     server_port_label: "Port (empty = 18081):",
     server_public_url_label: "Public URL (empty = auto, for MCP OAuth):",
-    server_bind_note: "Host may be 127.0.0.1, a Tailscale 100.x address, or 0.0.0.0 (all interfaces; bearer token still required outside loopback-only). Bind changes apply after Stop/Start server in the tray, or a restart.",
+    server_bind_note: "Host may be 127.0.0.1, a Tailscale 100.x address, or 0.0.0.0 (all interfaces; bearer token still required outside loopback-only). Bind changes apply automatically when you save.",
     overlay_heading: "オーバーレイ",
     overlay_enable: "操作中オーバーレイ（発光フレームのみ）を表示する",
     operating_popup: "タスク実行中に動作ポップアップを表示",
@@ -247,6 +275,34 @@ const JA: Txt = Txt {
     limits_cache_heading: "制限とキャッシュ",
     storage_limits_heading: "ストレージ上限",
     protected_paths_heading: "保護パス",
+    wiz_step1: "1. 権限プロファイル",
+    wiz_step2: "2. クライアントの到達方法",
+    wiz_step3: "3. サーバートークン",
+    wiz_step4: "4. クラウドモデル（任意）",
+    wiz_step5: "5. 公開開始",
+    wiz_step6: "6. 最初のクライアント接続",
+    wiz_step7: "7. サインイン時に起動（任意）",
+    path_loopback: "このPCのみ（ループバック）",
+    path_lan: "ローカルネットワーク（LAN）",
+    path_mesh: "メッシュVPN",
+    path_auto_note: "従来の自動検出アドレスです。ここで管理するには上のパスを選んでください。",
+    net_detected: "検出結果",
+    net_not_detected: "未検出",
+    net_get: "入手",
+    net_redetect: "再検出",
+    net_canonical: "クライアントURL:",
+    oauth_only_label: "OAuth専用：トークン認証を無効化（クライアントはOAuthでサインイン）",
+    client_waiting: "最初のクライアント接続を待っています…",
+    client_connected: "接続済みクライアント:",
+    client_oauth_note: "クライアントに上記URLのMCPサーバーを追加します。ブラウザでAniMachinaの承認ページが開くので承認してください。以後は自動でサインインします。トークン代替：同じURLに Authorization: Bearer <token> ヘッダー。",
+    autostart_label: "サインイン時にAniMachinaを起動",
+    autostart_note: "アプリ内からAniMachinaのログオンタスクを登録します。既定はオフ、オフにするとタスクを削除します。",
+    cloud_wiz_note: "任意（なくてもセットアップは進みます）。OpenRouterキー1つでスロットごと（ビジョン、スクリーン判断、テキスト判断、埋め込み）のモデルを提案し検証します。プロバイダー別キーとスロット別カスタムエンドポイントはクラウドモデルタブで設定します。",
+    cloud_suggest_btn: "OpenRouterモデルを取得して提案",
+    cloud_open_tab: "クラウドモデルタブを開く",
+    golive_btn: "サーバーを開始",
+    golive_note: "開始ボタンを押すまでサーバーはループバックのみにバインドします。必要なもの：プロファイル（ステップ1）と、トークンまたはOAuth専用選択（ステップ3）。",
+    serving_label: "公開を許可（開始済み）",
     input_hint_banner: "Hint banner while animachina uses mouse & keyboard",
     save: "保存",
     close: "閉じる",
@@ -335,7 +391,7 @@ const EN: Txt = Txt {
     server_host_label: "Bind host (empty = auto Tailscale):",
     server_port_label: "Port (empty = 18081):",
     server_public_url_label: "Public URL (empty = auto, for MCP OAuth):",
-    server_bind_note: "Host may be 127.0.0.1, a Tailscale 100.x address, or 0.0.0.0 (all interfaces; bearer token still required outside loopback-only). Bind changes apply after Stop/Start server in the tray, or a restart.",
+    server_bind_note: "Host may be 127.0.0.1, a Tailscale 100.x address, or 0.0.0.0 (all interfaces; bearer token still required outside loopback-only). Bind changes apply automatically when you save.",
     overlay_heading: "Overlay",
     overlay_enable: "Show the operation overlay (glow frame)",
     operating_popup: "Operating popup while a task runs",
@@ -354,6 +410,34 @@ const EN: Txt = Txt {
     limits_cache_heading: "Limits & cache",
     storage_limits_heading: "Storage limits",
     protected_paths_heading: "Protected paths",
+    wiz_step1: "1. Permission profile",
+    wiz_step2: "2. How clients reach this PC",
+    wiz_step3: "3. Server token",
+    wiz_step4: "4. Cloud models (optional)",
+    wiz_step5: "5. Go live",
+    wiz_step6: "6. Connect your first client",
+    wiz_step7: "7. Start at sign-in (optional)",
+    path_loopback: "This PC only (loopback)",
+    path_lan: "Local network (LAN)",
+    path_mesh: "Mesh VPN",
+    path_auto_note: "Legacy auto-detected address. Pick a path above to manage it here.",
+    net_detected: "Detected",
+    net_not_detected: "not detected",
+    net_get: "Get",
+    net_redetect: "Re-detect",
+    net_canonical: "Client URL:",
+    oauth_only_label: "OAuth-only: disable token auth (clients sign in with OAuth instead)",
+    client_waiting: "Waiting for the first client to connect…",
+    client_connected: "Connected client:",
+    client_oauth_note: "In your client, add an MCP server with the Client URL above. It opens AniMachina's approval page in your browser — approve it, and the client signs itself in from then on. Token alternative: same URL with header Authorization: Bearer <token>.",
+    autostart_label: "Start AniMachina when I sign in",
+    autostart_note: "Registers the AniMachina logon task from inside the app. Default off; turning it off unregisters the task.",
+    cloud_wiz_note: "Optional — setup is not blocked without it. One OpenRouter key suggests a model per slot (vision grounding, screenshot decision, text decision, embedding) and verifies each pick. Individual provider keys and custom endpoints per slot live in the Cloud Models tab.",
+    cloud_suggest_btn: "Fetch OpenRouter models and suggest picks",
+    cloud_open_tab: "Open Cloud Models tab",
+    golive_btn: "Start serving",
+    golive_note: "Until you press Start serving, the server binds loopback only. It needs: a profile (step 1), a token or the OAuth-only choice (step 3).",
+    serving_label: "Serving enabled (Start serving pressed)",
     handoff_prompt_label: "Handoff prompt when user is active:",
     handoff_idle_label: "Handoff idle threshold (s):",
     handoff_timeout_label: "Handoff timeout (s):",
@@ -1059,6 +1143,93 @@ const INVENTORY_IDS: &[&str] = &[
     "transfer_resume",
 ];
 
+/// True when the AniMachina logon task is registered.
+fn autostart_task_present() -> bool {
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "(Get-ScheduledTask -TaskName 'AniMachina' -ErrorAction SilentlyContinue) -ne $null",
+        ])
+        .output();
+    matches!(out, Ok(o) if String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("true"))
+}
+
+fn autostart_run_powershell(cmd: &str) -> Result<(), String> {
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd])
+        .output()
+        .map_err(|e| format!("run powershell: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "powershell failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+fn autostart_script_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    for cand in [
+        dir.join("scripts").join("install-task.ps1"),
+        dir.join("../..").join("scripts").join("install-task.ps1"),
+    ] {
+        if cand.exists() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Register/unregister the AniMachina logon task (D7): the app's
+/// own install script when present (dev tree and release zip both
+/// ship scripts/), inline registration as fallback.
+fn set_autostart_task(on: bool) -> Result<(), String> {
+    if !on {
+        return autostart_run_powershell(
+            "Unregister-ScheduledTask -TaskName 'AniMachina' -Confirm:$false -ErrorAction SilentlyContinue",
+        );
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if let Some(script) = autostart_script_path() {
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script)
+            .arg("-ExePath")
+            .arg(&exe)
+            .output()
+            .map_err(|e| format!("run install-task.ps1: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        return Err(format!(
+            "install-task.ps1 failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let exe_s = exe.to_string_lossy().to_string();
+    autostart_run_powershell(&format!(
+        "$a=New-ScheduledTaskAction -Execute '{exe_s}'; $t=New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $s=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero); Register-ScheduledTask -TaskName 'AniMachina' -Action $a -Trigger $t -Settings $s -Force | Out-Null"
+    ))
+}
+
+fn open_url(url: &str) {
+    let _ = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+}
+
+fn provider_download_url(kind: &str) -> &'static str {
+    match kind {
+        "zerotier" => "https://www.zerotier.com/download/",
+        "netbird" => "https://netbird.io/download",
+        _ => "https://tailscale.com/download",
+    }
+}
+
 struct SettingsApp {
     loaded: Config,
     profile: Profile,
@@ -1115,6 +1286,18 @@ struct SettingsApp {
     status_checked: std::time::Instant,
     saved_note: String,
     first_run: bool,
+    // Setup flow state (persisted via [setup] on save).
+    network_path: String,
+    mesh_provider: String,
+    oauth_only: bool,
+    serving_started: bool,
+    setup_done: bool,
+    net_info: crate::server::NetworkInfo,
+    oauth_clients: Vec<crate::oauth::ClientRecord>,
+    autostart: bool,
+    wiz_cloud_active: bool,
+    wiz_cloud_slot: usize,
+    wiz_cloud_phase: u8,
     scoped_tokens: Vec<crate::tokens::TokenRecord>,
     new_token_name: String,
     new_token_profile: Profile,
@@ -1389,6 +1572,7 @@ impl SettingsApp {
             &cfg.escalation_embedding_fallbacks,
             crate::escalation::SlotKind::Embedding,
         );
+        let setup_done0 = cfg.setup_complete();
         let mut app = Self {
             profile: cfg.profile,
             allow: cfg.allow_processes.iter().cloned().collect(),
@@ -1558,6 +1742,17 @@ impl SettingsApp {
             esc_override: [false, false, false, false],
             esc_tests: [None, None, None, None],
             esc_pending: None,
+            network_path: cfg.network_path.clone().unwrap_or_else(|| "auto".to_string()),
+            mesh_provider: cfg.mesh_provider.clone().unwrap_or_else(|| "tailscale".to_string()),
+            oauth_only: cfg.oauth_only,
+            serving_started: cfg.serving_started,
+            setup_done: setup_done0,
+            net_info: crate::server::detect_network(),
+            oauth_clients: crate::oauth::OAuthStore::new(crate::oauth::store_path()).list_clients(),
+            autostart: autostart_task_present(),
+            wiz_cloud_active: false,
+            wiz_cloud_slot: 0,
+            wiz_cloud_phase: 0,
             loaded: cfg,
         };
         for (slot, kind) in crate::escalation::SlotKind::ALL.iter().enumerate() {
@@ -1666,6 +1861,12 @@ impl SettingsApp {
             }
             None => t.status_down.to_string(),
         };
+        let clients =
+            crate::oauth::OAuthStore::new(crate::oauth::store_path()).list_clients();
+        if !clients.is_empty() {
+            self.setup_done = true;
+        }
+        self.oauth_clients = clients;
     }
 
     fn collect_config(&self) -> Config {
@@ -1685,6 +1886,19 @@ impl SettingsApp {
         cfg.server_port = self.server_port.trim().parse::<u16>().ok().filter(|p| *p != 0);
         let pu = self.server_public_url.trim().trim_end_matches('/').to_string();
         cfg.server_public_url = if pu.is_empty() { None } else { Some(pu) };
+        cfg.serving_started = self.serving_started;
+        cfg.oauth_only = self.oauth_only;
+        cfg.network_path = if self.network_path == "auto" {
+            None
+        } else {
+            Some(self.network_path.clone())
+        };
+        cfg.mesh_provider = if self.network_path == "mesh" {
+            Some(self.mesh_provider.clone())
+        } else {
+            None
+        };
+        cfg.setup_done = self.setup_done || !self.oauth_clients.is_empty();
         cfg.overlay_enabled = self.overlay_enabled;
         cfg.operating_popup_enabled = self.operating_popup_enabled;
         cfg.preview_enabled = self.preview_enabled;
@@ -1797,6 +2011,13 @@ impl SettingsApp {
 
     fn handle_esc_msg(&mut self, msg: EscMsg) {
         let t = txt();
+        let wiz_info = match &msg {
+            EscMsg::Models { slot, .. } => Some((*slot, true)),
+            EscMsg::ModelsErr { slot, .. } => Some((*slot, false)),
+            EscMsg::Capability { slot, .. } => Some((*slot, true)),
+            EscMsg::Test { slot, .. } => Some((*slot, true)),
+            _ => None,
+        };
         match msg {
             EscMsg::ProviderTest { res } => {
                 self.esc_provider_test = Some(res);
@@ -1856,6 +2077,40 @@ impl SettingsApp {
             },
             EscMsg::Test { slot, res } => {
                 self.esc_tests[slot] = Some(res);
+            }
+        }
+        // Wizard cloud sequencing: fetch -> pick -> capability ->
+        // test, one slot at a time (single pending channel).
+        if self.wiz_cloud_active {
+            if let Some((slot, ok)) = wiz_info {
+                if slot == self.wiz_cloud_slot {
+                    match self.wiz_cloud_phase {
+                        0 => {
+                            let pick_id: Option<String> = if ok {
+                                self.esc_fetched[slot]
+                                    .iter()
+                                    .find(|(_, _, free)| !self.esc_free_only[slot] || *free)
+                                    .or_else(|| self.esc_fetched[slot].first())
+                                    .map(|(id, _, _)| id.clone())
+                            } else {
+                                None
+                            };
+                            if let Some(id) = pick_id {
+                                self.esc_models[slot] = id;
+                                self.wiz_cloud_phase = 1;
+                                self.esc_fetch_capability(slot);
+                            } else {
+                                self.wiz_advance_slot();
+                            }
+                        }
+                        1 => {
+                            self.wiz_cloud_phase = 2;
+                            self.esc_test_slot(slot);
+                        }
+                        2 => self.wiz_advance_slot(),
+                        _ => {}
+                    }
+                }
             }
         }
     }
@@ -2233,6 +2488,318 @@ impl SettingsApp {
     }
 }
 
+impl SettingsApp {
+    fn canonical_url(&self) -> String {
+        let cfg = self.collect_config();
+        crate::server::canonical_client_url(&cfg, &self.net_info)
+    }
+
+    fn token_row_ui(&mut self, ui: &mut egui::Ui, t: &Txt) {
+        ui.horizontal(|ui| {
+            ui.label(t.token_label);
+            with_tip(ui.add(egui::TextEdit::singleline(&mut self.token).password(true).desired_width(260.0)), "auth_token");
+            if ui.button(t.token_gen).clicked() {
+                let bytes: [u8; 32] = rand::random();
+                self.token = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            }
+            if ui.button(t.token_clear).clicked() {
+                self.token.clear();
+            }
+            if ui.add_enabled(!self.token.trim().is_empty(), egui::Button::new(t.token_copy)).clicked() {
+                ui.ctx().copy_text(self.token.trim().to_string());
+            }
+        });
+        ui.label(t.token_note);
+        if !self.token.trim().is_empty() {
+            ui.label(t.token_client);
+        }
+    }
+
+    fn profile_radios_ui(&mut self, ui: &mut egui::Ui, t: &Txt) {
+        for (p, desc) in [
+            (Profile::Observe, t.profile_observe),
+            (Profile::Guided, t.profile_guided),
+            (Profile::Full, t.profile_full),
+        ] {
+            with_tip(ui.radio_value(&mut self.profile, p, desc), "profile");
+        }
+    }
+
+    fn autostart_row_ui(&mut self, ui: &mut egui::Ui, t: &Txt) {
+        ui.horizontal(|ui| {
+            let resp = toggle_switch(ui, &mut self.autostart);
+            ui.label(t.autostart_label);
+            if resp.changed() {
+                if let Err(e) = set_autostart_task(self.autostart) {
+                    self.saved_note = e;
+                    self.autostart = autostart_task_present();
+                }
+            }
+        });
+        ui.label(egui::RichText::new(t.autostart_note).weak());
+    }
+
+    fn network_path_ui(&mut self, ui: &mut egui::Ui, t: &Txt) {
+        let net = self.net_info.clone();
+        for (val, label) in [
+            ("loopback", t.path_loopback),
+            ("lan", t.path_lan),
+            ("mesh", t.path_mesh),
+        ] {
+            ui.radio_value(&mut self.network_path, val.to_string(), label);
+        }
+        if self.network_path == "auto" {
+            ui.label(egui::RichText::new(t.path_auto_note).weak());
+        }
+        match &net.lan_ip {
+            Some(ip) => {
+                ui.label(format!("{} LAN: {ip}", t.net_detected));
+            }
+            None => {
+                ui.label(format!("{} LAN: {}", t.net_detected, t.net_not_detected));
+            }
+        }
+        for p in &net.providers {
+            let state = if let Some(ip) = &p.ip {
+                match &p.dns_name {
+                    Some(d) => format!("{ip} ({d})"),
+                    None => ip.clone(),
+                }
+            } else if p.installed {
+                t.net_detected.to_string()
+            } else {
+                t.net_not_detected.to_string()
+            };
+            ui.horizontal(|ui| {
+                ui.label(format!("{}: {}", p.label, state));
+                if !p.installed
+                    && ui
+                        .button(format!("{} {}", t.net_get, p.label))
+                        .clicked()
+                {
+                    open_url(provider_download_url(p.kind));
+                }
+            });
+            if self.network_path == "mesh" {
+                ui.radio_value(&mut self.mesh_provider, p.kind.to_string(), p.label);
+            }
+        }
+        let url = self.canonical_url();
+        ui.horizontal(|ui| {
+            ui.label(format!("{} {url}", t.net_canonical));
+            if ui.button(t.token_copy).clicked() {
+                ui.ctx().copy_text(url.clone());
+            }
+            if ui.button(t.net_redetect).clicked() {
+                self.net_info = crate::server::detect_network();
+            }
+        });
+    }
+
+    fn wiz_start_suggest(&mut self) {
+        self.esc_provider = "https://openrouter.ai/api/v1".to_string();
+        self.wiz_cloud_active = true;
+        self.wiz_cloud_slot = 0;
+        self.wiz_cloud_phase = 0;
+        self.esc_fetch_models(0);
+    }
+
+    fn wiz_advance_slot(&mut self) {
+        if self.wiz_cloud_slot < 3 {
+            self.wiz_cloud_slot += 1;
+            self.wiz_cloud_phase = 0;
+            let slot = self.wiz_cloud_slot;
+            self.esc_fetch_models(slot);
+        } else {
+            self.wiz_cloud_active = false;
+        }
+    }
+
+    fn cloud_slot_state(&self, slot: usize) -> String {
+        let model = self.esc_models[slot].trim();
+        if model.is_empty() {
+            return "—".to_string();
+        }
+        match &self.esc_tests[slot] {
+            Some(r) if r.ok => format!("{model} — OK {} ms", r.latency_ms),
+            Some(r) => format!(
+                "{model} — FAILED {}",
+                plain_fail_reason(r.error.as_deref().unwrap_or_default())
+            ),
+            None => model.to_string(),
+        }
+    }
+
+    fn setup_wizard_ui(&mut self, ui: &mut egui::Ui, t: &Txt) {
+        subheader(ui, t.wiz_step1);
+        self.profile_radios_ui(ui, t);
+        ui.separator();
+        subheader(ui, t.wiz_step2);
+        self.network_path_ui(ui, t);
+        ui.separator();
+        subheader(ui, t.wiz_step3);
+        self.token_row_ui(ui, t);
+        check_toggle_row(ui, &mut self.oauth_only, t.oauth_only_label, "auth_token");
+        ui.separator();
+        subheader(ui, t.wiz_step4);
+        ui.label(egui::RichText::new(t.cloud_wiz_note).weak());
+        ui.add_space(4.0);
+        let slot_labels = [
+            t.slot_vision_label,
+            t.slot_decision_text_label,
+            t.slot_decision_image_label,
+            t.slot_embedding_label,
+        ];
+        for slot in 0..4 {
+            ui.label(format!("{} {}", slot_labels[slot], self.cloud_slot_state(slot)));
+        }
+        ui.horizontal(|ui| {
+            let busy = self.esc_pending.is_some() || self.wiz_cloud_active;
+            if ui
+                .add_enabled(!busy, egui::Button::new(t.cloud_suggest_btn))
+                .clicked()
+            {
+                self.wiz_start_suggest();
+            }
+            if ui.button(t.cloud_open_tab).clicked() {
+                self.settings_tab = SettingsTab::Cloud;
+            }
+        });
+        toggle_row(ui, "esc_enabled", &mut self.esc_enabled);
+        ui.separator();
+        subheader(ui, t.wiz_step5);
+        ui.label(egui::RichText::new(t.golive_note).weak());
+        let gate_ready = !self.token.trim().is_empty() || self.oauth_only;
+        if ui
+            .add_enabled(gate_ready && !self.serving_started, egui::Button::new(t.golive_btn))
+            .clicked()
+        {
+            self.serving_started = true;
+            if !self.oauth_clients.is_empty() {
+                self.setup_done = true;
+            }
+            self.save();
+        }
+        if self.serving_started {
+            ui.label(format!("{} {}", t.net_canonical, self.canonical_url()));
+        }
+        ui.separator();
+        subheader(ui, t.wiz_step6);
+        if self.oauth_clients.is_empty() {
+            ui.label(egui::RichText::new(t.client_waiting).weak());
+        } else {
+            for c in &self.oauth_clients {
+                ui.label(format!("{} {} ({})", t.client_connected, c.client_name, c.scope));
+            }
+        }
+        ui.label(egui::RichText::new(t.client_oauth_note).weak());
+        ui.separator();
+        subheader(ui, t.wiz_step7);
+        self.autostart_row_ui(ui, t);
+    }
+
+    fn setup_steady_ui(&mut self, ui: &mut egui::Ui, t: &Txt) {
+        subheader(ui, t.wiz_step2);
+        self.network_path_ui(ui, t);
+        ui.separator();
+        subheader(ui, t.wiz_step3);
+        self.token_row_ui(ui, t);
+        check_toggle_row(ui, &mut self.oauth_only, t.oauth_only_label, "auth_token");
+        check_toggle_row(ui, &mut self.serving_started, t.serving_label, "auth_token");
+        ui.separator();
+        subheader(ui, t.wiz_step1);
+        self.profile_radios_ui(ui, t);
+        ui.separator();
+        subheader(ui, t.wiz_step4);
+        if self.esc_enabled {
+            let slot_labels = [
+                t.slot_vision_label,
+                t.slot_decision_text_label,
+                t.slot_decision_image_label,
+                t.slot_embedding_label,
+            ];
+            for slot in 0..4 {
+                ui.label(format!("{} {}", slot_labels[slot], self.cloud_slot_state(slot)));
+            }
+        } else {
+            ui.label(if is_ja() {
+                "クラウドモデル支援はオフです。"
+            } else {
+                "Cloud model assist is off."
+            });
+        }
+        if ui.button(t.cloud_open_tab).clicked() {
+            self.settings_tab = SettingsTab::Cloud;
+        }
+        ui.separator();
+        subheader(ui, t.wiz_step7);
+        self.autostart_row_ui(ui, t);
+        ui.separator();
+        with_tip(subheader(ui, t.tokens_heading), "scoped_tokens");
+        let mut revoke_client: Option<String> = None;
+        if self.oauth_clients.is_empty() {
+            ui.label(t.token_none);
+        }
+        for c in &self.oauth_clients {
+            ui.horizontal(|ui| {
+                let short: String = c.client_id.chars().take(8).collect();
+                ui.label(format!("{} - {} - {}", c.client_name, c.scope, short));
+                if ui.button(t.token_revoke).clicked() {
+                    revoke_client = Some(c.client_id.clone());
+                }
+            });
+        }
+        if let Some(cid) = revoke_client {
+            let store = crate::oauth::OAuthStore::new(crate::oauth::store_path());
+            store.delete_client(&cid);
+            self.oauth_clients = store.list_clients();
+        }
+        let mut revoke_token: Option<usize> = None;
+        for (i, rec) in self.scoped_tokens.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let short: String = rec.hash.chars().take(8).collect();
+                ui.label(format!("{} - {} - {}", rec.name, rec.profile, short));
+                if ui.button(t.token_revoke).clicked() {
+                    revoke_token = Some(i);
+                }
+            });
+        }
+        if let Some(i) = revoke_token {
+            self.scoped_tokens.remove(i);
+            self.persist_tokens();
+        }
+    }
+
+    fn setup_tab_ui(&mut self, ui: &mut egui::Ui, t: &Txt) {
+        subheader(ui, t.server_heading);
+        let status_line = self.status.clone();
+        ui.label(egui::RichText::new(status_line).size(15.0).strong());
+        ui.add_space(4.0);
+        if self.setup_done {
+            self.setup_steady_ui(ui, t);
+        } else {
+            self.setup_wizard_ui(ui, t);
+        }
+        collapsible_section(ui, t.advanced_conn_heading, Some(t.advanced_conn_note), |ui| {
+            toggle_row(ui, "loopback_only", &mut self.loopback_only);
+            toggle_row(ui, "serve_loopback", &mut self.serve_loopback);
+            ui.horizontal(|ui| {
+                ui.label(t.server_host_label);
+                with_tip(ui.add(egui::TextEdit::singleline(&mut self.server_host).desired_width(160.0)), "server_host");
+            });
+            ui.horizontal(|ui| {
+                ui.label(t.server_port_label);
+                with_tip(ui.add(egui::TextEdit::singleline(&mut self.server_port).desired_width(80.0)), "server_port");
+            });
+            ui.horizontal(|ui| {
+                ui.label(t.server_public_url_label);
+                with_tip(ui.add(egui::TextEdit::singleline(&mut self.server_public_url).desired_width(260.0)), "server_public_url");
+            });
+            ui.label(t.server_bind_note);
+        });
+    }
+}
+
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Mockup glass backdrop: a vertical gradient painted behind
@@ -2545,49 +3112,8 @@ impl eframe::App for SettingsApp {
                 bare_section(ui, |ui| {
                     ui.set_width(ui.available_width());
                 if tab == SettingsTab::General {
-                subheader(ui, t.server_heading);
-                let status_line = self.status.clone();
-                ui.label(egui::RichText::new(status_line).size(15.0).strong());
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(t.token_label);
-                    with_tip(ui.add(egui::TextEdit::singleline(&mut self.token).password(true).desired_width(260.0)), "auth_token");
-                    if ui.button(t.token_gen).clicked() {
-                        // Fork spec section 6: 32 random bytes, hex.
-                        let bytes: [u8; 32] = rand::random();
-                        self.token = bytes.iter().map(|b| format!("{b:02x}")).collect();
-                    }
-                    if ui.button(t.token_clear).clicked() {
-                        self.token.clear();
-                    }
-                    if ui.add_enabled(!self.token.trim().is_empty(), egui::Button::new(t.token_copy)).clicked() {
-                        ui.ctx().copy_text(self.token.trim().to_string());
-                    }
-                });
-                ui.label(t.token_note);
-                if !self.token.trim().is_empty() {
-                    // Never render the raw token: it would leak into
-                    // screenshots and screen shares. A placeholder
-                    // tells the user everything they need.
-                    ui.label(t.token_client);
-                }
-                collapsible_section(ui, t.advanced_conn_heading, Some(t.advanced_conn_note), |ui| {
-                    toggle_row(ui, "loopback_only", &mut self.loopback_only);
-                    toggle_row(ui, "serve_loopback", &mut self.serve_loopback);
-                    ui.horizontal(|ui| {
-                        ui.label(t.server_host_label);
-                        with_tip(ui.add(egui::TextEdit::singleline(&mut self.server_host).desired_width(160.0)), "server_host");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(t.server_port_label);
-                        with_tip(ui.add(egui::TextEdit::singleline(&mut self.server_port).desired_width(80.0)), "server_port");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(t.server_public_url_label);
-                        with_tip(ui.add(egui::TextEdit::singleline(&mut self.server_public_url).desired_width(260.0)), "server_public_url");
-                    });
-                    ui.label(t.server_bind_note);
-                });
+                self.setup_tab_ui(ui, t);
+
 
                 }
                 ui.add_space(10.0);

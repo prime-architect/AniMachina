@@ -4,8 +4,13 @@
 # Usage:  powershell -ExecutionPolicy Bypass -File scripts\install-task.ps1
 #         ... -ExePath "C:\path\to\animachina.exe"
 param(
-    [string]$ExePath = (Join-Path $PSScriptRoot "..\animachina\target\release\animachina.exe")
+    [string]$ExePath = ""
 )
+if ([string]::IsNullOrWhiteSpace($ExePath)) {
+    # Release-zip layout first (exe beside scripts\); dev tree fallback.
+    $releaseSibling = Join-Path $PSScriptRoot "..\animachina.exe"
+    if (Test-Path $releaseSibling) { $ExePath = $releaseSibling } else { $ExePath = Join-Path $PSScriptRoot "..\animachina\target\release\animachina.exe" }
+}
 $ErrorActionPreference = "Stop"
 $ExePath = [IO.Path]::GetFullPath($ExePath)
 if (-not (Test-Path $ExePath)) { throw "animachina.exe not found: $ExePath (build it first: cargo build --release)" }
